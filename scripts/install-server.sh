@@ -22,7 +22,13 @@ installer="$repo_dir/scripts/remote-install.sh"
 bash "$installer" --check-user-service "$state"
 build=$(bash "$installer" --installed-build "$repo_dir")
 docker info >/dev/null
-docker build -f "$repo_dir/deploy/Dockerfile.worker" -t adaptive-rsi-worker:local "$repo_dir"
+worker_image=adaptive-rsi-worker:local
+docker build -f "$repo_dir/deploy/Dockerfile.worker" -t "$worker_image" "$repo_dir"
+worker_image_id=$(docker image inspect --format '{{.Id}}' "$worker_image")
+docker image inspect --format '执行镜像 adaptive-rsi-worker:local：{{.Id}} {{.Os}}/{{.Architecture}}' "$worker_image_id"
+docker run --rm --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+  --user "$(id -u):$(id -g)" --env HOME=/tmp --tmpfs /tmp "$worker_image_id" \
+  sh -ec 'codex --version && opencode --version'
 bash "$installer" --check-user-service "$state"
 python3 -m venv "$runtime_dir"
 "$runtime_dir/bin/python" -m pip install "$repo_dir"

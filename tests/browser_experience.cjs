@@ -588,10 +588,41 @@ async function checkQueueEditor(page, evidence) {
         "DO_NOT_EXPORT",
       ),
     );
-    await page
-      .locator(".experience-dialog")
-      .getByRole("button", { name: "关闭", exact: true })
-      .click();
+    const rotatedUrl='https://rsi.example.test/?token=fixture-only';
+    const csrf=await page.evaluate(()=>state.csrf);
+    await page.route('**/api/session/rotate',route=>route.fulfill({json:{url:rotatedUrl,csrf}}));
+    await page.evaluate(()=>{
+      window.fixtureCopyMode='rejected';
+      Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{
+        if(window.fixtureCopyMode!=='modern')throw Error('Fixture clipboard denied');
+        window.fixtureClipboard=text;
+      }}});
+      document.execCommand=command=>{
+        if(window.fixtureCopyMode==='throws')throw Error('Fixture fallback unavailable');
+        if(window.fixtureCopyMode!=='legacy'||command!=='copy')return false;
+        const field=document.activeElement;
+        window.fixtureClipboard=field.value.slice(field.selectionStart,field.selectionEnd);
+        return true;
+      };
+    });
+    await page.locator('.experience-dialog[open]').getByRole('button',{name:'轮换访问链接',exact:true}).click();
+    await page.getByRole('button',{name:'确认',exact:true}).click();
+    const rotation=page.locator('.experience-dialog[open]').filter({has:page.getByRole('heading',{name:'轮换访问链接'})});
+    const rotatedField=rotation.getByRole('textbox',{name:'新的认证链接'});
+    const copy=rotation.getByRole('button',{name:'复制链接'});
+    const copyStatus=rotation.getByRole('status');
+    for(const mode of ['rejected','throws','legacy','modern']){
+      await page.evaluate(mode=>{window.fixtureCopyMode=mode;delete window.fixtureClipboard;},mode);
+      await copy.click();
+      const succeeds=mode==='legacy'||mode==='modern';
+      await copyStatus.getByText(succeeds?'已复制':'无法自动复制。请手动复制已选中的链接。',{exact:true}).waitFor();
+      assert.equal(await page.evaluate(()=>window.fixtureClipboard),succeeds?rotatedUrl:undefined);
+      if(!succeeds)assert.deepEqual(await rotatedField.evaluate(field=>[document.activeElement===field,field.selectionStart,field.selectionEnd]),[true,0,rotatedUrl.length]);
+      assert.equal(await rotatedField.inputValue(),rotatedUrl);
+    }
+    await rotation.getByRole('button',{name:'关闭',exact:true}).click();
+    await page.unroute('**/api/session/rotate');
+    await page.evaluate(()=>refresh({force:true}));
     let notificationState = 'merged', feedbackHead = 'head-1';
     await page.route('**/api/attention', async route => {
       const response = await route.fetch(), data = await response.json();
@@ -624,14 +655,31 @@ async function checkQueueEditor(page, evidence) {
     await page.locator('#project-settings').click();
     const beforeConfig=await page.evaluate(()=>structuredClone(currentProject().config));
     await page.locator('#checks-add').click();
+    await page.locator('#checks-editor fieldset').last().locator('[data-check-field="name"]').fill('Temporary check');
+    await page.locator('#checks-add').click();
     const editor=page.locator('#checks-editor fieldset').last();
+    const checkNumber=await page.locator('#checks-editor fieldset').count()-1;
+    await page.locator('#checks-editor fieldset').nth(checkNumber-1).getByRole('button',{name:'删除检查',exact:true}).click();
+    await editor.getByRole('textbox',{name:'检查名称 '+checkNumber,exact:true}).waitFor();
+    assert.equal(await editor.locator('legend').textContent(),'固定检查 '+checkNumber);
+    await editor.getByRole('textbox',{name:'执行程序 '+checkNumber,exact:true}).waitFor();
     await editor.locator('[data-check-field="name"]').fill('UI argv regression');
     await editor.locator('[data-check-field="cwd"]').fill('tests');
     await editor.locator('[data-check-arg]').fill('python3');
     await editor.getByRole('button',{name:'添加参数',exact:true}).click();
-    await editor.locator('[data-check-arg]').nth(1).fill('-c');
+    await editor.locator('[data-check-arg]').nth(1).fill('  temporary argument  ');
     await editor.getByRole('button',{name:'添加参数',exact:true}).click();
-    await editor.locator('[data-check-arg]').nth(2).fill('print("argument with spaces")\nprint(2)');
+    await editor.locator('[data-check-arg]').nth(2).fill('-c');
+    await editor.getByRole('button',{name:'添加参数',exact:true}).click();
+    const code='print("argument with spaces")\nprint(2)';
+    await editor.locator('[data-check-arg]').nth(3).fill(code);
+    await editor.getByRole('button',{name:'删除参数',exact:true}).first().click();
+    assert.equal(await editor.getByRole('textbox',{name:'独立参数 '+checkNumber+' / 1',exact:true}).inputValue(),'-c');
+    assert.equal(await editor.getByRole('textbox',{name:'独立参数 '+checkNumber+' / 2',exact:true}).inputValue(),code);
+    await editor.getByRole('button',{name:'添加参数',exact:true}).click();
+    assert.equal(await editor.getByRole('textbox',{name:'独立参数 '+checkNumber+' / 3',exact:true}).inputValue(),'');
+    assert.deepEqual(await editor.locator('.check-argument span').allTextContents(),['执行程序','独立参数 1','独立参数 2','独立参数 3']);
+    await editor.getByRole('button',{name:'删除参数',exact:true}).last().click();
     await editor.locator('[data-check-field="name"]').fill('UI argv regression renamed');
     await page.locator('#save-note').filter({hasText:'未保存'}).waitFor();
     const persisted=page.waitForResponse(response=>response.url().endsWith('/api/config')&&response.request().method()==='POST');

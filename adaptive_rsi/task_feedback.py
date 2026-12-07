@@ -1,10 +1,8 @@
 """User observations and summaries derived from existing task evidence."""
-import json
-import re
 import time
 
 from .store import decode_evidence, decode_object, encode
-from .telemetry import merge_attribution
+from .telemetry import delivery_sha, merge_attribution
 from .usage_report import one_snapshot
 
 RATINGS = {"helpful", "unnecessary", "false_positive"}
@@ -28,11 +26,14 @@ def dashboard_usage(store):
     return result
 
 
+def recorded_rating(value):
+    rating = value.get("rating") if isinstance(value, dict) else None
+    return rating if isinstance(rating, str) and rating in RATINGS else None
+
+
 def read(store, run):
     value = store.setting("value-feedback:" + run)
-    if not isinstance(value, dict) or value.get("rating") not in RATINGS:
-        return None
-    return value
+    return value if recorded_rating(value) else None
 
 
 def save(store, project, task, run, rating, note=""):
@@ -84,17 +85,16 @@ def summary(store, run):
     checks = result.get("evaluation", {}).get("checks", {})
     check_totals = {key: {"passed": sum(item.get("passed") is True for item in rows if isinstance(item, dict)),
                           "total": len(rows)} for key, rows in checks.items() if isinstance(rows, list)}
-    sha = result.get("merged_sha")
     attribution = merge_attribution(result)
     value = decode_object(saved_feedback["value"]) if saved_feedback else None
-    if not isinstance(value, dict) or value.get("rating") not in RATINGS:
+    if not recorded_rating(value):
         value = None
     return {"run": run, "task": row["task"], "project": row["project"],
             "summary": result.get("summary") or result.get("reason"), "files": result.get("files", []),
             "checks": check_totals, "usage": dict(usage), "attempts": counts["attempts"],
             "reused_stages": sorted({data["stage"] for item in reused
                                       if isinstance((data := decode_object(item["data"])).get("stage"), str)}),
-            "delivery_sha": sha if isinstance(sha, str) and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", sha) else None,
+            "delivery_sha": delivery_sha(result),
             "postmerge_state": attribution["postmerge_state"],
             "mainline_state": attribution["mainline_state"],
             "interventions": interventions["n"], "value_feedback": value}

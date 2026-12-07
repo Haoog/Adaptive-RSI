@@ -23,6 +23,8 @@ ABLATION_CONFIGURATIONS = ("baseline", "strategy_only", "skill_only", "combined"
 # 配对试验只有 pass/fail 是结论性结果。insufficient_evidence / error / interrupted /
 # 缺失都表示那一臂没有跑成：既不是改进，也不是回归。
 CONCLUSIVE_DECISIONS = ("pass", "fail")
+PROMOTION_MIN_REPEATS = 2
+PROMOTION_SIGN_TEST_ALPHA = 0.05
 # 输入签名只收录影响试验执行的 limits：retention_days 等清理参数、旧额度键改动的是
 # 运维策略而非实验内容，不应让同一份证据重新付费演化。新增会改变试验结果的 limits
 # 键时须同步扩充这里，避免执行参数变化被去重逻辑放过。
@@ -1816,7 +1818,30 @@ class Evolution:
                     "status": previous if previous in ("insufficient_evidence", "fail", "failed")
                     else "insufficient_evidence", "repeated": True,
                     "code": "evolution_inputs_unchanged"}
-        limit = config["evolution"]["max_holdout_uses"]
+        policy = config["evolution"]
+        minimum = policy["min_cases_per_split"]
+        repeats = policy["repeats"]
+        # Each split samples exactly `minimum` families, even with more eligible cases.
+        max_wins = 2 * minimum
+        best_p = 0.5 ** max_wins
+        blockers = []
+        if repeats < PROMOTION_MIN_REPEATS:
+            blockers.append("insufficient_repeats")
+        if best_p > PROMOTION_SIGN_TEST_ALPHA:
+            blockers.append("insufficient_planned_families")
+        if blockers:
+            reason = (f"Evolution skipped: the configured plan samples {minimum} families per split "
+                      f"with {repeats} repetitions per family. Even with all {max_wins} families winning, "
+                      f"the sign-test p would be {best_p:g}. Promotion requires at least "
+                      f"{PROMOTION_MIN_REPEATS} repetitions and p <= {PROMOTION_SIGN_TEST_ALPHA:g}. "
+                      "Use evolution.min_cases_per_split >= 3 and evolution.repeats >= 2.")
+            self.record_attempt(project["id"], signature, "insufficient_evidence", reason=reason)
+            return {"status": "insufficient_evidence", "code": "evolution_promotion_unattainable",
+                    "reason": reason, "blockers": blockers, "min_cases_per_split": minimum,
+                    "repeats": repeats, "min_repeats": PROMOTION_MIN_REPEATS,
+                    "max_consistent_family_wins": max_wins, "best_possible_sign_test_p": best_p,
+                    "sign_test_alpha": PROMOTION_SIGN_TEST_ALPHA}
+        limit = policy["max_holdout_uses"]
         cases = self.eligible_cases(project["id"], limit)
         # 用例导入后 overlay 可能被维护清理或随工作树删除：这类用例不得进入实验。评估器
         # 复制 overlay 时只遍历目录内容，缺失目录不会报错，试验会在没有受保护输入的情况下
@@ -1829,7 +1854,6 @@ class Evolution:
             self.store.event("evolution_overlay_unavailable",
                              "Cases with an unavailable overlay were excluded from the experiment",
                              project["id"], run["id"], {"cases": unavailable})
-        minimum = config["evolution"]["min_cases_per_split"]
         validation_cases = [case for case in cases if case["split"] == "validation"]
         # 晋升要求未曝光的 holdout；先按用途过滤新鲜样本，再在新鲜样本内分层选择。
         fresh_holdout = [case for case in cases if case["split"] == "holdout" and case["uses"] == 0]
@@ -2313,17 +2337,16 @@ class Evolution:
         # Families, not repeated executions, are the independent units. With no losses,
         # a one-sided exact sign test still needs at least five consistent wins.
         probability = 0.5 ** wins
-        repeated = config["evolution"]["repeats"] >= 2 and complete and enough
-        if probability > 0.05 or not repeated:
+        repeated = config["evolution"]["repeats"] >= PROMOTION_MIN_REPEATS and complete and enough
+        if probability > PROMOTION_SIGN_TEST_ALPHA or not repeated:
             return {"decision": "insufficient_evidence", "reason": "Too few independent, repeated improvements for promotion",
                     "consistent_family_wins": wins, "sign_test_p": probability}
         stable_tokens = sum(trial["stable"].get("tokens", 0) for trial in trials)
         candidate_tokens = sum(trial["candidate"].get("tokens", 0) for trial in trials)
         stable_seconds = sum(trial["stable"].get("seconds", 0) for trial in trials)
         candidate_seconds = sum(trial["candidate"].get("seconds", 0) for trial in trials)
-        # 与 run_configuration / record_usage 同一口径：只有显式 usage_known 的变体
-        # 才计入已知成本。缺失标记但记到 tokens>0 的只是下界（未知用量行记 0），
-        # 不能拿来构造通过 max_cost_ratio 的 cost_ratio。
+        # 只有两边所有变体均显式标记 usage_known 才能比较。任一侧漏计时，
+        # 已记录的 token 总量不能确定候选与稳定版的比例。
         cost_known = all(trial[variant].get("usage_known") is True
                          for trial in trials for variant in ("stable", "candidate"))
         cost_ratio = candidate_tokens / stable_tokens if stable_tokens and cost_known else None
@@ -2336,7 +2359,7 @@ class Evolution:
                   "cost_comparable": cost_ratio is not None,
                   "cost_state": "known" if cost_ratio is not None else "zero_baseline" if cost_known else "unknown_usage",
                   "cost_warning": "" if cost_ratio is not None else
-                                  "Recorded tokens cover only calls with known usage; the cost ratio is a lower bound and cannot prove the candidate stays within budget" if partial_usage else
+                                  "Usage is incomplete, so the candidate-to-stable token cost ratio is unknown and budget compliance cannot be determined" if partial_usage else
                                   "Token cost cannot be compared; quality evidence does not establish lower cost"}
         return {**result, "consistent_family_wins": wins, "sign_test_p": probability,
                 "reason": "Repeated paired improvement on both splits without observed regressions"}

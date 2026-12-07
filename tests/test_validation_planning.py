@@ -531,32 +531,36 @@ class ValidationPlanningTest(unittest.TestCase):
         self.addCleanup(sys.modules.pop, 'tests.probe_out_of_discovery', None)
         self.addCleanup(delattr, sys.modules['tests'], 'probe_out_of_discovery')
         out_of_scope = 'tests.probe_out_of_discovery.OutOfScopeCase'
-        plain_matrix = [selector for group in check_test_matrix.matrix_groups(
-            test_parallel.ROOT / '.github/workflows/checks.yml') for selector in group]
         cases = [('duplicate in-group selector', 'repeats tests', [module_selector, real, real]),
                  ('invalid selector', 'Invalid CI selector', [module_selector, real, 'tests.probe_matrix_nonexistent']),
                  ('selector expanding to no test', 'expands to no test', [module_selector, real, empty_selector]),
                  ('selector outside discovery', 'outside discovery', [module_selector, real, out_of_scope])]
         for label, fragment, selectors in cases:
-            with self.subTest(case=label), patch.object(check_test_matrix, 'matrix_groups',
-                                                        return_value=[selectors]):
+            with self.subTest(case=label), patch.object(check_test_matrix, 'standard_groups',
+                                                        return_value=([selectors], [real])):
                 with self.assertRaisesRegex(ValueError, fragment):
                     check_test_matrix.check()
 
     def test_matrix_checker_overlaps_and_discovered_count(self):
         from scripts import check_test_matrix
-        # Real matrix: one pair of identical interpreter shards (Python
-        # 3.9/3.14) plus four jobs deliberately re-running slow core modules.
-        groups = check_test_matrix.matrix_groups(test_parallel.ROOT / '.github/workflows/checks.yml')
-        self.assertEqual(check_test_matrix.overlap_report(groups), (1, 4))
-        self.assertEqual(check_test_matrix.overlap_report([['a'], ['a'], ['b']]), (1, 0))
-        self.assertEqual(check_test_matrix.overlap_report([['a'], ['a', 'b']]), (0, 1))
-        self.assertEqual(check_test_matrix.overlap_report([['a', 'b'], ['b']]), (0, 1))
-        self.assertEqual(check_test_matrix.overlap_report([['a'], ['b']]), (0, 0))
         from scripts.test_parallel import test_ids
         loader = unittest.TestLoader()
         discovered = set(test_ids(loader.discover(str(test_parallel.ROOT), top_level_dir=str(test_parallel.ROOT))))
-        self.assertEqual(check_test_matrix.check(), len(discovered))
+        path = test_parallel.ROOT / '.github/workflows/checks.yml'
+        main, quick = check_test_matrix.standard_groups(path)
+        main_count, quick_count = check_test_matrix.check()
+        self.assertEqual(main_count + quick_count, len(discovered))
+        self.assertEqual(quick_count, len(list(test_ids(loader.loadTestsFromNames(quick)))))
+        real = __name__ + '.ValidationPlanningTest.test_matrix_checker_overlaps_and_discovered_count'
+        cases = [('matrix shards repeat tests', (main + [[real]], quick)),
+                 ('quick and matrix jobs repeat tests', (main, quick + [real])),
+                 ('Tests missing from Python 3.12 CI',
+                  ([[name for name in group if name != 'tests.test_policy_evaluation'] for group in main], quick))]
+        for fragment, selectors in cases:
+            with self.subTest(fragment=fragment), patch.object(check_test_matrix, 'standard_groups',
+                                                               return_value=selectors):
+                with self.assertRaisesRegex(ValueError, fragment):
+                    check_test_matrix.check()
 
     def test_worker_parent_watch_exits_when_parent_changes(self):
         from scripts import test_worker

@@ -10,9 +10,9 @@ import threading
 import contextlib
 from pathlib import Path
 
-from .adapters import detect, test_path
+from .adapters import add_detected_checks, detect, test_path
 from .build import BUILD_ID
-from .config import fingerprint
+from .config import check_detection_enabled, fingerprint
 from .gitops import copy_source, git
 from .process import Cancelled, Sandbox, run_process
 from .store import encode
@@ -898,14 +898,7 @@ def _full_checks(checks, candidate, detected=True):
     整套 discover 在隔离环境里本来就跑不起来）时，否则每个候选都会被必然失败的
     探测项判死。
     """
-    full = list(checks)
-    if not detected:
-        return full
-    for check in detect(candidate)["checks"]:
-        if not any(row["argv"] == check["argv"] and row.get("cwd", ".") == check.get("cwd", ".")
-                   for row in full):
-            full.append(check)
-    return full
+    return add_detected_checks(checks, detect(candidate)["checks"]) if detected else list(checks)
 
 
 def _isolated_test_check(checks, root, filename, regression_symbols=()):
@@ -1580,13 +1573,8 @@ class Evaluator:
             result = sandbox.check(setup, target, cancel, protected, hidden)
             if result["exit_code"] or result["error"]:
                 return {"setup": result}
-        effective_checks = list(checks)
-        if label == "candidate_full":
-            from .adapters import detect
-            for check in detect(target)["checks"]:
-                if not any(row["argv"] == check["argv"] and row.get("cwd", ".") == check.get("cwd", ".")
-                           for row in effective_checks):
-                    effective_checks.append(check)
+        effective_checks = (_full_checks(checks, target, check_detection_enabled(config))
+                            if label == "candidate_full" else list(checks))
         if run_checks is not None:
             # The supplementary stage executes only checks that the candidate
             # stage did not run; the configured checks are reused from there.
@@ -1803,7 +1791,7 @@ class Evaluator:
                                   for symbol in _test_symbols(baseline, path)} if test_first else set())
         regression_test_symbols = ([symbol for path in added_tests for symbol in _test_symbols(candidate, path)
                                    if symbol not in existing_test_symbols] if test_first else [])
-        full_checks = _full_checks(checks, candidate, config.get("detected_checks", True))
+        full_checks = _full_checks(checks, candidate, check_detection_enabled(config))
         changed_harness = _changed_harness(changed_files or [], full_checks, baseline, added_tests)
         # Without a repository the harness comparison cannot prove that the
         # candidate did not rewrite tests, so compare the files that the

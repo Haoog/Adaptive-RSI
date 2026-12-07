@@ -2,6 +2,36 @@
 
 **简体中文** | [English](EXPERIENCE.en.md)
 
+## 准备首跑练习仓库
+
+在运行 Adaptive RSI 的机器上打开终端，确认有 Git 和 Python 3.9 或更高版本，然后执行下面的命令。这会在临时目录里创建一个带通过测试的独立 Git 仓库。
+
+```sh
+rsi_practice_dir=$(mktemp -d "${TMPDIR:-/tmp}/adaptive-rsi-first-run.XXXXXX")
+cd "$rsi_practice_dir"
+git init
+cat > greet.py <<'PY'
+def greet(name):
+    return f"Hello, {name}!"
+PY
+cat > test_greet.py <<'PY'
+import unittest
+
+from greet import greet
+
+
+class GreetTest(unittest.TestCase):
+    def test_name(self):
+        self.assertEqual(greet("Ada"), "Hello, Ada!")
+PY
+python3 -B -m unittest discover
+git add greet.py test_greet.py
+git -c user.name="RSI Practice" -c user.email="practice@example.invalid" commit -m "Add greeting baseline"
+pwd
+```
+
+复制末尾 `pwd` 打印的绝对路径，不要移动或删除仓库，完成后返回[快速开始](README.md#跑出第一个候选)。
+
 ## 手机安装入口
 
 在控制台侧栏选择 **手机安装**，打开显示的实际安装链接。也可以在你的 HTTPS 控制台地址后加 `/install`。安装页本身不包含登录凭据，可以保存；带 `?token=` 的登录链接只能用于自己的设备。
@@ -97,6 +127,8 @@ adaptive-rsi --state-dir /新的/状态目录 restore /备份/state.sqlite3
 ## 取消预览、修订与人工干预
 
 点击任务详情的「取消任务」会先展示后继影响。默认只取消当前任务；勾选「同时取消可取消的后继任务」才会扩大范围。已经完成或交付的任务保留原状态。确认前任务或依赖变化时，整个操作会被拒绝，需重新查看预览。超大依赖链最多预览 999 个后继，界面明确提示；这种情况下仍可停止当前任务，但不允许取消未完整预览的后继。取消与逐项审计同事务保存。
+
+通过 API 补充需求时，`POST /api/task/revise` 接受可选的 `request_id`，要求非空白且最多 100 字符。若响应丢失，带上同一标识和相同的任务、补充内容及原因重试，可取回原回执。对另一任务或不同内容复用标识会被拒绝。每次新修订使用新标识，省略该字段时按普通修订处理。
 
 「需求修订记录」按展开加载每次修订的差异和完整修改前后内容，历史超过一页时可加载更多。新修订在同一事务中保存修改后快照、输入摘要和旧候选失效影响；后续运行需要重新验证。历史版本未保存修改后快照的条目会保留原补充文字并标记缺失，不推测其最终需求。差异超过 2000 行时显示完整前后内容，避免复杂差异计算阻塞界面。历史记录仍遵循数据保留策略。
 

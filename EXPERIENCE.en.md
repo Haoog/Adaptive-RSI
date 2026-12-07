@@ -2,6 +2,36 @@
 
 [简体中文](EXPERIENCE.md) | **English**
 
+## Prepare the practice repository
+
+On the machine running Adaptive RSI, open a terminal and make sure Git and Python 3.9 or later are available. Run the commands below to create a separate Git repository with one passing test in a temporary directory.
+
+```sh
+rsi_practice_dir=$(mktemp -d "${TMPDIR:-/tmp}/adaptive-rsi-first-run.XXXXXX")
+cd "$rsi_practice_dir"
+git init
+cat > greet.py <<'PY'
+def greet(name):
+    return f"Hello, {name}!"
+PY
+cat > test_greet.py <<'PY'
+import unittest
+
+from greet import greet
+
+
+class GreetTest(unittest.TestCase):
+    def test_name(self):
+        self.assertEqual(greet("Ada"), "Hello, Ada!")
+PY
+python3 -B -m unittest discover
+git add greet.py test_greet.py
+git -c user.name="RSI Practice" -c user.email="practice@example.invalid" commit -m "Add greeting baseline"
+pwd
+```
+
+Copy the absolute path printed by `pwd`. Keep the repository in place and return to [Run your first candidate](README.en.md#run-your-first-candidate).
+
 ## Install on your phone
 
 Choose **Install on phone** in the console sidebar and open the actual installation link. Alternatively, append `/install` to your HTTPS console origin. The installation page contains no login credential and can be saved. Use login links containing `?token=` only on your own devices.
@@ -97,6 +127,8 @@ Candidate files expire under project retention settings and cannot be approved a
 ## Cancellation Previews, Revisions and Intervention History
 
 Selecting **Cancel task** in task details first displays downstream impact. Only the current task is cancelled by default; **Also cancel eligible downstream tasks** explicitly expands the scope. Finished or delivered tasks retain their state. If tasks or dependencies change before confirmation, the entire operation is rejected and requires another preview. Large dependency chains preview at most 999 downstream tasks and disclose truncation. The current task can still be stopped, but an incompletely previewed cascade is forbidden. Cancellations and per-item audit events commit together.
+
+For requirement revisions through the API, `POST /api/task/revise` accepts an optional nonblank `request_id` of up to 100 characters. If the response is lost, retry with the same ID, task, supplement, and reason to recover the original receipt. Reuse with a different task or content is rejected. Use a fresh ID for each new revision. Omitting the field submits an ordinary revision.
 
 **Requirement revisions** loads each diff and complete before/after text when expanded, with more history available through pagination. New revisions atomically retain the resulting snapshot, input hashes and candidate invalidation effects; later runs require fresh verification. Older entries without resulting snapshots retain their original supplements and state the missing evidence explicitly. They do not infer the final requirements. Above 2,000 lines, complete before/after text replaces expensive diff computation. History remains subject to retention policies.
 

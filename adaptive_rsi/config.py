@@ -338,6 +338,7 @@ def _validate(config, *, _ignore_invalid_health_urls=False):
             raise ValueError("Invalid check arguments")
         relative_path(check.get("cwd", "."))
     evo = config["evolution"]
+    # 保留旧配置的加载范围；付费试验准入在 evolution 中另行检查晋升可行性。
     for key in ["every_completed", "min_cases_per_split", "repeats",
                 "max_holdout_uses", "monitor_tasks", "archive_limit"]:
         if not 1 <= evo[key] <= 1000:
@@ -385,3 +386,12 @@ def compatibility(config):
     if config.get("validation", {}).get("controls"):
         evidence["validation"] = config["validation"]
     return fingerprint(evidence)
+
+
+def check_detection_enabled(config):
+    return config.get("detected_checks", True)
+
+
+def check_compatibility(config):
+    return fingerprint({"config": compatibility(config),
+                        "detected_checks": check_detection_enabled(config)})

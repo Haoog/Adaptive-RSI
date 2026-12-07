@@ -50,6 +50,8 @@ Explicitly titled refactors use behavior-preservation checks, with maintainabili
 4. This conservative finite-sample gate depends on family independence, check quality, and measurement conditions. It does not establish generalization. Synthetic tests verify controller behavior, not improved real-model capability.
 5. Operational monitoring uses only strategy IDs recorded in each actual run. Infrastructure and insufficient-evidence failures do not count; each run counts once. Regressions that cannot be attributed to a unique used strategy retain diagnostics without rolling every strategy back.
 
+Existing low-sample configurations still load. The normal evolution run checks whether the plan could qualify for promotion before a paid proposal or holdout reservation. With two families sampled per split, four wins give `p = 0.0625`. Three families per split with one repetition fall short of the repetition requirement. Run evidence records `insufficient_evidence`, the conditions that triggered the skip, and the best possible p-value. Existing experiment records remain available through [offline reproduction](docs/offline-reproduction.en.md).
+
 Evolution improves working strategies, prompts, and project guidance. It does not train foundation-model weights.
 
 ## Models, context, and cost

@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -10,6 +11,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
+from scripts import package_desktop as desktop_cli
 from scripts.package import package_plugin
 from scripts.package_desktop import desktop_build_mode, package_desktop, smoke_bundled_engine, verify_macos_dmg
 from scripts.release import release_assets
@@ -81,21 +83,22 @@ class DesktopReleasePackageTest(unittest.TestCase):
                                         env=env, text=True, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('Desktop build mode: ' + expected, result.stdout)
-            sbom = root / 'scripts/sbom.py'
-            with sbom.open('a') as stream:
-                stream.write('\n# Inventory-only change\n')
-            git(root, 'add', 'scripts/sbom.py')
-            git(root, '-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-qm', 'sbom')
-            env['HEAD_SHA'] = git(root, 'rev-parse', 'HEAD')
-            env['HEAD_REF'] = 'sbom-only'
-            git(root, 'checkout', '--detach', base)
             outputs = root / 'outputs'
-            outputs.unlink()
-            result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', script], cwd=root,
-                                    env=env, text=True, capture_output=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout.splitlines(), ['Desktop build mode: full', 'scripts/sbom.py'])
-            self.assertEqual(outputs.read_text(), 'mode=full\n')
+            for path in ['scripts/sbom.py', 'scripts/upgrade_harness.py']:
+                with self.subTest(path=path):
+                    with (root / path).open('a') as stream:
+                        stream.write('\n# Single-path change\n')
+                    git(root, 'add', path)
+                    git(root, '-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-qm', path)
+                    env['HEAD_SHA'] = git(root, 'rev-parse', 'HEAD')
+                    env['HEAD_REF'] = 'single-path-change'
+                    git(root, 'checkout', '--detach', base)
+                    outputs.unlink()
+                    result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', script], cwd=root,
+                                            env=env, text=True, capture_output=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.splitlines(), ['Desktop build mode: full', path])
+                    self.assertEqual(outputs.read_text(), 'mode=full\n')
 
             env['EVENT_NAME'] = 'workflow_dispatch'
             result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', script], cwd=root,
@@ -110,6 +113,7 @@ class DesktopReleasePackageTest(unittest.TestCase):
                      ".github/workflows/release.yml"]:
             with self.subTest(path=path):
                 self.assertEqual(desktop_build_mode(["adaptive_rsi/web/app.js", path]), "full")
+        self.assertEqual(desktop_build_mode(["scripts/upgrade_harness.py"]), "full")
         self.assertEqual(desktop_build_mode(["README.md"]), "skip")
         self.assertEqual(desktop_build_mode([], "workflow_dispatch"), "full")
 
@@ -163,6 +167,99 @@ class DesktopReleasePackageTest(unittest.TestCase):
             self.assertEqual(commands[3], ["hdiutil", "detach", str(mountpoint)])
             output.assert_called_once_with([str(engine), "--version"], text=True, timeout=30)
             self.assertEqual(result, {"app": "Adaptive RSI.app", "engine_version": "Adaptive RSI 0.5.0"})
+
+    def test_notarized_dmg_preflight_verifies_both_artifacts_and_never_launches(self):
+        team_id = "ABCDE12345"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            image = root / "candidate.dmg"
+            image.touch()
+            mount = root / "mount"
+            app = mount / "Adaptive RSI.app"
+            engine = app / "Contents/MacOS/adaptive-rsi-engine"
+            engine.parent.mkdir(parents=True)
+            engine.touch()
+            requirement = ('anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists '
+                           'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists '
+                           'and certificate leaf[subject.OU] = "ABCDE12345"')
+            expected = [
+                ["/usr/bin/codesign", "--verify", "--strict", "-R", requirement, str(image.resolve())],
+                ["/usr/bin/xcrun", "stapler", "validate", str(image.resolve())],
+                ["/usr/sbin/spctl", "--assess", "--type", "open", "--context",
+                 "context:primary-signature", str(image.resolve())],
+                ["/usr/bin/hdiutil", "verify", str(image.resolve())],
+                ["/usr/bin/hdiutil", "attach", "-nobrowse", "-readonly", "-noautoopen",
+                 "-mountpoint", str(mount), str(image.resolve())],
+                ["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)],
+                ["/usr/bin/codesign", "--verify", "--strict", "-R",
+                 requirement + ' and identifier "io.adaptive-rsi.desktop"', str(app)],
+                ["/usr/bin/xcrun", "stapler", "validate", str(app)],
+                ["/usr/sbin/spctl", "--assess", "--type", "execute", str(app)],
+                ["/usr/bin/hdiutil", "detach", str(mount)],
+            ]
+            with patch("scripts.package_desktop.require_supported_target"), \
+                    patch("scripts.package_desktop.subprocess.run") as run, \
+                    patch("scripts.package_desktop.subprocess.check_output",
+                          return_value="assessments enabled\n") as output:
+                result = verify_macos_dmg(image, mount, notarized_team_id=team_id)
+                output.assert_called_once_with(["/usr/sbin/spctl", "--status"],
+                                               stderr=subprocess.STDOUT, text=True, timeout=30)
+                self.assertEqual([call.args[0] for call in run.call_args_list], expected)
+                self.assertTrue(all(call.kwargs["check"] for call in run.call_args_list))
+                self.assertEqual(result, {"app": app.name, "assessment": "notarized-preflight",
+                                          "team_id": team_id, "first_launch": "unverified"})
+
+                for index, failed in enumerate(expected):
+                    with self.subTest(command=failed[:3], index=index):
+                        run.reset_mock()
+
+                        def fail_one(command, **kwargs):
+                            if command == failed:
+                                raise subprocess.CalledProcessError(1, command)
+
+                        run.side_effect = fail_one
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            verify_macos_dmg(image, mount, notarized_team_id=team_id)
+                        commands = expected[:index + 1]
+                        if 5 <= index < len(expected) - 1:
+                            commands += expected[-1:]
+                        self.assertEqual([call.args[0] for call in run.call_args_list], commands)
+
+    def test_notarized_dmg_preflight_rejects_bad_team_or_disabled_gatekeeper_before_mount(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            image = root / "candidate.dmg"
+            image.touch()
+            with patch("scripts.package_desktop.require_supported_target"), \
+                    patch("scripts.package_desktop.subprocess.run") as run, \
+                    patch("scripts.package_desktop.subprocess.check_output",
+                          return_value="assessments disabled\n") as output:
+                with self.assertRaisesRegex(ValueError, "Apple Team ID"):
+                    verify_macos_dmg(image, root / "mount", notarized_team_id='bad"team')
+                output.assert_not_called()
+                with self.assertRaisesRegex(ValueError, "Gatekeeper assessments must be enabled"):
+                    verify_macos_dmg(image, root / "mount", notarized_team_id="ABCDE12345")
+                run.assert_not_called()
+
+    def test_notarized_dmg_cli_is_opt_in_and_reports_failures(self):
+        with patch.object(desktop_cli, "verify_macos_dmg", side_effect=ValueError("fixture rejection")) as verify, \
+                patch.object(sys, "stderr", new_callable=io.StringIO) as stderr, \
+                patch.object(sys, "stdout", new_callable=io.StringIO) as stdout:
+            flags = ["--notarized-team-id", "ABCDE12345"]
+            for args in (["package", *flags], ["verify-dmg", *flags, "--print-support-matrix"]):
+                with self.subTest(args=args), patch.object(sys, "argv", ["package_desktop.py", *args]), \
+                        self.assertRaises(SystemExit) as raised:
+                    desktop_cli.main()
+                self.assertEqual(raised.exception.code, 2)
+            verify.assert_not_called()
+            with patch.object(sys, "argv", ["package_desktop.py", "verify-dmg", "--image", "candidate.dmg", *flags]), \
+                    self.assertRaises(SystemExit) as raised:
+                desktop_cli.main()
+            self.assertEqual(raised.exception.code, 1)
+            self.assertEqual(verify.call_args.args[0], "candidate.dmg")
+            self.assertEqual(verify.call_args.kwargs, {"notarized_team_id": "ABCDE12345"})
+            self.assertIn("DMG verification failed: fixture rejection", stderr.getvalue())
+            self.assertEqual(stdout.getvalue(), "")
 
     def test_bundled_engine_smoke_requires_a_real_desktop_handshake(self):
         with tempfile.TemporaryDirectory() as temporary:

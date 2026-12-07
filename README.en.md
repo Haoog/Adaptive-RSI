@@ -14,6 +14,8 @@ Adaptive RSI turns project inspections, user goals, and GitHub Issues into maint
 
 [Mobile installation and workflow guide](EXPERIENCE.en.md) · [Batch hardening and configuration](docs/audit-hardening.en.md)
 
+Use the [latest official GitHub release](https://github.com/Haoog/Adaptive-RSI/releases/latest) for published builds, download assets, and version-specific notes. The [`main` branch](https://github.com/Haoog/Adaptive-RSI/tree/main) is the evolving source and can contain changes ahead of the installers. For the features in an installed build, use the README and changelog at its release tag. See [Unreleased](CHANGELOG.en.md#unreleased) for pending changes on main.
+
 ## Why Adaptive RSI
 
 Autonomous coding tools can treat every suggestion as work and deliver changes with weak evidence. Adaptive RSI adds four constraints around implementation:
@@ -52,20 +54,28 @@ Models, tasks, memory, usage, and delivery authorization remain separate per pro
 
 The task list supports selecting a whole page, clearing the selection or Shift-clicking a range before previewing bulk retries, cancellations and delivery approvals; changing the filter or page drops selections that are no longer visible. Compatible queued goals in one project can be grouped for shared verification. The preview flags known file overlaps and unknown scopes. An unstarted group can be split to restore its original tasks. A transient failure while reading a batch receipt never discards a confirmed operation: it resumes with the same request ID and the server reconciles the stored receipt instead of repeating it.
 
-The workspace brings project status and tasks together. Selecting tasks reveals batch actions, while batch history stays accessible. Added goals link directly to their tasks; details show requirements and waiting reasons before optional supplement, dependency and evidence sections. Model services and runtime settings have separate pages, with model subpages and configuration scope retained on reload. A model capability test may continue on the server and incur charges after the console times out waiting for its result. Chinese, English, light and dark themes and mobile layouts are supported; mobile prioritizes tasks and groups less frequent navigation in a menu.
+The workspace brings project status and tasks together. Selecting tasks reveals batch actions, while batch history stays accessible. Added goals link directly to their tasks; details show requirements and waiting reasons before optional supplement, dependency and evidence sections. Model services and runtime settings have separate pages, with model subpages and configuration scope retained on reload. Chinese, English, light and dark themes and mobile layouts are supported; mobile prioritizes tasks and groups less frequent navigation in a menu.
 
-Calls to `POST /api/task/revise` can include a nonblank `request_id` of at most 100 characters. After a lost response, retry with the same ID, task, supplement, and reason to recover the original receipt; reuse with another task or different content is rejected. Use a new ID for a new revision; omitting the field preserves the existing behavior.
-
-Cancellation previews affected downstream tasks and defaults to cancelling only the current task; cascading requires an explicit selection. Cancelling revokes approval eligibility for undelivered candidates. Restore an archived project before retrying tasks or revising requirements. Requirements can also be supplemented during a run: after the current stage, the old run is retained and the new requirements are replanned and verified in a fresh run. Queued tasks can reserve a start instant from the task detail view: pick a local time, an IANA time zone and the first or second occurrence of a repeated hour; the backend rejects nonexistent or ambiguous daylight-saving times with fixed messages, and the task list shows the authorized instant with its zone. Requirement revisions expose exact before/after snapshots, diffs and paginated history. Task intervention history retains optional reasons, candidate identity and operation effects, and can export loaded records. See [workflow and mobile usage](EXPERIENCE.en.md) for scope and historical-evidence limits.
+Cancellation previews affected downstream tasks and defaults to cancelling only the current task; cascading requires an explicit selection. Cancelling revokes approval eligibility for undelivered candidates. Restore an archived project before retrying tasks or revising requirements. Requirements can also be supplemented during a run: after the current stage, the old run is retained and the new requirements are replanned and verified in a fresh run. Queued tasks can reserve a start instant from the task detail view: pick a local time, an IANA time zone and the first or second occurrence of a repeated hour; the backend rejects nonexistent or ambiguous daylight-saving times with fixed messages, and the task list shows the authorized instant with its zone. Requirement revisions expose exact before/after snapshots, diffs and paginated history. Task intervention history retains optional reasons, candidate identity and operation effects, and can export loaded records. See [workflow and mobile usage](EXPERIENCE.en.md#cancellation-previews-revisions-and-intervention-history) for scope and historical-evidence limits.
 
 ## Quick Start
 
 ### Desktop app (recommended)
 
-1. Download the macOS ARM64 DMG from the [latest official release](https://github.com/Haoog/Adaptive-RSI/releases/latest).
-2. Open the app, then add a GitHub repository or local Git project.
-3. Connect a model and choose models for planning, implementation, and review.
-4. Click **Start** for the project.
+Download the desktop installer for your platform from the [latest official GitHub release](https://github.com/Haoog/Adaptive-RSI/releases/latest) and open the app. See the [desktop guide](DESKTOP.en.md) for supported systems and installation instructions. You can also [run from source](#run-from-source) and follow the same console steps.
+
+### Run your first candidate
+
+This walkthrough uses a small local Python repository. [Prepare the practice repository](EXPERIENCE.en.md#prepare-the-practice-repository) on the machine running Adaptive RSI.
+
+1. In the sidebar, select **+ Add project**, choose **Local Git repository**, and enter the absolute path of the practice repository in **Project path**. Leave **Enable inspections and execution immediately** unchecked, then select **Add project ↗**. New projects start paused so you can finish setup first.
+2. In **Provider → Connections and models**, add a provider and enable the model you want to use. In **Model assignments**, select models for **Plan**, **Implementation / fixes**, and **Independent review**, then select **Save model assignments**. Connecting an account, fetching a catalog, and saving configuration do not trigger paid inference. **Test model** and starting the project can incur charges. A test may keep running on the server after the console times out.
+3. Open **Project settings → Verification checks** and select **Add check**. Enter `unit` as the check name, `python3` as the program, `-m`, `unittest`, and `discover` in three separate argument fields, and `.` as the working directory. To run only the exercise, open **Scan timing**, set **Scan timing settings** to **Project overrides**, and turn off **Project scan** and **Issues sync**. Under **Delivery mode**, keep **Keep locally** and select **Save settings**. Return to **Workspace**, select **Check again** in the readiness panel, and address any model connection, dependency, or check command issues until it says **Basic requirements are ready. Real tasks will verify the result.**
+4. In **Workspace**, select **+ Add goal**, enter the goal below, and select **Add to current project**. Then select **Start** and use **View task** in the goal receipt.
+
+   > Make `greet(name)` in `greet.py` trim whitespace around the name so `greet(" Ada ")` returns `Hello, Ada!`. Keep the existing test, add a regression test for the spaced name, and make `python3 -m unittest discover` pass.
+
+5. When verification passes, the task shows **Awaiting approval** and keeps the candidate locally. Select **Read code diff** to inspect the changes, then expand **Checks and run records** and open **Execution and improvement checks** and **Code review** to inspect the results. If verification fails or evidence is insufficient, use the same sections to see why. The local candidate completes this exercise. You can then select **Pause** and open **Records and usage** to see calls, tokens, and available cost estimates.
 
 Custom model IDs allow up to 256 characters. Display names are optional and default to the full ID. Custom display names allow up to 160 characters and survive catalog refreshes; names supplied by the service continue to follow catalog updates.
 
@@ -73,7 +83,7 @@ Model details distinguish documented model rules, conservative inference and man
 
 Desktop builds configured with update signing can check and download updates in the background, then install manually or when local work is idle. Updates are signature-verified and wait for local work to finish. Without signing configuration, download from the official releases page. See the [desktop guide](DESKTOP.en.md).
 
-Closing the window hides the app in the menu bar and active tasks continue. Choosing **Quit** from the menu bar stops the service started by the app. The current DMG uses a temporary signature and is not Apple-notarized.
+Closing the window hides the app in the menu bar and active tasks continue. Choosing **Quit** from the menu bar stops the service started by the app.
 
 Settings show separate results for **Check for desktop client updates** and **Check for backend service updates**. The bundled backend updates with the client. If the local service fails to start, open its local log directory from the runtime-machine recovery dialog.
 
@@ -99,7 +109,7 @@ Data and diagnostics shows recent backups and restore checks on the current mach
 - **Isolation and verification:** implementation and review use separate contexts. The host runs new behavior tests in isolation on the baseline and candidate, then runs frozen regression and full-candidate checks. Unsupported runners, high-risk, and performance tasks use independent acceptance; model claims do not establish success.
 - **Code review:** check correctness, security, maintainability, architecture, tests, and scope. Blocking findings or insufficient evidence stop delivery.
 - **Controlled delivery:** keep candidates local by default. Each project can opt into automatic PRs, merging after checks, and release or deployment through pinned workflows. When the blocking checks for a PR commit show only cancelled, stale, or startup-failure results for 10 consecutive observations, task details ask for manual CI review and show the first observation time, commit SHA, and check links supplied by GitHub.
-- **PR feedback loop:** delivery tracking associates PR conversation comments, reviews, and failed checks with the original task. A human change request or a failed check requeues the task within the retry budget and closes the superseded PR; if that PR is already merged, the merge commit is recorded and the task is blocked instead of reimplementing the same change. Each observation triggers once and a new attempt can trigger again. Ordinary comments only become untrusted context for later planning and never close a mergeable PR, and automation accounts do not drive replans. Inline comments and check logs are not collected.
+- **PR feedback loop:** delivery tracking associates PR conversation comments, reviews, and failed checks with the original task. A human change request or a failed check requeues the task within the retry budget and closes the superseded PR; if that PR is already merged, the merge commit is recorded and the task is blocked instead of reimplementing the same change. Each observation triggers once and a new attempt can trigger again. Ordinary comments serve as context for later planning without triggering a replan. When a human requests changes on the current candidate commit, the next attempt receives that review's inline comments. A temporary read failure leaves the original PR tracked so the next scan can retry. Automation accounts do not drive replans.
 - **Multiple projects and providers:** clone and manage repositories separately. The project selector shows both name and path so same-name repositories remain distinguishable, with support for official providers, gateways, local models, Codex, and OpenCode.
 
 ## Model Support

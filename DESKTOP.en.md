@@ -46,7 +46,7 @@ npm run --prefix desktop dev
 
 `npm run` uses uv to obtain and run the pinned Python 3.12 release, so a system `python3` is optional. The build records the engine's Python dependencies before installing build tools such as PyInstaller, then packages the engine as a standalone process. The app version comes from the Python package. Bundles are under `desktop/src-tauri/target/release/bundle/`.
 
-Builds use local ad-hoc signatures unless Apple Developer ID signing and notarization credentials are configured; macOS may show a security warning for ad-hoc builds. Server source hot-updates are disabled for an app-owned engine to prevent UI/engine version mismatch. Replacing the app preserves its data directory.
+Current public installers use local ad-hoc signatures, so macOS may show a security warning. Publishers can follow [macOS notarized candidate acceptance](RELEASING.en.md#macos-notarized-candidate-acceptance) for a separate Developer ID candidate and its first launch on a clean Mac. The desktop updater signature independently verifies the archive and version. Server source hot-updates are disabled for an app-owned engine to prevent UI/engine version mismatch. Replacing the app preserves its data directory.
 
 ## Software updates
 

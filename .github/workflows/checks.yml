@@ -109,7 +109,7 @@ jobs:
             modules: tests.test_runtime.RuntimeTest
           - name: 交接审计补齐
             os: ubuntu-latest
-            modules: tests.test_audit_environment tests.test_audit_evaluation tests.test_issue_480_safety tests.test_audit_evolution tests.test_batch_planning tests.test_cleanup_recovery tests.test_delivery_readiness_audit tests.test_desktop_update_boundaries tests.test_frontend_capabilities tests.test_native_audit_contracts tests.test_runtime_handoff tests.test_storage_acceptance
+            modules: tests.test_audit_environment tests.test_audit_evaluation tests.test_issue_480_safety tests.test_audit_evolution tests.test_evolution_admission tests.test_batch_planning tests.test_cleanup_recovery tests.test_delivery_readiness_audit tests.test_desktop_update_boundaries tests.test_frontend_capabilities tests.test_native_audit_contracts tests.test_runtime_handoff tests.test_storage_acceptance
           - name: 运行时适配与服务
             os: ubuntu-latest
             modules: tests.test_runtime.ConfigurationAndAdapterTest tests.test_runtime.ServerTest tests.test_revision_idempotency
@@ -132,10 +132,10 @@ jobs:
             modules: tests.test_generation_publication.AcceptancePublicationTest tests.test_generation_publication.PolicyPublicationTest tests.test_generation_publication.PublicationCreateIdentityTest tests.test_generation_publication.PublicationReapprovalTest tests.test_generation_publication.PublicationRecoveryTest tests.test_generation_publication.ReapprovedModePublicationTest tests.test_generation_publication.RuntimePublicationTest tests.test_generation_publication.SupersededGenerationIdentityTest
           - name: 发布与数据
             os: ubuntu-latest
-            modules: tests.test_audit_ledger tests.test_error_details tests.test_blocking_causes tests.test_history_budget tests.test_resource_pressure tests.test_resource_priority tests.test_deployment_observation tests.test_release tests.test_release_parallel tests.test_validation_planning tests.test_release_endpoints tests.test_delivery_binding tests.test_release_smoke tests.test_data_hardening tests.test_store tests.test_comprehensive_audit tests.test_audit_round3 tests.test_audit_round4 tests.test_audit_round5 tests.test_audit_round6 tests.test_task_lifecycle tests.test_task_groups tests.test_update_admission tests.test_dependency_dag tests.test_experiment_report tests.test_native_path_races tests.test_store_observability tests.test_config_history
+            modules: tests.test_audit_ledger tests.test_error_details tests.test_blocking_causes tests.test_history_budget tests.test_resource_pressure tests.test_resource_priority tests.test_deployment_observation tests.test_release tests.test_release_parallel tests.test_validation_planning tests.test_release_endpoints tests.test_delivery_binding tests.test_release_smoke tests.test_data_hardening tests.test_comprehensive_audit tests.test_audit_round3 tests.test_audit_round4 tests.test_audit_round6 tests.test_task_lifecycle tests.test_task_groups tests.test_update_admission tests.test_dependency_dag tests.test_experiment_report tests.test_native_path_races tests.test_store_observability tests.test_config_history
           - name: 模型与可靠性
             os: ubuntu-latest
-            modules: tests.test_model_center tests.test_reliability tests.test_recovery tests.test_task_value_feedback tests.test_tool_artifacts
+            modules: tests.test_model_center tests.test_reliability tests.test_recovery tests.test_policy_evaluation tests.test_task_value_feedback tests.test_tool_artifacts
           - name: 运营、发现与文档
             os: ubuntu-latest
             modules: tests.test_backend_hardening tests.test_catalog tests.test_docs tests.test_discovery_hardening tests.test_operability tests.test_usage_report tests.test_legacy_queue_import
@@ -346,10 +346,11 @@ jobs:
         with:
           context: .
           file: deploy/Dockerfile.worker
+          platforms: linux/amd64
           tags: adaptive-rsi-worker:local
           load: true
-          cache-from: type=gha,scope=worker-${{ hashFiles('deploy/Dockerfile.worker') }}
-          cache-to: type=gha,mode=max,scope=worker-${{ hashFiles('deploy/Dockerfile.worker') }}
+          cache-from: type=gha,scope=worker-${{ hashFiles('deploy/Dockerfile.worker') }}-${{ hashFiles('deploy/worker-cli/*') }}
+          cache-to: type=gha,mode=max,scope=worker-${{ hashFiles('deploy/Dockerfile.worker') }}-${{ hashFiles('deploy/worker-cli/*') }}
       - name: 验证 Linux 隔离、完整候选检查和真实 CLI 协议
         env:
           RSI_DOCKER_TESTS: '1'

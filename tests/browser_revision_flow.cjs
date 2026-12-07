@@ -154,7 +154,30 @@ async function checkRevisionFlow(browser, url, errors) {
         // The POST response precedes the detail refresh; wait for the new DOM before opening it.
         await revision.waitFor({state: 'attached'});
         await history.locator(':scope > summary').click();
-        await revision.locator(':scope > summary').click();
+        const detailRoute = '**/api/task-revision?*';
+        let requests = 0, releaseFailure;
+        const pendingFailure = new Promise(resolve => { releaseFailure = resolve; });
+        await page.route(detailRoute, async route => {
+          if (++requests > 1) return route.continue();
+          await pendingFailure;
+          await route.fulfill({status:503,json:{error:'fixture unavailable'}});
+        });
+        const status = revision.getByRole('status');
+        const summary = revision.locator(':scope > summary');
+        await summary.click();
+        await status.filter({hasText:'正在加载修订详情…'}).waitFor();
+        await summary.click();
+        await summary.click();
+        assert.equal(requests, 1);
+        releaseFailure();
+        await status.filter({hasText:'修订详情加载失败。'}).waitFor();
+        const retry = revision.getByRole('button', {name:'重试加载修订详情'});
+        await retry.evaluate(button => { button.focus(); button.click(); button.click(); });
+        await status.filter({hasText:'修订详情已加载。'}).waitFor();
+        assert.equal(requests, 2);
+        assert.equal(await retry.isVisible(), false);
+        assert.equal(await summary.evaluate(node => node === document.activeElement), true);
+        await page.unroute(detailRoute);
         await revision.getByText('旧候选已失效，后续运行将重新验证。', {exact: true}).waitFor();
         assert.ok((await revision.locator('pre').first().textContent()).includes('+验证精确修订快照'));
         await revision.getByText('修改后需求', {exact: true}).click();
@@ -169,6 +192,28 @@ async function checkRevisionFlow(browser, url, errors) {
         const receipt = JSON.parse(await require('node:fs/promises').readFile(await (await downloaded).path(), 'utf8'));
         assert.equal(receipt.complete, true);
         assert.ok(receipt.entries.some(entry => entry.data.reason === '补充边界条件' && entry.data.before.body_hash !== entry.data.after.body_hash));
+
+        let releaseStale;
+        const staleGate = new Promise(resolve => { releaseStale = resolve; });
+        await page.route(detailRoute, async route => {
+          await staleGate;
+          await route.fulfill({status:503,json:{error:'stale fixture response'}});
+        });
+        const olderRevision = history.locator('details').filter({has:page.locator('summary',{hasText:'长链接 https://example.test/'})}).first();
+        const staleStatus = olderRevision.locator('[role="status"]').first();
+        const staleNode = await staleStatus.elementHandle();
+        const requested = page.waitForRequest(request => new URL(request.url()).pathname === '/api/task-revision');
+        await olderRevision.locator(':scope > summary').click();
+        await requested;
+        await page.locator('#detail-dialog .close-dialog').click();
+        const staleResponse = page.waitForResponse(response => new URL(response.url()).pathname === '/api/task-revision');
+        releaseStale();
+        await (await staleResponse).finished();
+        // Wait beyond the former view's loading delay to catch either stale update.
+        await page.waitForTimeout(400);
+        assert.equal(await staleNode.textContent(), '');
+        assert.equal(await olderRevision.getByRole('button',{name:'重试加载修订详情'}).isVisible(),false);
+        await page.unroute(detailRoute);
       }
     } finally {
       await page.close();

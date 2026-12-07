@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from adaptive_rsi import queue_replay, telemetry, usage_report
+from adaptive_rsi import queue_replay, task_value_report, telemetry, usage_report
 from adaptive_rsi.dashboard import records
 from adaptive_rsi.store import Store, encode
 
@@ -88,17 +88,24 @@ def benchmark(count=10000, samples=3, budget_ms=5000, max_response_bytes=8 * 102
             store.close()
 
 
+SNAPSHOT_SIDECARS = ('-wal', '-shm', '-journal')
+
+
 def read_policy_history(path, start, end, project=None):
+    return _read_snapshot(path, usage_report.policy_history, start, end, project)
+
+
+def _read_snapshot(path, report, *args):
     # Immutable mode is for a completed standalone snapshot only. Reading a live
     # WAL database this way could silently miss committed records.
-    for suffix in ('-wal', '-shm', '-journal'):
+    for suffix in SNAPSHOT_SIDECARS:
         if Path(str(path) + suffix).exists():
             raise ValueError('Use a standalone SQLite snapshot with no WAL, SHM or journal sidecars')
     db = sqlite3.connect(path.as_uri() + '?mode=ro&immutable=1', uri=True)
     try:
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA query_only=ON')
-        return usage_report.policy_history(db, start, end, project)
+        return report(db, *args)
     finally:
         db.close()
 
@@ -108,6 +115,8 @@ def main(argv=None):
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--policy-replay', type=Path, help='read a redacted queue trace JSON')
     modes.add_argument('--policy-history', type=Path, help='read a standalone local SQLite snapshot')
+    modes.add_argument('--task-value', type=Path, help='report task value from a standalone redacted SQLite snapshot')
+    parser.add_argument('--boundaries', type=float, nargs='+', help='task-value window boundaries in Unix seconds')
     parser.add_argument('--start', type=float, help='history window start (inclusive Unix seconds)')
     parser.add_argument('--end', type=float, help='history window end (exclusive Unix seconds)')
     parser.add_argument('--project', help='limit historical cohorts to a project ID')
@@ -123,6 +132,14 @@ def main(argv=None):
     parser.add_argument('--output', type=Path)
     parser.add_argument('--enforce', action='store_true')
     arguments = parser.parse_args(argv)
+    snapshot = arguments.policy_history or arguments.task_value
+    offline = arguments.policy_replay or snapshot
+    if arguments.enforce and offline:
+        parser.error('--enforce applies only to the performance benchmark')
+    if arguments.task_value and (not arguments.boundaries or arguments.start is not None or arguments.end is not None):
+        parser.error('--task-value requires --boundaries in place of --start and --end')
+    if arguments.boundaries and not arguments.task_value:
+        parser.error('--boundaries applies only to --task-value')
     try:
         if arguments.policy_replay:
             trace = json.loads(arguments.policy_replay.read_text(encoding='utf-8'))
@@ -134,18 +151,18 @@ def main(argv=None):
                 parser.error('--policy-history requires --start and --end')
             result = read_policy_history(arguments.policy_history.resolve(), arguments.start, arguments.end,
                                          arguments.project)
+        elif arguments.task_value:
+            result = _read_snapshot(snapshot.resolve(), task_value_report.report, arguments.boundaries,
+                                    arguments.project)
         else:
             result = benchmark(arguments.tasks, arguments.samples, arguments.budget_ms)
     except (AttributeError, KeyError, OSError, TypeError, ValueError, sqlite3.Error) as exc:
         parser.error(str(exc))
-    if arguments.enforce and (arguments.policy_replay or arguments.policy_history):
-        parser.error('--enforce applies only to the performance benchmark')
     text = json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2) + '\n'
     if arguments.output:
-        if arguments.policy_replay or arguments.policy_history:
+        if offline:
             output = arguments.output.resolve()
-            if arguments.policy_history and output in [Path(str(arguments.policy_history.resolve()) + suffix)
-                                                        for suffix in ('-wal', '-shm', '-journal')]:
+            if snapshot and output in [Path(str(snapshot.resolve()) + suffix) for suffix in SNAPSHOT_SIDECARS]:
                 parser.error('Choose an output outside the SQLite snapshot sidecar paths')
             try:
                 with output.open('x', encoding='utf-8') as stream:

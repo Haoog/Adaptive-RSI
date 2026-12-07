@@ -32,13 +32,13 @@ class AuditEvolutionTest(unittest.TestCase):
         self.store.execute('INSERT INTO candidates(id,project,kind,status,content,evidence,created) VALUES (?,?,?,?,?,?,?)',
                            ('c', 'p', 'strategy', 'stable', encode({'guidance': 'new', 'triggers': []}), encode(evidence or {}), 1))
 
-    def setup_proposal(self, holdout_uses=0):
+    def setup_proposal(self, holdout_uses=0, cases_per_split=3):
         from tests.test_runtime import fixture, CHECKS
         from adaptive_rsi.config import DEFAULTS, merge
         from adaptive_rsi.gitops import git
         import threading
         repo = fixture(self.root / 'repo')
-        self.config = merge(DEFAULTS, {'evolution': {'min_cases_per_split': 1, 'repeats': 2}})
+        self.config = merge(DEFAULTS)
         self.calls = {'proposal': 0, 'trial': 0}
         self.prompts = []
         def invoke(stage, prompt, workspace, run):
@@ -48,19 +48,25 @@ class AuditEvolutionTest(unittest.TestCase):
         def execute(*args, **kwargs):
             self.calls['trial'] += 1
             assert kwargs.get('experiment') is True
-            return {'decision': 'pass' if args[7] else 'fail'}
+            # Two winning families per split keep the complete experiment below the promotion threshold.
+            return {'decision': 'pass' if args[7] and not args[2]['body'].endswith('extra-2') else 'fail'}
         runtime = self.evolution.runtime
         runtime.invoke = invoke
         runtime.active_strategies = lambda project: []
         runtime.execute_candidate = execute
         runtime.is_cancelled = lambda run: False
         runtime.dispatch_lock = threading.RLock()
+        base = git(repo, 'rev-parse', 'HEAD')
         for split in ('validation', 'holdout'):
-            spec = {'task': split + ' secret task', 'base': git(repo, 'rev-parse', 'HEAD'),
-                    'checks': CHECKS, 'source': 'real', 'signature': split,
-                    'repository': str(repo), 'overlay': None}
-            self.store.execute('INSERT INTO cases VALUES (?,?,?,?,?,?,?)',
-                               (split, 'p', split, split, encode(spec), holdout_uses if split == 'holdout' else 0, 1))
+            for index in range(cases_per_split):
+                suffix = '-extra-' + str(index) if index else ''
+                case = split + suffix
+                spec = {'task': split + ' secret task' + suffix, 'base': base,
+                        'checks': CHECKS, 'source': 'real', 'signature': case,
+                        'repository': str(repo), 'overlay': None}
+                self.store.execute('INSERT INTO cases VALUES (?,?,?,?,?,?,?)',
+                                   (case, 'p', case, split, encode(spec),
+                                    holdout_uses if split == 'holdout' else 0, 1))
         return {'id': 'p'}, repo, self.root / 'run', {'id': 'run', 'task': 'task', 'config': encode(self.config)}
 
     def ready_candidate(self, *, drift=False, unsampled_drift=False):
@@ -122,7 +128,7 @@ class AuditEvolutionTest(unittest.TestCase):
 
     def test_non_string_sources_are_excluded_and_safe_to_stratify(self):
         from adaptive_rsi.evolution import case_stratum, select_cases
-        args = self.setup_proposal()
+        args = self.setup_proposal(cases_per_split=1)
         for split in ('validation', 'holdout'):
             row = self.store.one('SELECT spec FROM cases WHERE id=?', (split,))
             spec = json.loads(row['spec'])
@@ -158,7 +164,7 @@ class AuditEvolutionTest(unittest.TestCase):
                 self.assertEqual(select_cases([legacy], 1, 'seed'), [legacy])
 
     def test_ambiguous_duplicate_source_keys_are_excluded_before_sampling(self):
-        args = self.setup_proposal()
+        args = self.setup_proposal(cases_per_split=1)
         # SQLite's json_type reads the first member; json.loads uses the last.
         # Both orders must be treated as ambiguous rather than sampled.
         for split, first, last in (('validation', 'real', {}), ('holdout', {}, 'real')):
@@ -172,7 +178,7 @@ class AuditEvolutionTest(unittest.TestCase):
         self.assertEqual(self.calls, {'proposal': 0, 'trial': 0})
 
     def test_escaped_duplicate_source_is_ambiguous_but_nested_source_is_not(self):
-        self.setup_proposal()
+        self.setup_proposal(cases_per_split=1)
         validation = json.loads(self.store.one('SELECT spec FROM cases WHERE id=?', ('validation',))['spec'])
         validation['extra'] = {'source': {'nested': True}}
         self.store.execute('UPDATE cases SET spec=? WHERE id=?', (encode(validation), 'validation'))
@@ -214,16 +220,16 @@ class AuditEvolutionTest(unittest.TestCase):
         args = self.setup_proposal()
         first = self.evolution.propose_and_evaluate(*args)
         self.assertEqual(first['status'], 'insufficient_evidence')
-        self.assertEqual(self.calls, {'proposal': 1, 'trial': 8})
+        self.assertEqual(self.calls, {'proposal': 1, 'trial': 24})
         candidates = self.store.query('SELECT id FROM candidates')
         second = self.evolution.propose_and_evaluate(*args)
         self.assertEqual(second['status'], 'insufficient_evidence')
         self.assertIn('force', second['reason'].lower())
-        self.assertEqual(self.calls, {'proposal': 1, 'trial': 8})
+        self.assertEqual(self.calls, {'proposal': 1, 'trial': 24})
         self.assertEqual(len(self.store.query('SELECT id FROM candidates')), len(candidates))
         forced = self.evolution.propose_and_evaluate(args[0], args[1], self.root / 'run-forced', args[3],
                                                      force=True)
-        self.assertEqual(self.calls, {'proposal': 2, 'trial': 16})
+        self.assertEqual(self.calls, {'proposal': 2, 'trial': 48})
         self.assertNotEqual(forced['candidate'], first['candidate'])
         self.assertEqual(len(self.store.query('SELECT id FROM candidates')), len(candidates) + 1)
         first_trials = json.loads(self.store.one('SELECT evidence FROM candidates WHERE id=?',
@@ -231,8 +237,8 @@ class AuditEvolutionTest(unittest.TestCase):
         forced_trials = json.loads(self.store.one('SELECT evidence FROM candidates WHERE id=?',
                                                   (forced['candidate'],))['evidence'])['trials']
         # 每个 trial 覆盖一个独立案例家族的一次重复中的 stable/candidate 对照。
-        self.assertEqual(len(first_trials), 4)
-        self.assertEqual(len(forced_trials), 4)
+        self.assertEqual(len(first_trials), 12)
+        self.assertEqual(len(forced_trials), 12)
         self.assertIsNot(first_trials, forced_trials)
         self.assertEqual(self.store.query('SELECT * FROM calls'), [])
 
@@ -446,7 +452,7 @@ class AuditEvolutionTest(unittest.TestCase):
         self.assertEqual(result['cost_state'], 'unknown_usage')
         self.assertTrue(result['cost_warning'])
 
-    def test_partial_usage_tokens_are_a_lower_bound_not_a_cost_ratio(self):
+    def test_partial_usage_tokens_leave_the_cost_ratio_unknown(self):
         """usage_known=False 但 tokens>0 的变体只覆盖了已知调用：cost_ratio 不得据此
         通过 max_cost_ratio，也不能标记为 cost_state='known'。"""
         def trials_with(stable, candidate):
@@ -465,7 +471,7 @@ class AuditEvolutionTest(unittest.TestCase):
         self.assertIsNone(result['cost_ratio'])
         self.assertFalse(result['cost_comparable'])
         self.assertNotEqual(result['cost_state'], 'known')
-        self.assertIn('lower bound', result['cost_warning'])
+        self.assertIn('ratio is unknown', result['cost_warning'])
 
         # 缺失 usage_known 键的历史证据同样不得按 tokens>0 兜底成已知成本。
         result = Evolution.decide(trials_with(
@@ -534,7 +540,7 @@ class AuditEvolutionTest(unittest.TestCase):
         records = self.store.query("SELECT * FROM candidates WHERE status='insufficient_evidence'")
         reservation = [json.loads(row['evidence']) for row in records if 'reservation' in json.loads(row['evidence'])]
         self.assertEqual(len(reservation), 1)
-        self.assertEqual(reservation[0]['reservation']['holdout'], ['holdout'])
+        self.assertEqual(reservation[0]['reservation']['holdout'], ['holdout', 'holdout-extra-1', 'holdout-extra-2'])
         self.assertIn('transport failed', reservation[0]['reason'])
 
     def test_inactive_development_is_filtered_before_limit_and_holdout_never_proposed(self):
@@ -546,7 +552,7 @@ class AuditEvolutionTest(unittest.TestCase):
         self.store.execute('INSERT INTO cases VALUES (?,?,?,?,?,?,?)',
                            ('active', 'p', 'active', 'development', encode({'task': 'active example'}), 0, 20))
         result = self.evolution.propose_and_evaluate(*args)
-        self.assertEqual(self.calls, {'proposal': 1, 'trial': 8})
+        self.assertEqual(self.calls, {'proposal': 1, 'trial': 24})
         self.assertNotIn('retired secret', self.prompts[0])
         self.assertNotIn('holdout secret task', self.prompts[0])
         self.assertIn('active example', self.prompts[0])
@@ -611,13 +617,13 @@ class AuditEvolutionTest(unittest.TestCase):
         # 并且不能给出“导入新 holdout”这类在该场景下无效的补救建议。
         args = self.setup_proposal()
         limit = self.config['evolution']['max_holdout_uses']
-        self.store.execute("UPDATE cases SET uses=? WHERE id='validation'", (limit,))
+        self.store.execute("UPDATE cases SET uses=? WHERE split='validation'", (limit,))
         result = self.evolution.propose_and_evaluate(*args)
         self.assertEqual(self.calls, {'proposal': 0, 'trial': 0})
         self.assertEqual(result['status'], 'insufficient_evidence')
         self.assertEqual(result['code'], 'evolution_validation_cases_exhausted')
-        self.assertIn('validation has 0 of 1 required cases', result['reason'])
-        self.assertIn('short by 1', result['reason'])
+        self.assertIn('validation has 0 of 3 required cases', result['reason'])
+        self.assertIn('short by 3', result['reason'])
         self.assertIn('import new, previously unused validation cases', result['reason'].lower())
         # 调高上限对本场景有效，因此不能被写成“无用”；holdout 一侧不得被判为不足。
         self.assertIn('raise evolution.max_holdout_uses', result['reason'])
@@ -627,13 +633,13 @@ class AuditEvolutionTest(unittest.TestCase):
     def test_both_exhausted_splits_are_reported_together(self):
         args = self.setup_proposal()
         limit = self.config['evolution']['max_holdout_uses']
-        self.store.execute("UPDATE cases SET uses=? WHERE id IN ('validation','holdout')", (limit,))
+        self.store.execute("UPDATE cases SET uses=? WHERE split IN ('validation','holdout')", (limit,))
         result = self.evolution.propose_and_evaluate(*args)
         self.assertEqual(self.calls, {'proposal': 0, 'trial': 0})
         self.assertEqual(result['status'], 'insufficient_evidence')
         self.assertEqual(result['code'], 'evolution_both_splits_exhausted')
-        self.assertIn('validation has 0 of 1 required cases', result['reason'])
-        self.assertIn('holdout has 0 of 1 fresh cases', result['reason'])
+        self.assertIn('validation has 0 of 3 required cases', result['reason'])
+        self.assertIn('holdout has 0 of 3 fresh cases', result['reason'])
 
     def test_long_term_failure_is_detected_after_initial_window(self):
         self.candidate({'monitor': {'passed': 1, 'failed': 0, 'runs': ['old']}})
@@ -1489,7 +1495,9 @@ class AuditEvolutionTest(unittest.TestCase):
         sealed = self.store.one("SELECT evidence FROM candidates WHERE project='p' AND kind='strategy' "
                                 "ORDER BY created DESC LIMIT 1")
         manifest = json.loads(sealed['evidence'])['dataset']['manifest']
-        self.assertEqual(sorted(item['case'] for item in manifest), ['holdout', 'validation'])
+        self.assertEqual(sorted(item['case'] for item in manifest),
+                         ['holdout', 'holdout-extra-1', 'holdout-extra-2',
+                          'validation', 'validation-extra-1', 'validation-extra-2'])
         self.assertEqual(self.store.one("SELECT uses FROM cases WHERE id='missing-overlay'")['uses'], 0)
 
     def test_manifest_sealed_while_overlay_was_unavailable_is_not_valid(self):
@@ -1513,8 +1521,8 @@ class AuditEvolutionTest(unittest.TestCase):
         self.store.execute('UPDATE cases SET spec=? WHERE id=?', (encode(plain), 'case'))
         self.assertTrue(self.evolution.verify_inputs('p', [{**item, 'spec': fingerprint(plain)}])['valid'])
 
-    def two_case_experiment(self):
-        """≥2 用例/集合且 min_cases_per_split=1：返回 (args, 抽中 id 列表, 未抽中 id 列表)。"""
+    def experiment_with_unsampled_cases(self):
+        """4 用例/集合且 min_cases_per_split=3：返回 (args, 抽中 id 列表, 未抽中 id 列表)。"""
         from adaptive_rsi.evolution import select_cases
         from adaptive_rsi.gitops import git
         from tests.test_runtime import CHECKS
@@ -1531,7 +1539,7 @@ class AuditEvolutionTest(unittest.TestCase):
         rows = {'validation': [c for c in eligible if c['split'] == 'validation'],
                 'holdout': [c for c in eligible if c['split'] == 'holdout' and c['uses'] == 0]}
         sampled = sorted({c['id'] for split, cases in rows.items()
-                          for c in select_cases(cases, 1, 'run')})
+                          for c in select_cases(cases, 3, 'run')})
         unsampled = sorted(c['id'] for cases in rows.values() for c in cases
                            if c['id'] not in sampled)
         self.assertEqual(len(unsampled), 2)
@@ -1549,7 +1557,7 @@ class AuditEvolutionTest(unittest.TestCase):
         self.evolution.runtime.execute_candidate = wrapped
 
     def test_unsampled_case_retirement_does_not_void_the_paid_experiment(self):
-        args, _, unsampled = self.two_case_experiment()
+        args, _, unsampled = self.experiment_with_unsampled_cases()
         self.mutate_cases_during_trials(unsampled)
         result = self.evolution.propose_and_evaluate(*args)
         evidence = self.evidence_of(result['candidate'])
@@ -1561,10 +1569,10 @@ class AuditEvolutionTest(unittest.TestCase):
         self.assertNotIn('Sealed experiment inputs', evidence['reason'])
         self.assertTrue(any('not selected for execution' in item
                             for item in evidence['promotion_review']['limitations']))
-        self.assertEqual(self.calls['trial'], 8)
+        self.assertEqual(self.calls['trial'], 24)
 
     def test_sampled_case_change_still_voids_the_experiment(self):
-        args, sampled, _ = self.two_case_experiment()
+        args, sampled, _ = self.experiment_with_unsampled_cases()
         self.mutate_cases_during_trials([sampled[0]])
         result = self.evolution.propose_and_evaluate(*args)
         evidence = self.evidence_of(result['candidate'])
@@ -1799,7 +1807,7 @@ class AuditEvolutionTest(unittest.TestCase):
         from adaptive_rsi.config import DEFAULTS, merge
         from adaptive_rsi.gitops import git
         from tests.test_runtime import CHECKS
-        args = self.setup_proposal()
+        args = self.setup_proposal(cases_per_split=1)
         self.config = merge(DEFAULTS, {'evolution': {'min_cases_per_split': 5, 'repeats': 2,
                                                      'ablation_cases': ablation_cases,
                                                      'auto_promote': auto_promote}})
@@ -3539,7 +3547,7 @@ class AuditEvolutionTest(unittest.TestCase):
         self.assertNotEqual(first_ids, other_ids)
 
     def test_plan_records_stratum_population_and_sample_counts(self):
-        args = self.setup_proposal()
+        args = self.setup_proposal(cases_per_split=1)
         from adaptive_rsi.config import DEFAULTS, merge
         from adaptive_rsi.gitops import git
         from tests.test_runtime import CHECKS
@@ -3577,10 +3585,11 @@ class AuditEvolutionTest(unittest.TestCase):
         from tests.test_runtime import CHECKS
         repo = args[1]
         base = git(repo, 'rev-parse', 'HEAD')
-        # 找一个 seeded hash 排在既有 validation 用例之前的 id：真实抽样按 uses 选中
-        # uses=0 的 'validation'；只有把未知 uses 当成 0 复算才会选中 alt。
+        # alt 的 hash 排在现有样本之前，但 uses=2 使其落选；抹掉 uses 后则会入选。
+        existing = {'validation', 'validation-extra-1', 'validation-extra-2'}
+        first_hash = min(fingerprint({'id': case, 'seed': 'run'}) for case in existing)
         alt = next(name for name in ('validation-alt-%d' % index for index in range(500))
-                   if fingerprint({'id': name, 'seed': 'run'}) < fingerprint({'id': 'validation', 'seed': 'run'}))
+                   if fingerprint({'id': name, 'seed': 'run'}) < first_hash)
         spec = {'task': 'validation secret task', 'base': base, 'checks': CHECKS, 'source': 'real',
                 'signature': alt, 'repository': str(repo), 'overlay': None}
         self.store.execute('INSERT INTO cases VALUES (?,?,?,?,?,?,?)',
@@ -3591,9 +3600,8 @@ class AuditEvolutionTest(unittest.TestCase):
         plan = json.loads(encode(evidence['preregistered_plan']['data']))
         self.assertEqual(plan['selection_seed'], 'run')
         self.assertEqual({row['id']: row['uses'] for row in plan['selection_population']['validation']},
-                         {'validation': 0, alt: 2})
-        self.assertEqual([row['id'] for row in plan['samples'] if row['split'] == 'validation'],
-                         ['validation'])
+                         {**dict.fromkeys(existing, 0), alt: 2})
+        self.assertEqual({row['id'] for row in plan['samples'] if row['split'] == 'validation'}, existing)
         verification = Evolution.verify_selection(plan)
         self.assertTrue(verification['valid'])
         self.assertEqual(verification['expected'], verification['observed'])
@@ -3607,7 +3615,7 @@ class AuditEvolutionTest(unittest.TestCase):
         self.assertFalse(changed['valid'])
         self.assertEqual(changed['reason'], 'sample_not_rederivable')
         self.assertIn('validation:' + alt, changed['expected'])
-        self.assertNotIn('validation:validation', changed['expected'])
+        self.assertEqual(len(set(verification['expected']) - set(changed['expected'])), 1)
         # 替换抽中样本或改样本记录的 prior_uses 同样不可复算。
         for mutate, reason in (
                 (lambda data: data['samples'].__setitem__(

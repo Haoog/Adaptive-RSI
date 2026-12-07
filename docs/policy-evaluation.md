@@ -2,7 +2,7 @@
 
 **简体中文** | [English](policy-evaluation.en.md)
 
-从仓库根目录运行。两种模式输出 JSON，可用 `--output` 写到一个新的文件。它们只读取显式指定的本地输入，不启动应用、联系模型或更新调度。
+从仓库根目录运行。以下离线模式输出 JSON，可用 `--output` 写到一个新的文件。它们只读取显式指定的本地输入，不启动应用、联系模型或更新调度。
 
 ## 回放合法任务队列
 
@@ -37,3 +37,22 @@ python3 -B scripts/benchmark_history.py \
 区间描述已观测样本的中间一半，不充当账单或下一个任务的费用保证。缺样时应读 `insufficient_samples` 和覆盖数。报告不会触发自动延迟。
 
 仓库中 [历史规模基准](validation/history-performance-20261028.json) 使用合成任务，[桌面用量评审](validation/desktop-task-usage-review-20261023.json) 记录验证结果。这两份材料均缺少实际准入时间窗、完整主线事件与可定价逐任务样本，无法用于测算真实生产收益或成本区间。
+
+## 报告任务价值
+
+```sh
+python3 -B scripts/benchmark_history.py \
+  --task-value /path/to/offline-snapshot.sqlite3 \
+  --boundaries 1700000000 1702592000 1705184000 --output task-value.json
+```
+
+沿用上面的脱敏独立快照要求。分析前固定范围与严格递增的 Unix 秒边界。相邻边界组成连续的 `[start, end)` 窗口。每个窗口纳入该时段创建的全部已记录任务，每个任务只归入一个窗口。`--project` 可选，需事先确定。JSON 按项目 ID 和任务来源分组，保留空窗口，事件与调用按该窗口的截止时间截断。窗口长度和任务距截止时间的长短会影响可见结果。
+
+- `tasks` 是组内任务分母。截止前开始但未结束的尝试计为未完成。其余任务只有在快照保留的 `tasks.updated` 位于创建时间与截止时间之间时才按保存的状态分类。终态包括 `completed`、`merged`、`failed`、`cancelled`、`expired`、`obsolete`、`rejected`、`pr_closed`、`unverified_merge`、`reverted`、`superseded`、`insufficient_evidence`。其他非空状态（包括待审批、PR 已打开、阻塞和等待预算）计入 `unfinished_tasks`，无法判断的计入 `unknown_state_tasks`。
+- `feedback` 统计窗口截止前结束的运行，按截止前最后一条匹配的 `value_feedback` 事件取人工评价。清除事件撤销先前评价。有用任务要求至少一次运行保留 `helpful`。同一任务多次运行可贡献多条评价，任务数去重。运行和任务均列出缺评价分母。
+- `adoption` 要求已合并的运行记录和完整合并提交 SHA。优先使用 GitHub 的实际合并时间 `github_merged_at`，即使巡检或运行结束发生在截止后。旧记录可用截止前的本地巡检时间 `merged_at` 证明当时已合并，但只能确定合并时间上界。`github_time_tasks` 和 `local_observation_tasks` 分别统计由两类证据确认的任务，同一任务优先归入 GitHub 时间。没有可信的实际合并时间且本地巡检在截止时或之后、缺失或无效时，计入 `uncertain_time_tasks`。`after_cutoff_receipt_tasks` 表示该任务有实际合并时间位于截止时或之后的收据，且没有更强的截止前证据或不确定的合并收据。`without_evidence_tasks` 是未能确认截止前采用的任务数。审批、打开的 PR、模型声称通过、外部使用和部署都不计入。
+- `rework` 仅计不同运行中至少两次记录了实际启动的实现阶段。它不衡量返工花费或完成程度。
+- `rollback` 在已确认采用的任务中检查原运行的 `reverted_by` 是否指向同项目已合并的回退任务运行。两次合并都须在截止前，且原合并时间上界须不晚于回退合并时间下界。实际合并时间可同时用作上界和下界。仅有本地观察时，回退运行的开始时间可用作下界。两端均有 GitHub 实际时间的确认回退计入 `github_time_tasks`，依赖本地观察界限的计入 `local_observation_tasks`。已关联的合并收据若无法确定截止或顺序，计入 `uncertain_time_tasks`，同时属于 `without_evidence_tasks`。
+- `cost.known_usd` 是该组在截止前创建的可定价调用的估算小计，按快照保留的用量和当时保存的费率计算，包含可定价的失败尝试。没有可定价调用时为 `null`，明确记录的零估算可以是 `0`。同时列出未知用量、未知价格、调用记录缺失和费用不完整的分母。任务级缺失项可以重叠，且截止时仍有运行的任务费用归为不完整。调用用量可能在截止后才写入快照，小计不能用作截止时点账单。组内所有任务均有完整费用记录且至少一次采用获得确认时，`cost.usd_per_confirmed_adoption` 给出总估算费用除以确认采用的任务数。其余情况为 `null`。
+
+报告标记 `coverage: limited`。仅凭快照无法验证源数据连续性、保留期或全部活动是否可追溯。已提交的公开材料中没有可用于此口径的脱敏连续快照。要生成实际统计，需要一份覆盖预先指定的连续期间、保留任务及其运行、合并与回退关联、人工评价与实现事件、调用用量及冻结费率的脱敏 SQLite 快照，并记录其来源、观察区间与已知缺口。合成测试仅验证报告行为。

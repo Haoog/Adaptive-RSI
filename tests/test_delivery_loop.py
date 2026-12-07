@@ -779,13 +779,14 @@ print('BOUNDARIES_OK')
 
         def view(url):
             if url == urls[2]:
-                raise RuntimeError("remote unavailable")
+                raise ProcessError({"stderr": "Authorization: Bearer credential-fixture"})
             return rows[urls.index(url)]
         commands = self.tick_with_remote(view)
         self.assertEqual([call[3] for call in commands], urls)
         self.assert_tracked_status(runs[:2])
         # 单条读失败只把该 run 记成 delivery_error，其它 run 的状态照常推进。
-        self.assertEqual(self.store.one("SELECT COUNT(*) AS n FROM events WHERE kind='delivery_error'")["n"], 1)
+        self.assertEqual(self.store.query("SELECT message FROM events WHERE kind='delivery_error'"),
+                         [{"message": "GitHub PR snapshot unavailable"}])
         self.assert_no_bulk_list_events()
         failed = self.store.one("SELECT result FROM runs WHERE id=?", (runs[2]["id"],))["result"]
         self.assertNotIn("delivery_status", json.loads(failed))
@@ -822,6 +823,227 @@ print('BOUNDARIES_OK')
         fresh = self.store.claim(self.project, self.runtime.config(self.project))
         self.assertEqual(fresh["task"], run["task"])
         self.assertEqual(len(pr_feedback_context(self.store, self.project, fresh["task"])), 3)
+
+    def inline_review_fixture(self):
+        url, head = "https://github.com/example/project/pull/1", "a" * 40
+        run = self.tracked_pr(url, head)
+        review = {"id": "PRR_kwDOExact", "body": "", "state": "CHANGES_REQUESTED",
+                  "author": {"login": "reviewer"}, "submittedAt": "2026-12-07T10:00:00Z"}
+        pr = {**self.pr_row(url, head), "reviews": [review], "reviewDecision": "CHANGES_REQUESTED"}
+        node = {"id": review["id"], "url": url + "#pullrequestreview-3456789012",
+                "state": review["state"], "commit": {"oid": head},
+                "author": {"__typename": "User", "login": "reviewer"},
+                "pullRequest": {key: pr[key] for key in ("url", "state", "headRefOid", "reviewDecision")}}
+        comment = {"id": 101, "pull_request_review_id": 3456789012, "original_commit_id": head,
+                   "pull_request_url": "https://api.github.com/repos/example/project/pulls/1",
+                   "user": {"login": "reviewer", "type": "User"}, "path": "calculator.py",
+                   "line": 12, "original_line": 11, "body": "Handle empty input here."}
+        return run, pr, node, comment
+
+    def test_inline_review_exact_paginated_evidence_precedes_close_and_is_deduplicated(self):
+        from adaptive_rsi.delivery import pr_feedback_context
+        run, pr, node, comment = self.inline_review_fixture()
+        commands = []
+        file_comment = dict(comment, id=102, line=None, original_line=None,
+                            body="Check this file. GH_TOKEN=credential-fixture")
+
+        def remote(argv, **kwargs):
+            commands.append(argv)
+            if argv[1:4] == ["pr", "close", pr["url"]]:
+                context = pr_feedback_context(self.store, self.project, run["task"])
+                evidence = context[-1]["inline_review"]
+                self.assertEqual(evidence["status"], "filtered_or_limited")
+                self.assertEqual(evidence["head"], pr["headRefOid"])
+                self.assertEqual([row["id"] for row in evidence["comments"]], [101, 102])
+                self.assertEqual(evidence["comments"][0], {"id": 101, "path": "calculator.py", "line": 12,
+                                                           "original_line": 11, "body": comment["body"]})
+                self.assertNotIn("line", evidence["comments"][1])
+                self.assertNotIn("credential-fixture", encode(context))
+                return ""
+            self.assertLessEqual(kwargs["timeout"], 4)
+            self.assertEqual(argv[:4], ["gh", "api", "--hostname", "github.com"])
+            if argv[4] == "graphql":
+                self.assertIn("id=" + node["id"], argv)
+                return encode({"data": {"node": node}})
+            self.assertEqual(argv[4:8], ["--include", "--method", "GET",
+                                        "repos/example/project/pulls/1/reviews/3456789012/comments"])
+            if "page=1" in argv:
+                return ('HTTP/2.0 200 OK\nLink: <https://other.invalid/untrusted>; rel="next"\n\n' +
+                        encode([comment, dict(comment, id=103, pull_request_review_id=123, body="other review")]))
+            self.assertIn("page=2", argv)
+            return "HTTP/2.0 200 OK\n\n" + encode([comment, file_comment,
+                dict(comment, id=104, original_commit_id="b" * 40, body="other commit"),
+                dict(comment, id=105, user={"login": "reviewer", "type": "Bot"}, body="bot reply")])
+
+        with patch("adaptive_rsi.delivery.pr_view", return_value=pr), \
+                patch("adaptive_rsi.delivery.checked", side_effect=remote):
+            tick(self.runtime, 1000)
+            tick(self.runtime, 1061)
+        self.assertEqual(len(commands), 4)
+        self.assertEqual(self.store.one("SELECT state FROM runs WHERE id=?", (run["id"],))["state"], "superseded")
+
+    def test_inline_review_failure_holds_close_and_retries_without_exposing_command_output(self):
+        from adaptive_rsi.delivery import pr_feedback_context
+        run, pr, node, comment = self.inline_review_fixture()
+        pr["statusCheckRollup"] = [{"name": "verify", "conclusion": "FAILURE"}]
+        other_url = "https://github.com/example/project/pull/2"
+        other = self.tracked_pr(other_url)
+        commands = []
+
+        def remote(argv, **kwargs):
+            commands.append(argv)
+            if argv[1:3] == ["pr", "close"]:
+                return ""
+            if argv[4] == "graphql":
+                return encode({"data": {"node": node}})
+            if "page=1" in argv:
+                return ('HTTP/2.0 200 OK\nLink: <unused>; rel="next"\n\n' + encode([comment]))
+            raise ProcessError({"stderr": "Authorization: Bearer credential-fixture"})
+
+        with patch("adaptive_rsi.delivery.pr_view", side_effect=lambda repo, url:
+                   pr if url == pr["url"] else self.pr_row(other_url, "head")), \
+                patch("adaptive_rsi.delivery.checked", side_effect=remote):
+            tick(self.runtime, 1000)
+        self.assertEqual([argv[1] for argv in commands], ["api", "api", "api"])
+        self.assert_tracked_status([other])
+        self.assertEqual(self.store.one("SELECT state FROM runs WHERE id=?", (run["id"],))["state"], "pr_open")
+        context = pr_feedback_context(self.store, self.project, run["task"])
+        self.assertEqual(context[-1]["inline_review"], {"status": "unavailable"})
+        self.assertFalse(self.store.query("SELECT key FROM settings WHERE key LIKE 'handled:%'"))
+        self.assertNotIn("credential-fixture", encode(context) + encode(self.store.query(
+            "SELECT message, data FROM events WHERE run=?", (run["id"],))))
+
+        with patch("adaptive_rsi.delivery.pr_view", side_effect=lambda repo, url:
+                   pr if url == pr["url"] else self.pr_row(other_url, "head")), \
+                patch("adaptive_rsi.delivery.checked", side_effect=[encode({"data": {"node": node}}),
+                                                                   "HTTP/2.0 200 OK\n\n" + encode([comment]), ""]) as gh:
+            tick(self.runtime, 1061)
+        self.assertEqual(gh.call_count, 3)
+        self.assertEqual(gh.call_args.args[0][1:3], ["pr", "close"])
+        self.assertEqual(self.store.one("SELECT state FROM runs WHERE id=?", (run["id"],))["state"], "superseded")
+        context = pr_feedback_context(self.store, self.project, run["task"])
+        self.assertEqual([row["inline_review"]["status"] for row in context if "inline_review" in row], ["complete"])
+
+    def test_inline_review_skips_four_newer_stale_reviews_before_reading_current_review(self):
+        from adaptive_rsi.delivery import pr_feedback_context
+        run, pr, node, comment = self.inline_review_fixture()
+        current = dict(pr["reviews"][0], commit={"oid": pr["headRefOid"]})
+        pr["reviews"] = [current] + [dict(current, id=f"PRR_Stale{index}", commit={"oid": "b" * 40},
+                                         submittedAt=f"2026-12-07T10:0{index + 1}:00Z") for index in range(4)]
+        pr["statusCheckRollup"] = [{"name": "verify", "conclusion": "FAILURE"}]
+
+        def remote(argv, **kwargs):
+            if argv[1:3] == ["pr", "close"]:
+                evidence = [row for row in pr_feedback_context(self.store, self.project, run["task"])
+                            if "inline_review" in row]
+                self.assertEqual([(row["id"], row["inline_review"]["comments"][0]["id"]) for row in evidence],
+                                 [(current["id"], comment["id"])])
+                self.assertEqual(len(self.store.query("SELECT key FROM settings WHERE key LIKE 'handled:%'")), 2)
+                return ""
+            if argv[4] == "graphql":
+                self.assertIn("id=" + current["id"], argv)
+                return encode({"data": {"node": node}})
+            self.assertIn("page=1", argv)
+            # GitHub returned exactly per_page rows without a next link.
+            self.assertEqual(argv[7], "repos/example/project/pulls/1/reviews/3456789012/comments")
+            return "HTTP/2.0 200 OK\r\n\r\n" + encode([dict(comment, id=comment["id"] + index) for index in range(20)])
+
+        with patch("adaptive_rsi.delivery.pr_view", return_value=pr), \
+                patch("adaptive_rsi.delivery.checked", side_effect=remote) as gh:
+            tick(self.runtime, 1000)
+        self.assertEqual([call.args[0][1:3] for call in gh.call_args_list],
+                         [["api", "--hostname"], ["api", "--hostname"], ["pr", "close"]])
+        saved = self.store.one("SELECT state FROM runs WHERE id=?", (run["id"],))
+        self.assertEqual(saved["state"], "superseded")
+
+    def test_inline_review_missing_snapshot_commit_uses_graphql_and_preserves_metadata_fallback(self):
+        run, pr, node, _comment = self.inline_review_fixture()
+        # An authoritative old commit rules out a trigger even when the snapshot omits commit.
+        old_node = dict(node, commit={"oid": "b" * 40})
+        with patch("adaptive_rsi.delivery.pr_view", return_value=pr), \
+                patch("adaptive_rsi.delivery.checked", return_value=encode({"data": {"node": old_node}})) as gh:
+            tick(self.runtime, 1000)
+            tick(self.runtime, 1061)
+        gh.assert_called_once()
+        self.assertEqual(self.store.one("SELECT state FROM runs WHERE id=?", (run["id"],))["state"], "pr_open")
+        self.assertFalse(self.store.query("SELECT key FROM settings WHERE key LIKE 'handled:%'"))
+
+        # A different legacy review has no commit in either response, so its body remains actionable.
+        legacy = dict(pr["reviews"][0], id="PRR_Legacy", body="Handle empty input here.")
+        pr["reviews"].append(legacy)
+        legacy_node = dict(node, id=legacy["id"], commit=None)
+        with patch("adaptive_rsi.delivery.pr_view", return_value=pr), \
+                patch("adaptive_rsi.delivery.checked", side_effect=[encode({"data": {"node": legacy_node}}), ""]) as gh:
+            tick(self.runtime, 1122)
+        self.assertEqual(gh.call_count, 2)
+        self.assertIn("id=" + legacy["id"], gh.call_args_list[0].args[0])
+        self.assertEqual(gh.call_args.args[0][1:3], ["pr", "close"])
+        self.assertEqual(self.store.one("SELECT state FROM runs WHERE id=?", (run["id"],))["state"], "superseded")
+
+    def test_inline_review_limit_waits_and_retries_without_starving_remaining_reviews(self):
+        from adaptive_rsi.delivery import pr_feedback_context
+        run, pr, node, comment = self.inline_review_fixture()
+        pr["reviews"] = [dict(pr["reviews"][0], id=f"PRR_Review{index}", commit={"oid": pr["headRefOid"]})
+                         for index in range(6)]
+        attempts, pages, closed = [], [], []
+        unavailable = {2, 3, 4, 5}
+
+        def remote(argv, **kwargs):
+            if argv[1:3] == ["pr", "close"]:
+                context = pr_feedback_context(self.store, self.project, run["task"])
+                evidence = {row["id"]: row["inline_review"]["comments"][0]["id"] for row in context
+                            if row.get("inline_review", {}).get("status") == "complete"}
+                self.assertEqual(evidence, {f"PRR_Review{index}": 101 + index for index in range(6)})
+                closed.append(argv[3])
+                return ""
+            if argv[4] == "graphql":
+                index = int(argv[-1][-1])
+                attempts.append(index)
+                observed = dict(node, id=f"PRR_Review{index}",
+                                url=f'{pr["url"]}#pullrequestreview-{3456789012 + index}')
+                if index in unavailable:
+                    if index % 2:
+                        raise ProcessError({"stderr": "temporary network failure"})
+                    observed["pullRequest"] = dict(node["pullRequest"], url=pr["url"] + "0")
+                return encode({"data": {"node": observed}})
+            index = int(argv[7].split("/")[-2]) - 3456789012
+            pages.append(index)
+            return "HTTP/2.0 200 OK\n\n" + encode([dict(comment, id=101 + index,
+                                                          pull_request_review_id=3456789012 + index)])
+
+        with patch("adaptive_rsi.delivery.pr_view", return_value=pr), \
+                patch("adaptive_rsi.delivery.checked", side_effect=remote):
+            tick(self.runtime, 1000)
+            self.assertEqual(attempts, [5, 4, 3, 2])
+            self.assertFalse(closed)
+            tick(self.runtime, 1061)
+            self.assertEqual(attempts[4:6], [1, 0])
+            self.assertEqual(pages, [1, 0])
+            self.assertFalse(closed)
+            self.assertFalse(self.store.query("SELECT key FROM settings WHERE key LIKE 'handled:%'"))
+            unavailable.clear()
+            tick(self.runtime, 1122)
+        self.assertEqual(sorted(pages), list(range(6)))
+        self.assertEqual(closed, [pr["url"]])
+        self.assertEqual(self.store.one("SELECT state FROM runs WHERE id=?", (run["id"],))["state"], "superseded")
+
+    def test_inline_review_skips_approved_automated_and_untracked_feedback(self):
+        run, pr, node, _comment = self.inline_review_fixture()
+        review = pr["reviews"][0]
+        approved = dict(review, id="PRR_Approved", state="APPROVED", submittedAt="2026-12-07T10:01:00Z")
+        bot = dict(review, id="PRR_Bot", author={"login": "example[bot]"})
+        for now, snapshot in enumerate((dict(pr, reviewDecision="APPROVED"),
+                                        dict(pr, reviews=[review, approved, bot])), start=1):
+            with patch("adaptive_rsi.delivery.pr_view", return_value=snapshot), \
+                    patch("adaptive_rsi.delivery.checked") as gh, patch("adaptive_rsi.delivery.merge_gate", return_value="waiting_review"):
+                tick(self.runtime, 1000 + now * 61)
+            gh.assert_not_called()
+        with patch("adaptive_rsi.delivery.pr_view", return_value=pr), \
+                patch("adaptive_rsi.delivery.checked", return_value=encode({"data": {"node": {
+                    **node, "pullRequest": {**node["pullRequest"], "url": pr["url"] + "0"}}}})) as gh:
+            tick(self.runtime, 1200)
+        self.assertEqual(gh.call_count, 1)
+        self.assertEqual(self.store.one("SELECT state FROM runs WHERE id=?", (run["id"],))["state"], "pr_open")
 
     def test_feedback_types_and_deduplication_across_observations(self):
         from adaptive_rsi.delivery import record_pr_feedback, _supersede_pr
@@ -1071,11 +1293,13 @@ print('BOUNDARIES_OK')
         outcome = {"pr": "https://github.com/example/project/pull/1", "replanned": True, "close_pending": True}
         self.store.execute("UPDATE runs SET state='superseded',result=? WHERE id=?", (encode(outcome), run["id"]))
         self.store.execute("UPDATE tasks SET state='queued' WHERE id=?", (run["task"],))
-        pr = {"state": "MERGED", "headRefOid": "head", "baseRefOid": "base", "mergeCommit": {"oid": "merged-sha"}}
+        pr = {"state": "MERGED", "headRefOid": "head", "baseRefOid": "base", "mergeCommit": {"oid": "merged-sha"},
+              "mergedAt": "2026-12-07T10:00:00.125Z"}
+        now = 1796637720
         with patch("adaptive_rsi.delivery.pr_view", return_value=pr), \
                 patch("adaptive_rsi.delivery.checked") as remote, \
                 patch("adaptive_rsi.delivery.feedback") as feedback:
-            tick(self.runtime, time.time())
+            tick(self.runtime, now)
         # 已合入的 PR 不需要任何远端写；合并证据要能被合并后验证与发布推进接手。
         remote.assert_not_called()
         feedback.assert_called_once()
@@ -1083,6 +1307,8 @@ print('BOUNDARIES_OK')
         self.assertEqual(row["state"], "merged")
         result = json.loads(row["result"])
         self.assertEqual(result["merged_sha"], "merged-sha")
+        self.assertEqual(result["github_merged_at"], 1796637600.125)
+        self.assertEqual(result["merged_at"], now)
         self.assertEqual(result["delivery_status"], "merged")
         self.assertEqual(result["close_status"], "merged")
         self.assertFalse(result["close_pending"])
@@ -1158,15 +1384,32 @@ print('BOUNDARIES_OK')
 
     def test_manual_merge_without_merge_intent_records_external_source(self):
         run = self.tracked_pr()
-        pr = {"state": "MERGED", "headRefOid": "head", "baseRefOid": "base", "mergeCommit": {"oid": "merged-sha"}}
+        pr = {"state": "MERGED", "headRefOid": "head", "baseRefOid": "base", "mergeCommit": {"oid": "merged-sha"},
+              "mergedAt": "2026-12-07T10:00:00Z"}
+        now = 1796637720
         # 人工合并：无 merge-intent，结构校验通过后正常收尾但不宣称本地发起。
-        with patch("adaptive_rsi.delivery.pr_view", return_value=pr), \
+        with patch("adaptive_rsi.delivery.checked", return_value=encode(pr)) as command, \
                 patch("adaptive_rsi.delivery.feedback") as feedback:
-            tick(self.runtime, 120)
+            tick(self.runtime, now)
+        command.assert_called_once()
+        self.assertIn("mergedAt", command.call_args.args[0][-1].split(","))
+        feedback.assert_called_once()
         row = self.store.one("SELECT state,result FROM runs WHERE id=?", (run["id"],))
         self.assertEqual(row["state"], "merged")
-        self.assertFalse(json.loads(row["result"]).get("merged_by_local", False))
+        result = json.loads(row["result"])
+        self.assertFalse(result.get("merged_by_local", False))
+        self.assertEqual(result["github_merged_at"], 1796637600)
+        self.assertEqual(result["merged_at"], now)
         self.assertIsNone(self.store.setting("merge-intent:" + run["id"]))
+
+    def test_github_merged_at_rejects_untrusted_values_without_touching_local_clock(self):
+        from adaptive_rsi.delivery import _record_github_merge_time
+        for value in (None, 1796637600, True, {}, "2026-12-07", "2026-12-07T10:00:00",
+                      "2026-12-07 10:00:00Z", "2026-02-30T10:00:00Z", "2026-12-07T10:00:00Z\n"):
+            with self.subTest(value=value):
+                outcome = {"merged_at": 120}
+                _record_github_merge_time(outcome, {"mergedAt": value})
+                self.assertEqual(outcome, {"merged_at": 120})
 
     def test_merge_intent_preserved_if_reconciled_run_update_fails(self):
         run = self.tracked_pr()
@@ -1988,11 +2231,14 @@ print('BOUNDARIES_OK')
 
     def test_merged_retargeted_pr_is_unverified_and_does_not_confirm_feedback(self):
         run = self.tracked_pr()
-        pr = {"state": "MERGED", "headRefOid": "head", "baseRefOid": "base", "baseRefName": "other", "mergeCommit": {"oid": "external"}}
+        pr = {"state": "MERGED", "headRefOid": "head", "baseRefOid": "base", "baseRefName": "other",
+              "mergeCommit": {"oid": "external"}, "mergedAt": "2026-12-07T10:00:00Z"}
         with patch("adaptive_rsi.delivery.pr_view", return_value=pr), patch("adaptive_rsi.delivery.feedback") as feedback:
             tick(self.runtime)
         feedback.assert_not_called()
-        self.assertEqual(self.store.one("SELECT state FROM runs WHERE id=?", (run["id"],))["state"], "unverified_merge")
+        saved = self.store.one("SELECT state,result FROM runs WHERE id=?", (run["id"],))
+        self.assertEqual(saved["state"], "unverified_merge")
+        self.assertNotIn("github_merged_at", json.loads(saved["result"]))
 
     def test_pause_during_remote_base_check_prevents_merge(self):
         self.tracked_pr()

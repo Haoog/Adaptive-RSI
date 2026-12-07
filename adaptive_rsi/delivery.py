@@ -3,6 +3,7 @@ import html
 import hashlib
 import re
 import time
+from datetime import datetime
 from pathlib import Path
 
 from .config import fingerprint, merge
@@ -184,11 +185,25 @@ def baseline(runtime, project, config):
 # 稳定 502/504（GraphQL 网关约 10 秒上限），且满页无法证明没有下一页；受跟踪
 # PR 数量很小，逐条精确读（实测 PR #450 为 0.67 秒/9.7KB）比一次失败的批量读更可靠。
 PR_FIELDS = ("url,state,headRefOid,headRefName,headRepository,headRepositoryOwner,baseRefOid,baseRefName,"
-             "mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,mergeCommit,isDraft,comments,reviews")
+             "mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,mergeCommit,mergedAt,isDraft,comments,reviews")
+
+
+def _record_github_merge_time(outcome, pr):
+    value = pr.get("mergedAt")
+    if not isinstance(value, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z", value):
+        return
+    try:
+        outcome["github_merged_at"] = datetime.fromisoformat(value[:-1] + "+00:00").timestamp()
+    except ValueError:
+        pass
 
 
 def pr_view(repo, url):
-    return json.loads(checked(["gh", "pr", "view", url, "--repo", repo, "--json", PR_FIELDS]))
+    try:
+        return json.loads(checked(["gh", "pr", "view", url, "--repo", repo, "--json", PR_FIELDS]))
+    except (ProcessError, OSError, ValueError):
+        raise RuntimeError("GitHub PR snapshot unavailable") from None
 
 
 def _pr_feedback_prefix(project, task):
@@ -200,35 +215,249 @@ BOT_LOGINS = {"github-actions", "dependabot", "renovate", "copilot-pull-request-
               "copilot", "codex", "chatgpt-codex-connector"}
 
 
-def record_pr_feedback(store, run, url, pr, actionable_ci=True):
+INLINE_REVIEW_LIMIT = 4
+INLINE_PAGE_LIMIT = 3
+INLINE_PAGE_SIZE = 20
+INLINE_COMMENT_LIMIT = 12
+INLINE_READ_SECONDS = 12
+_INLINE_REVIEW_QUERY = """
+query($id: ID!) {
+  node(id: $id) {
+    ... on PullRequestReview {
+      id url state author { __typename login } commit { oid }
+      pullRequest { url state headRefOid reviewDecision }
+    }
+  }
+}
+"""
+_INLINE_SECRET = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]+)\b"
+    r"|(\b(?:bearer\s+|[\w-]{0,64}(?:api[_-]?key|token|password|secret)['\"]?\s*[=:]\s*['\"]?))[^\s,;]+"
+    r"|https?://[^\s/]+@", re.I
+)
+_INLINE_RETRY = {"unavailable", "identity_mismatch"}
+_INLINE_DEFERRED = _INLINE_RETRY | {"review_limit"}
+_INLINE_NON_ACTIONABLE = _INLINE_DEFERRED | {"ineligible", "commit_mismatch"}
+_INLINE_COMPLETE = {"complete", "filtered_or_limited", "ineligible", "commit_mismatch", "commit_unavailable"}
+
+
+def _feedback_author(row):
+    login = _dict_field(row, "author").get("login")
+    return login.lower() if isinstance(login, str) else ""
+
+
+def _automated_feedback(row):
+    author = _dict_field(row, "author")
+    login = _feedback_author(row)
+    return (login.endswith("[bot]") or login in BOT_LOGINS or author.get("is_bot") is True or
+            author.get("isBot") is True or author.get("__typename") not in (None, "User") or
+            author.get("type") not in (None, "User") or "<!-- gh-aw-agentic-workflow:" in row["body"])
+
+
+def _changes_requested(pr, row):
+    if row.get("state") != "CHANGES_REQUESTED" or pr.get("reviewDecision") == "APPROVED":
+        return False
+    login, submitted = _feedback_author(row), row.get("submittedAt")
+    return not (login and isinstance(submitted, str) and any(
+        isinstance(other, dict) and other.get("state") == "APPROVED" and
+        _feedback_author(other) == login and isinstance(other.get("submittedAt"), str) and
+        other["submittedAt"] > submitted for other in pr.get("reviews") or []))
+
+
+def _inline_comment(row, head, login, review_id, pr_api_url):
+    body, path, comment_id = row.get("body"), row.get("path"), row.get("id")
+    author = _dict_field(row, "user")
+    if (author.get("type") != "User" or _feedback_author({"author": author}) != login or
+            row.get("pull_request_url") != pr_api_url or row.get("pull_request_review_id") != review_id or
+            row.get("original_commit_id") != head or not isinstance(body, str) or
+            not isinstance(path, str) or not path or len(path) > 1024 or
+            any(part in ("", ".", "..") for part in path.split("/")) or
+            re.search(r"[\\\x00-\x1f\x7f]", path) or _INLINE_SECRET.search(path) or
+            type(comment_id) is not int or not 0 < comment_id < 2**63 or
+            _automated_feedback({"author": author, "body": body})):
+        return None
+    text = _INLINE_SECRET.sub(lambda match: (match[1] or "") + "[redacted]", body)
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text).strip()
+    if not text:
+        return None
+    item = {"id": comment_id, "path": path, "body": text[:2000]}
+    for field in ("line", "original_line"):
+        value = row.get(field)
+        if type(value) is int and 0 < value <= 2**31 - 1:
+            item[field] = value
+    if len(text) > 2000:
+        item["truncated"] = True
+    return item
+
+
+def _read_inline_review(review, url, head, deadline, cancel):
+    """Resolve the review node to its REST ID and page the review-specific endpoint."""
+    from .discovery import _github_response
+
+    def read(args):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError("Inline review read budget exhausted")
+        return checked(["gh", "api", "--hostname", "github.com", *args], timeout=min(4, remaining), cancel=cancel)
+
+    login = _feedback_author(review)
+    try:
+        response = json.loads(read(["graphql", "-f", "query=" + _INLINE_REVIEW_QUERY, "-f", "id=" + review["id"]]))
+        node = _dict_field(_dict_field(response, "data"), "node")
+        if not isinstance(response, dict) or response.get("errors") or node.get("id") != review["id"]:
+            return {"status": "unavailable"}
+        review_url = node.get("url")
+        match = re.fullmatch(re.escape(url) + r"#pullrequestreview-([1-9][0-9]{0,18})", review_url or "")
+        if not match:
+            return {"status": "identity_mismatch"}
+        review_id = int(match[1])
+        if review_id >= 2**63:
+            return {"status": "identity_mismatch"}
+        linked_pr = _dict_field(node, "pullRequest")
+        if (linked_pr.get("url") != url or linked_pr.get("state") != "OPEN" or
+                linked_pr.get("headRefOid") != head):
+            return {"status": "identity_mismatch"}
+        if (node.get("state") != "CHANGES_REQUESTED" or linked_pr.get("reviewDecision") == "APPROVED" or
+                _dict_field(node, "author").get("__typename") != "User" or _feedback_author(node) != login):
+            return {"status": "ineligible"}
+        oid = _dict_field(node, "commit").get("oid")
+        if oid != head:
+            known_head = _dict_field(review, "commit").get("oid") == head
+            if not isinstance(oid, str) or not re.fullmatch(r"[a-f0-9]{40}", oid):
+                return {"status": "unavailable" if known_head else "commit_unavailable"}
+            return {"status": "identity_mismatch" if known_head else "commit_mismatch"}
+        owner, repository, _, number = url.split("/", 3)[3].split("/")
+        pr_path = f"repos/{owner}/{repository}/pulls/{number}"
+        endpoint = f"{pr_path}/reviews/{review_id}/comments"
+        comments = {}
+        omitted = False
+        for page in range(1, INLINE_PAGE_LIMIT + 1):
+            raw, headers, status = _github_response(read(["--include", "--method", "GET", endpoint,
+                                                         "-f", "per_page=" + str(INLINE_PAGE_SIZE),
+                                                         "-f", "page=" + str(page)]))
+            rows = json.loads(raw)
+            if status != 200 or not isinstance(rows, list) or len(rows) > INLINE_PAGE_SIZE:
+                return {"status": "unavailable"}
+            for row in rows:
+                if not isinstance(row, dict):
+                    return {"status": "unavailable"}
+                item = _inline_comment(row, head, login, review_id, "https://api.github.com/" + pr_path)
+                if item is None:
+                    omitted = True
+                elif item["id"] in comments or len(comments) < INLINE_COMMENT_LIMIT:
+                    comments[item["id"]] = item
+                else:
+                    omitted = True
+            has_next = re.search(r';\s*rel="next"', headers.get("link", ""), re.I)
+            if not has_next:
+                return {"status": "filtered_or_limited" if omitted else "complete",
+                        "comments": list(comments.values())}
+        return {"status": "filtered_or_limited", "comments": list(comments.values())}
+    except (ProcessError, OSError, ValueError, TypeError):
+        # CLI stderr, GraphQL errors and response fragments can contain credentials.
+        return {"status": "unavailable"}
+
+
+def _review_feedback_key(run, review_id):
+    prefix = _pr_feedback_prefix(run["project"], run["task"])
+    return prefix + hashlib.sha256(encode(["review", review_id]).encode("utf-8")).hexdigest()
+
+
+def _inline_feedback_key(run, url, review_id):
+    identity = encode(["inline", run["id"], url, review_id]).encode("utf-8")
+    return _pr_feedback_prefix(run["project"], run["task"]) + hashlib.sha256(identity).hexdigest()
+
+
+def _review_on_other_commit(row, head):
+    oid = _dict_field(row, "commit").get("oid")
+    return (isinstance(head, str) and isinstance(oid, str) and
+            bool(re.fullmatch(r"[a-f0-9]{40}", oid)) and oid != head)
+
+
+def _inline_review_evidence(store, run, pr, url, repo, head, cancel, now):
+    if pr.get("state") != "OPEN" or pr.get("reviewDecision") == "APPROVED":
+        return {}
+    matched = (pr.get("url") == url and pr.get("headRefOid") == head and
+               re.fullmatch(r"[a-f0-9]{40}", head) and
+               re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) and
+               re.fullmatch(r"https://github\.com/" + re.escape(repo) + r"/pull/[1-9][0-9]{0,18}", url, re.I))
+    results, pending = {}, {}
+    for row in reversed(pr.get("reviews") or []):
+        if (not isinstance(row, dict) or not isinstance(row.get("body"), str) or
+                _review_on_other_commit(row, head) or not _feedback_author(row) or
+                _automated_feedback(row) or not _changes_requested(pr, row)):
+            continue
+        review_id = row.get("id")
+        if (not isinstance(review_id, str) or not re.fullmatch(r"[A-Za-z0-9_+=/-]{1,128}", review_id) or
+                review_id in results or review_id in pending):
+            continue
+        if store.setting("handled:" + _review_feedback_key(run, review_id)) is not None:
+            continue
+        known_head = _dict_field(row, "commit").get("oid") == head
+        if not matched:
+            status = "identity_mismatch" if known_head and pr.get("headRefOid") == head else "tracking_identity_unavailable"
+            results[review_id] = {"status": status}
+            continue
+        key = _inline_feedback_key(run, url, review_id)
+        saved = _dict_field(store.setting(key), "inline_review")
+        status = saved.get("status")
+        if (saved.get("head") == head and status in _INLINE_COMPLETE and
+                not (known_head and status in {"commit_mismatch", "commit_unavailable"})):
+            results[review_id] = saved
+            continue
+        # Retry the least recently attempted reviews first. Successful reads remain
+        # available to the next round and no longer use the network budget.
+        last_attempt = store.setting("inline-review-attempt:" + key)
+        attempted_at = None
+        if isinstance(last_attempt, dict) and last_attempt.get("head") == head:
+            attempted_at = last_attempt.get("at")
+        pending[review_id] = (row, attempted_at if type(attempted_at) in (int, float) else float("-inf"))
+    deadline = time.monotonic() + INLINE_READ_SECONDS
+    for index, (review_id, (row, _)) in enumerate(sorted(pending.items(), key=lambda item: item[1][1])):
+        if index >= INLINE_REVIEW_LIMIT or time.monotonic() >= deadline:
+            results[review_id] = {"status": "review_limit"}
+            continue
+        result = _read_inline_review(row, url, head, deadline, cancel)
+        if result["status"] in _INLINE_RETRY:
+            store.put_setting("inline-review-attempt:" + _inline_feedback_key(run, url, review_id),
+                              {"head": head, "at": now})
+        results[review_id] = {**result, "head": head} if result["status"] in _INLINE_COMPLETE else result
+    return results
+
+
+def record_pr_feedback(store, run, url, pr, actionable_ci=True, inline_reviews=None, review_head=None):
     """Append distinct observations without changing task state or run evidence."""
     observations = []
+    inline_reviews = inline_reviews or {}
     for field, kind in (("comments", "comment"), ("reviews", "review")):
         for row in pr.get(field) or []:
-            if isinstance(row, dict) and isinstance(row.get("body"), str):
-                author = row.get("author") or {}
-                login = author.get("login", "").lower() if isinstance(author, dict) else ""
-                # 自动账号的评论与评审都不能驱动重排，否则一个自动评审机器人
-                # 就能反复关掉交付 PR；人类反馈照常处理。
-                if (login.endswith("[bot]") or login in BOT_LOGINS or
-                        "<!-- gh-aw-agentic-workflow:" in row["body"]):
-                    continue
-                fallback = row.get("url") or encode([author, row.get("createdAt"), row.get("submittedAt"), row.get("commit")])
-                observations.append({"kind": kind, "id": row.get("id") or fallback, "body": row["body"],
-                                     "state": row.get("state"), "url": row.get("url"),
-                                     "author": row.get("author"), "updated_at": row.get("updatedAt")})
+            if not isinstance(row, dict) or not isinstance(row.get("body"), str) or _automated_feedback(row):
+                continue
+            author = row.get("author") or {}
+            fallback = row.get("url") or encode([author, row.get("createdAt"), row.get("submittedAt"), row.get("commit")])
+            item = {"kind": kind, "id": row.get("id") or fallback, "body": row["body"],
+                    "state": row.get("state"), "url": row.get("url"),
+                    "author": row.get("author"), "updated_at": row.get("updatedAt")}
+            actionable_review = (kind == "review" and _changes_requested(pr, row) and
+                                 not _review_on_other_commit(row, review_head or pr.get("headRefOid")))
+            if actionable_review and isinstance(item["id"], str) and item["id"] in inline_reviews:
+                item["inline_review"] = inline_reviews[item["id"]]
+                actionable_review = item["inline_review"]["status"] not in _INLINE_NON_ACTIONABLE
+            observations.append((item, actionable_review))
     for row in pr.get("statusCheckRollup") or []:
         if not isinstance(row, dict) or (row.get("conclusion") or row.get("state")) not in CHECK_TERMINAL_STATES:
             continue
         if not (row.get("name") or row.get("context")):
             continue
-        observations.append({"kind": "ci", "name": row.get("name") or row.get("context"),
-                             "state": row.get("conclusion") or row.get("state"),
-                             "url": row.get("detailsUrl") or row.get("targetUrl"),
-                             "head": pr.get("headRefOid")})
+        observations.append(({"kind": "ci", "name": row.get("name") or row.get("context"),
+                              "state": row.get("conclusion") or row.get("state"),
+                              "url": row.get("detailsUrl") or row.get("targetUrl"),
+                              "head": pr.get("headRefOid")}, False))
     prefix = _pr_feedback_prefix(run["project"], run["task"])
     actionable = []
-    for item in observations:
+    # Keep enriched reviews inside the existing planning context window when other feedback is plentiful.
+    observations.sort(key=lambda observation: "inline_review" in observation[0])
+    for item, actionable_review in observations:
         # CI 身份按运行区分：同一个 PR 反复观测不会重排，新一轮尝试仍能重排一次。
         # 非 CI 身份用 GitHub 稳定键（review/comment id，退化到 url 或提交时间戳），
         # 不纳入 body/updated_at：评审者编辑同一条评审不产生新信号，
@@ -237,17 +466,22 @@ def record_pr_feedback(store, run, url, pr, actionable_ci=True):
             identity_data = ["ci", run["id"], item["name"], item["state"]]
         else:
             identity_data = [item["kind"], item["id"]]
-        identity = prefix + hashlib.sha256(encode(identity_data).encode("utf-8")).hexdigest()
+        identity = (_review_feedback_key(run, item["id"]) if item["kind"] == "review" else
+                    prefix + hashlib.sha256(encode(identity_data).encode("utf-8")).hexdigest())
         item.update(run=run["id"], pr=url)
         payload = encode(item)
-        key = prefix + hashlib.sha256(payload.encode("utf-8")).hexdigest()
-        store.execute("INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)", (key, payload))
+        if "inline_review" in item:
+            # A retry updates the evidence for this review rather than leaving an obsolete gap in the prompt.
+            key = _inline_feedback_key(run, url, item["id"])
+            store.execute("INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                          (key, payload))
+        else:
+            key = prefix + hashlib.sha256(payload.encode("utf-8")).hexdigest()
+            store.execute("INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)", (key, payload))
         # 只有客观信号才重排：可归因的失败检查，或仍未被后续批准覆盖的修改请求。
         # 未决结论（取消/作废/启动失败）只作为后续规划的上下文，绝不触发重排与关 PR。
         # 普通评论（包括「LGTM」这类赞许）同样只作为上下文。
-        if ((item["kind"] == "ci" and actionable_ci and item["state"] in CHECK_FAILURE_STATES) or
-                (item["kind"] == "review" and item.get("state") == "CHANGES_REQUESTED" and
-                 pr.get("reviewDecision") != "APPROVED")):
+        if (item["kind"] == "ci" and actionable_ci and item["state"] in CHECK_FAILURE_STATES) or actionable_review:
             actionable.append(identity)
     return actionable
 
@@ -256,7 +490,8 @@ def pr_feedback_context(store, project, task):
     prefix = _pr_feedback_prefix(project, task)
     rows = store.query("SELECT value FROM settings WHERE key>=? AND key<? ORDER BY rowid DESC LIMIT 20", (prefix, prefix + "~"))
     result = []
-    for row in reversed(rows):
+    inline_text_remaining = 16000
+    for row in rows:
         try:
             item = json.loads(row["value"])
         except (TypeError, ValueError):
@@ -266,8 +501,23 @@ def pr_feedback_context(store, project, task):
         if isinstance(item.get("body"), str) and len(item["body"]) > 4000:
             item["body"] = item["body"][:4000]
             item["truncated"] = True
+        inline = _dict_field(item, "inline_review")
+        if isinstance(inline.get("comments"), list):
+            comments = []
+            for comment in inline["comments"]:
+                if (not isinstance(comment, dict) or not isinstance(comment.get("path"), str) or
+                        not isinstance(comment.get("body"), str)):
+                    inline["context_limited"] = True
+                    continue
+                cost = len(comment["path"]) + len(comment["body"])
+                if cost > inline_text_remaining:
+                    inline["context_limited"] = True
+                    break
+                inline_text_remaining -= cost
+                comments.append(comment)
+            inline["comments"] = comments
         result.append(item)
-    return result
+    return list(reversed(result))
 
 
 _PROTECTION_CACHE = {}
@@ -1354,6 +1604,7 @@ def _close_superseded_pr(store, run, outcome, repo, pr, cancelled, now, generati
         if isinstance(oid, str) and oid:
             outcome["merged_sha"] = oid
             outcome["merged_at"] = now
+            _record_github_merge_time(outcome, pr)
             outcome["delivery_status"] = "merged"
             outcome["close_pending"] = False
             state = "merged"
@@ -1578,7 +1829,7 @@ def _recover_superseded_receipt(runtime, project, run, config, now):
         return
     records = json.loads(checked(['gh', 'pr', 'list', '--repo', repo, '--state', 'all',
         '--head', branch, '--limit', '100', '--json',
-        'url,state,headRefOid,headRefName,headRepository,headRepositoryOwner,baseRefName,mergeCommit']))
+        'url,state,headRefOid,headRefName,headRepository,headRepositoryOwner,baseRefName,mergeCommit,mergedAt']))
     if not isinstance(records, list) or len(records) >= 100:
         raise ValueError('Incomplete PR recovery response')
     matches = []
@@ -1657,6 +1908,7 @@ def _recover_superseded_receipt(runtime, project, run, config, now):
                 outcome.update(delivery_status='merged', merged_at=now, close_pending=False)
                 if isinstance(oid, str) and oid:
                     outcome['merged_sha'] = oid
+                    _record_github_merge_time(outcome, pr)
                     # 合并提交已经落在主线上：与正常合并路径一致把运行推进到 merged，
                     # 让 tick 的 feedback()/advance() 接手合并后重验与发布推进。
                     # 停在 superseded 会退出后续扫描，同一段代码从此没有验证回执
@@ -1900,20 +2152,30 @@ def tick(runtime, now=None, project_id=None, active_run=None):
             if run["state"] in ["pr_open", "superseded"] and pr is None:
                 continue
             feedback_keys = []
+            inline_pending = False
             if run["state"] == "pr_open":
-                try:
-                    # Preserve old CI observations as context, but do not replan on
-                    # checks that will be rerun after updating a behind branch.
-                    feedback_keys = record_pr_feedback(store, run, pr_url, pr,
-                        actionable_ci=not (pr.get("headRefOid") == policy["head"] and
-                                           pr.get("baseRefOid") is not None and
-                                           pr["baseRefOid"] != policy["base"]))
-                except Exception as exc:
-                    store.event("pr_feedback_error", str(exc), project["id"], run["id"])
                 task = store.one("SELECT state FROM tasks WHERE id=?", (run["task"],))
                 newer = store.one("SELECT 1 FROM runs WHERE task=? AND "
                                   "(started>? OR (started=? AND id>?))",
                                   (run["task"], run["started"], run["started"], run["id"]))
+                try:
+                    inline_reviews = {}
+                    if task and task["state"] == "pr_open" and not newer and not tracking_cancelled():
+                        inline_reviews = _inline_review_evidence(store, run, pr, pr_url, repo, policy["head"],
+                                                                 tracking_cancelled, now)
+                        inline_pending = any(item["status"] in _INLINE_DEFERRED for item in inline_reviews.values())
+                    # Checks on a behind branch will be rerun after updating it.
+                    feedback_keys = record_pr_feedback(store, run, pr_url, pr,
+                        actionable_ci=not (pr.get("headRefOid") == policy["head"] and
+                                           pr.get("baseRefOid") is not None and
+                                           pr["baseRefOid"] != policy["base"]), inline_reviews=inline_reviews,
+                        review_head=policy["head"])
+                except Cancelled:
+                    raise
+                except Exception:
+                    # A partial evidence write must not allow an automated close or merge.
+                    inline_pending = bool(pr.get("reviews"))
+                    store.event("pr_feedback_error", "PR feedback could not be recorded", project["id"], run["id"])
                 if not task or task["state"] != "pr_open" or newer:
                     # Also recover older databases where a requeue preceded a failed close.
                     if _supersede_pr(store, run, outcome, task["state"] if task else "blocked", now):
@@ -1998,6 +2260,7 @@ def tick(runtime, now=None, project_id=None, active_run=None):
                             target_state = "merged"
                             outcome["merged_sha"] = merged_oid
                             outcome["merged_at"] = now
+                            _record_github_merge_time(outcome, pr)
                             outcome["delivery_status"] = "merged"
                         else:
                             # mergeCommit oid 缺失（merge-queue/GC）时保持 pr_open 重试，
@@ -2056,7 +2319,7 @@ def tick(runtime, now=None, project_id=None, active_run=None):
                     store.execute("UPDATE runs SET state='pr_closed' WHERE id=?", (run["id"],))
                     _update_pr_task(store, run, "pr_closed", now)
                 else:
-                    if feedback_keys and not tracking_cancelled():
+                    if feedback_keys and not inline_pending and not tracking_cancelled():
                         task = store.one("SELECT attempts FROM tasks WHERE id=?", (run["task"],))
                         state = "queued" if task and (task["attempts"] or 0) <= config["limits"]["retries"] else "blocked"
                         previous = dict(outcome)
@@ -2074,6 +2337,9 @@ def tick(runtime, now=None, project_id=None, active_run=None):
                                     _record_superseded(store, run, outcome)
                             continue
                         outcome = previous
+                    if inline_pending and gate in {"stale", "behind", "ready", "ci_failed"}:
+                        # Keep the reviewed commit available while evidence is incomplete.
+                        gate = "waiting_review"
                     outcome["delivery_status"] = gate
                     if gate == "waiting_ci" and pr["state"] == "OPEN":
                         ci_attention = _observe_ci_inconclusive(outcome, pr, policy["head"], now, details)

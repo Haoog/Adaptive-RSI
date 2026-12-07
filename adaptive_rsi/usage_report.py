@@ -324,9 +324,17 @@ def report(store, params):
     return result
 
 
-_AUTOMATIC_FINAL_STATES = frozenset(('completed', 'merged', 'failed', 'cancelled', 'expired', 'obsolete',
-                                     'rejected', 'pr_closed', 'unverified_merge', 'reverted', 'superseded',
-                                     'insufficient_evidence'))
+HISTORY_FINAL_STATES = frozenset((
+    'completed', 'merged', 'failed', 'cancelled', 'expired', 'obsolete', 'rejected', 'pr_closed',
+    'unverified_merge', 'reverted', 'superseded', 'insufficient_evidence',
+))
+
+
+HISTORY_CALL_COLUMNS = (
+    'c.id AS call,c.state AS call_state,c.created AS call_created,c.role,c.provider,c.model,c.effort,'
+    'c.unit,c.usage_known,c.usage_components_known,c.tokens,c.unit_price,' +
+    ','.join('c.' + field + suffix for suffix in ('_price', '_tokens') for field in PRICE_FIELDS)
+)
 
 
 def _history_cost(row):
@@ -380,9 +388,7 @@ def policy_history(db, start, end, project=None):
                       '(p.ended>=? AND p.ended<? OR p.started>=? AND p.started<?)' + scope + ') '
                       'SELECT t.id AS task,t.project,t.source,t.state AS task_state,t.created AS task_created,'
                       't.updated AS task_updated,r.id AS run,r.started,r.ended,r.calls AS recorded_calls,r.result,'
-                      'c.id AS call,c.state AS call_state,c.created AS call_created,c.role,c.provider,c.model,c.effort,'
-                      'c.unit,c.usage_known,c.usage_components_known,c.tokens,c.unit_price,' +
-                      ','.join('c.' + field + suffix for suffix in ('_price', '_tokens') for field in PRICE_FIELDS) +
+                      + HISTORY_CALL_COLUMNS +
                       ' FROM selected s JOIN tasks t ON t.id=s.task JOIN runs r ON r.task=t.id '
                       'LEFT JOIN calls c ON c.run=r.id ORDER BY t.id,r.id,c.id', args)
     stages, automatic = defaultdict(_history_bucket), defaultdict(_history_bucket)
@@ -454,7 +460,7 @@ def policy_history(db, start, end, project=None):
         coverage['tasks_with_ended_attempt'] += 1
         if (outside or first['task_created'] is None or first['task_created'] < start or
                 first['task_updated'] is None or first['task_updated'] >= end or
-                first['task_state'] not in _AUTOMATIC_FINAL_STATES):
+                first['task_state'] not in HISTORY_FINAL_STATES):
             coverage['excluded_incomplete_or_window_boundary'] += 1
             continue
         key = (*scope_key, tuple(sorted(routes, key=repr)))

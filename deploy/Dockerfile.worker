@@ -5,16 +5,18 @@ FROM ${NODE_IMAGE}
 # 检查命令直接执行；清除基础 Node 镜像将命令传给 node 的入口。
 # Execute check commands directly instead of passing them to the base image's Node entrypoint.
 ENTRYPOINT []
-ARG CODEX_VERSION=0.163.0
-# 固定为已验证的最低支持版本以保证可复现构建；代码同时兼容 OpenCode 2.x，
-# 升级本镜像前需在 Linux CI 完整通过 tests.test_opencode_integration。
-ARG OPENCODE_VERSION=1.19.3
-RUN python3 --version && git --version \
-    && npm install -g @openai/codex@${CODEX_VERSION} opencode-ai@${OPENCODE_VERSION} \
-    && npm cache clean --force
+# 旧版本参数作为锁定版本断言保留。
+# Retain legacy version arguments as assertions against the locked versions.
+ARG CODEX_VERSION
+ARG OPENCODE_VERSION
+COPY deploy/worker-cli/package.json deploy/worker-cli/package-lock.json deploy/worker-cli/install.cjs /opt/adaptive-rsi-worker-cli/
+RUN python3 --version && git --version && node --version && npm --version \
+    && node /opt/adaptive-rsi-worker-cli/install.cjs \
+    && rm -rf /tmp/worker-cli-npm-cache
 ENV PYTHONDONTWRITEBYTECODE=1 CI=1
 RUN mkdir -p /workspace && chown node:node /workspace
 WORKDIR /workspace
 # 默认交互运行不使用 root；执行器仍通过 --user 显式使用宿主 UID/GID。
 # Default interactive runs use a non-root user; executors still set the host UID/GID via --user.
 USER node
+RUN --network=none codex --version && opencode --version

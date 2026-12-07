@@ -684,7 +684,8 @@ class Runtime(Maintenance):
                     db.execute("INSERT OR IGNORE INTO settings(key,value) "
                                "SELECT 'run-stop:' || id,'true' FROM runs WHERE project=? AND ended IS NULL",
                                (project,))
-        self.store.event("paused" if paused else "resumed", "Project paused" if paused else "Project enabled", project)
+                self.store.event("paused" if paused else "resumed", "Project paused" if paused else "Project enabled",
+                                 project, db=db)
         self.wake.set()
 
     def release_status(self, project, run):
@@ -824,6 +825,7 @@ class Runtime(Maintenance):
             db.execute("UPDATE runs SET state='superseded' WHERE task=? AND state='awaiting_approval'", (task,))
             # 手动重试代表用户明确要求重新验证：清零基础设施退避计数，瞬时故障仍可自动重试。
             db.execute("UPDATE tasks SET state='queued',available=0,infra_retries=0,cooldown_waits=0,attempts=0,budget_waits=0,updated=? WHERE id=?", (now, task))
+            db.execute("DELETE FROM settings WHERE key=?", ("dependency-review:" + task,))
             if force:
                 # 明确的人工重试凭据：只被下一次实验读取一次，不能成为永久绕过去重的开关。
                 db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",
@@ -905,6 +907,7 @@ class Runtime(Maintenance):
             else:
                 db.execute("UPDATE tasks SET body=?,evidence=?,state='queued',available=0,infra_retries=0,cooldown_waits=0,attempts=0,budget_waits=0,updated=? WHERE id=?", (body, evidence, now, task))
                 db.execute("DELETE FROM settings WHERE key=?", ('task-schedule:' + task,))
+            db.execute("DELETE FROM settings WHERE key=?", ("dependency-review:" + task,))
             db.execute("INSERT INTO events(project,run,kind,message,data,created) "
                        "VALUES (?,?,'requirements_revised','Requirements supplemented; fresh verification required',?,?)",
                        (row["project"], active["id"] if active else None, encode({"task": task, "revision": revision, "reason": reason,
@@ -962,26 +965,34 @@ class Runtime(Maintenance):
 
     def resume_provider_tasks(self, provider, project=None):
         from .provider_health import ProviderHealth, connection_key
+        from .task_dependencies import provider_retry_run
         resumed_config = self.config(project)
         count = 0
-        for task in self.store.query("SELECT * FROM tasks WHERE state='blocked'" + (" AND project=?" if project else ""), (project,) if project else ()):
-            if self.project(task["project"])["paused"]:
-                continue
-            run = self.store.one("SELECT result FROM runs WHERE task=? ORDER BY started DESC,rowid DESC LIMIT 1", (task["id"],))
-            try:
-                problem = json.loads(run["result"] or "{}").get("failure", {}) if run else {}
-            except (TypeError, ValueError, AttributeError):
-                problem = {}
-            if not isinstance(problem, dict):
-                problem = {}
-            if problem.get("code") != "provider" or problem.get("action") != "retry_later" or problem.get("recoverable") is not True:
-                continue
-            current = connection_key(self.config(task["project"]), provider, task["project"], root=self.store.root)
-            if problem.get("connection") != current or current != connection_key(resumed_config, provider, task["project"], root=self.store.root):
-                continue
-            ProviderHealth(self.store).reset(self.config(task["project"]), provider, task["project"])
-            self.store.execute("UPDATE tasks SET state='queued',available=0,infra_retries=0,cooldown_waits=0,updated=? WHERE id=? AND state='blocked'", (time.time(), task["id"]))
-            count += 1
+        candidates = self.store.query("SELECT t.id,t.project FROM tasks t JOIN projects p ON p.id=t.project "
+                                      "WHERE t.state='blocked' AND p.paused=0" + (" AND t.project=?" if project else ""),
+                                      (project,) if project else ())
+        for task in candidates:
+            owner = task["project"]
+            with self.dispatch_lock:
+                with self.store.connect() as db:
+                    run = provider_retry_run(db, task["id"], owner)
+                problem = decode_object(run["result"]).get("failure") if run else None
+                if (not isinstance(problem, dict) or problem.get("code") != "provider" or
+                        problem.get("action") != "retry_later" or problem.get("recoverable") is not True):
+                    continue
+                config = self.config(owner)
+                current = connection_key(config, provider, owner, root=self.store.root)
+                if problem.get("connection") != current or current != connection_key(resumed_config, provider, owner, root=self.store.root):
+                    continue
+                ProviderHealth(self.store).reset(config, provider, owner)
+                with self.store.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    latest = provider_retry_run(db, task["id"], owner)
+                    if latest != run:
+                        continue
+                    count += db.execute(
+                        "UPDATE tasks SET state='queued',available=0,infra_retries=0,cooldown_waits=0,updated=? "
+                        "WHERE id=? AND state='blocked'", (time.time(), task["id"])).rowcount
         self.wake.set()
         return count
 
@@ -1518,33 +1529,35 @@ class Runtime(Maintenance):
                 boundary = high
             candidate = boundary
 
-    def reassess_deferred(self, project, config, head):
+    def reassess_deferred(self, project, config, head, source=None):
         # 同一 base 的暂缓任务共享一次 base→head 变更集：逐条 git diff 会把完全相同的区间
         # 重复 fork/exec N 次，而 related_paths 只是各自的过滤条件。
+        tasks = self.store.deferred_tasks(project)
+        if not tasks:
+            return
+        source = self.project(project)["path"] if source is None else source
         changes_by_base = {}
 
         def changes_for(base):
             if base not in changes_by_base:
                 try:
                     # --no-renames 让重命名两侧的旧路径也出现在集合里，与逐条 pathspec 查询一致。
-                    output = git(self.project(project)["path"], "diff", "--name-only", "-z",
-                                 "--no-renames", base, head)
+                    output = git(source, "diff", "--name-only", "-z",
+                                 "--no-renames", base, head, local_only=True)
                     changes_by_base[base] = {path for path in output.split("\0") if path}
                 except RuntimeError:
                     # base 已不存在等情况：该 base 的任务按「无法判定」保持唤醒，与逐条 diff 一致。
                     changes_by_base[base] = None
             return changes_by_base[base]
 
-        for task in self.store.query("SELECT * FROM tasks WHERE project=? AND state='deferred'", (project,)):
-            decision = self.store.one("SELECT data FROM task_decisions WHERE task=?", (task["id"],))
-            run = self.store.one("SELECT result FROM runs WHERE task=? ORDER BY started DESC,rowid DESC LIMIT 1", (task["id"],)) if not decision else None
+        for task in tasks:
             try:
-                prior = json.loads(decision["data"]) if decision else json.loads(run["result"]) if run else self.store.setting("triage-state:" + task["id"], {})
+                prior = json.loads(task["prior"])
             except (TypeError, ValueError):
                 prior = {}
             if not isinstance(prior, dict):
                 prior = {}
-            if prior and not decision:
+            if prior and not task["has_decision"]:
                 prior = {"decision_source": "legacy_triage", "wake_condition": "inputs_policy_or_relevant_baseline_change", **prior}
                 self.store.defer(task["id"], prior)
 
@@ -1573,8 +1586,8 @@ class Runtime(Maintenance):
                         touched = True if changed is None else any(_diff_touches(changed, path) for path in paths)
                     else:
                         # glob、排除或 "." 等 pathspec 语法不能按字面比较，退回逐条查询。
-                        touched = bool(git(self.project(project)["path"], "diff", "--name-only",
-                                           prior["base"], head, "--", *paths).strip())
+                        touched = bool(git(source, "diff", "--name-only",
+                                           "--no-renames", prior["base"], head, "--", *paths, local_only=True).strip())
                     if not touched:
                         baseline_changed = False
                         self.store.execute("INSERT OR REPLACE INTO task_decisions VALUES (?,?,?)",
@@ -1594,6 +1607,7 @@ class Runtime(Maintenance):
                            (now, project, now))
 
     def release_dead_dependencies(self):
+        from .task_dependencies import record_release
         # 依赖到达「永远不会合并」的终态时，等待它的任务会永久卡在
         if not DEAD_DEPENDENCY_STATES:
             return
@@ -1617,13 +1631,13 @@ class Runtime(Maintenance):
                     (row["task"], row["dependency"], *DEAD_DEPENDENCY_STATES)).fetchone()
                 if not link:
                     continue
-                db.execute("DELETE FROM task_dependencies WHERE task=? AND dependency=?", (row["task"], row["dependency"]))
+                deleted = db.execute("DELETE FROM task_dependencies WHERE task=? AND dependency=?",
+                                     (row["task"], row["dependency"])).rowcount
+                if not deleted:
+                    continue
                 db.execute("UPDATE tasks SET state='blocked',updated=? WHERE id=? AND state IN ('queued','deferred')",
                            (time.time(), row["task"]))
-                db.execute("INSERT INTO events(project,kind,message,data,created) VALUES "
-                           "(?,'dependency_released','Dependency will not merge; task needs manual review',?,?)",
-                           (row["project"], encode({"task": row["task"], "dependency": row["dependency"],
-                                                   "dependency_state": link["dep_state"]}), time.time()))
+                record_release(self.store, db, row["project"], row["task"], row["dependency"], link["dep_state"])
             released = True
         if released:
             self.wake.set()
@@ -2731,7 +2745,7 @@ class Runtime(Maintenance):
             self.store.execute("UPDATE runs SET base=? WHERE id=?", (base, run["id"]))
             self.store.put_setting("run-baseline:" + run["id"], {"repository": config["github"]["repository"],
                                    "branch": base_branch, "sha": base})
-            self.reassess_deferred(project["id"], config, base)
+            self.reassess_deferred(project["id"], config, base, source=source)
             if task["source"] == "system_reassess":
                 self.store.transition(run["id"], "completed", {"reason": "Deferred tasks compared against current execution baseline"}, True)
                 return

@@ -5,15 +5,17 @@ import shutil
 import time
 from pathlib import Path
 
-from .adapters import detect
-from .config import BUILTIN_PROVIDERS, compatibility
+from .adapters import check_scope
+from .config import BUILTIN_PROVIDERS, check_compatibility, check_detection_enabled
 from .agent import CodexAgent
 from .process import Sandbox, run_process
 
 
-def verified_check_proof(store, project, config):
+def verified_check_proof(store, project, config, *, expected_checks=None):
     proof = store.setting("verified-checks:" + project["id"])
-    if not isinstance(proof, dict) or proof.get("compatibility") != compatibility(config):
+    # The legacy digest was identical for enabled and disabled detection.
+    # Without that input the receipt cannot establish which checks were required.
+    if not isinstance(proof, dict) or proof.get("compatibility") != check_compatibility(config):
         return None
     checks = proof.get("checks")
     if not isinstance(checks, list) or not checks or type(proof.get("at")) not in (int, float):
@@ -26,7 +28,11 @@ def verified_check_proof(store, project, config):
             return None
     from .gitops import git
     try:
-        if proof.get("base") == git(project["path"], "rev-parse", "HEAD"):
+        if proof.get("base") != git(project["path"], "rev-parse", "HEAD"):
+            return None
+        if expected_checks is None:
+            expected_checks, _ = check_scope(config, project["path"])
+        if checks == expected_checks:
             return proof
     except (RuntimeError, OSError, ValueError):
         pass
@@ -68,8 +74,7 @@ def budget(store, project, config, required=1, run=None):
 def inspect(runtime, project, config=None, workspace=None, required=4, run=None):
     config = config or runtime.config(project["id"])
     root = Path(workspace or project["path"])
-    modules = detect(root)
-    checks = config["checks"] or modules["checks"]
+    checks, full_checks = check_scope(config, root)
     def item(code, ready, detail, action=None, reason=None, **fields):
         value = {"code": code, "ready": bool(ready), "detail": detail, **fields}
         if action:
@@ -78,14 +83,19 @@ def inspect(runtime, project, config=None, workspace=None, required=4, run=None)
             value["reason"] = reason
         return value
 
-    items = [item("checks", bool(checks), "Project checks are configured." if checks else
-                  "No project checks are configured; set fixed checks before running tasks.", None if checks else "settings",
+    checks_detail = "Project checks are configured."
+    if not checks:
+        checks_detail = ("No project checks are configured. Add fixed checks in Project Settings."
+                         if check_detection_enabled(config) else
+                         "Automatic check detection is disabled. Add fixed checks in Project Settings "
+                         "or enable detected_checks in configuration before running tasks.")
+    items = [item("checks", bool(checks), checks_detail, None if checks else "settings",
                   reason=None if checks else "checks_missing")]
     try:
         backend = Sandbox(runtime.store.root, config).backend()
         items.append(item("sandbox", True, "Execution backend is available: " + backend + ".", backend=backend))
         if backend == "seatbelt":
-            missing = sorted({c["argv"][0] for c in checks + config["environment"]["setup"]
+            missing = sorted({c["argv"][0] for c in full_checks + config["environment"]["setup"]
                               if not shutil.which(c["argv"][0]) and not (root / c.get("cwd", ".") / c["argv"][0]).is_file()})
             items.append(item("tools", not missing, "Missing executable(s): " + ", ".join(missing) if missing else
                                "Required executables are available.", "install" if missing else None,
@@ -225,7 +235,7 @@ def inspect(runtime, project, config=None, workspace=None, required=4, run=None)
                                "tool_tested": selected[4]["probe"].get("state") == "pass",
                                "task_verified": task_verified})
     usage = budget(runtime.store, project["id"], config, required, run)
-    verified = verified_check_proof(runtime.store, project, config) is not None
+    verified = verified_check_proof(runtime.store, project, config, expected_checks=checks) is not None
     protection = None
     capabilities = None
     if config["delivery"]["mode"] == "pr" and config["github"]["repository"]:

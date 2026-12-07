@@ -644,6 +644,37 @@ class AuditEvaluationTest(unittest.TestCase):
             self.assertEqual([name for stage, name in calls if stage != 'baseline'], ['fixed', 'detected'])
             self.assertEqual(len(result['checks']['candidate_full']), 2)
 
+    def test_disabled_detection_keeps_baseline_freeze_and_configured_full_check(self):
+        from adaptive_rsi.config import DEFAULTS, merge
+        from adaptive_rsi.store import Store
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            baseline = root / 'baseline-source'
+            candidate = root / 'candidate-source'
+            baseline.mkdir()
+            candidate.mkdir()
+            (baseline / 'test_value.py').write_text('assert True\n')
+            (candidate / 'test_value.py').write_text('assert False\n')
+            check = {'name': 'fixed', 'argv': ['python3', 'test_value.py']}
+
+            def execute(_sandbox, spec, workspace, *args, **kwargs):
+                failed = 'False' in (Path(workspace) / 'test_value.py').read_text()
+                return {'name': spec['name'], 'argv': spec['argv'], 'exit_code': int(failed),
+                        'stdout': '', 'stderr': '', 'error': None}
+
+            with patch('adaptive_rsi.evaluator.detect') as detect, \
+                 patch('adaptive_rsi.evaluator.Sandbox.check', autospec=True, side_effect=execute):
+                result = evaluator.Evaluator(Store(root / 'state')).evaluate(
+                    baseline, candidate, [check], root / 'evaluation',
+                    merge(DEFAULTS, {'detected_checks': False, 'checks': [check]}),
+                    changed_files=['test_value.py'])
+            detect.assert_not_called()
+            self.assertEqual(result['decision'], 'fail')
+            self.assertTrue(result['checks']['candidate'][0]['passed'])
+            self.assertFalse(result['checks']['candidate_full'][0]['passed'])
+
     def test_same_check_name_in_two_modules_keeps_both_results(self):
         from adaptive_rsi.config import DEFAULTS, merge
         from adaptive_rsi.store import Store

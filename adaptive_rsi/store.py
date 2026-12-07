@@ -1028,9 +1028,10 @@ class Store:
                 "case": case, "experiment": experiment, "created": time.time()})))
         return key
 
-    def event(self, kind, message, project=None, run=None, data=None):
-        self.execute("INSERT INTO events(project,run,kind,message,data,created) VALUES (?,?,?,?,?,?)",
-                     (project, run, kind, message, encode(data or {}), time.time()))
+    def event(self, kind, message, project=None, run=None, data=None, *, db=None):
+        execute = self.execute if db is None else db.execute
+        execute("INSERT INTO events(project,run,kind,message,data,created) VALUES (?,?,?,?,?,?)",
+                (project, run, kind, message, encode(data or {}), time.time()))
 
     def add_task(self, project, source, key, title, body="", evidence=None, acceptance=None,
                  priority=50, overrides=None, request_id=None, request_signature=None, *, observation=None):
@@ -1058,6 +1059,20 @@ class Store:
             if request_id:
                 db.execute("INSERT INTO submissions VALUES (?,?,?,?)", (project, request_id, request_signature, row["id"]))
         return row["id"]
+
+    def deferred_tasks(self, project):
+        return self.query("""
+            SELECT t.id,t.body,t.evidence,d.task IS NOT NULL AS has_decision,
+                   CASE WHEN d.task IS NOT NULL THEN d.data
+                        WHEN r.id IS NOT NULL THEN r.result ELSE s.value END AS prior
+            FROM tasks t
+            LEFT JOIN task_decisions d ON d.task=t.id
+            LEFT JOIN runs r ON r.rowid=CASE WHEN d.task IS NULL THEN (
+                SELECT rowid FROM runs WHERE task=t.id ORDER BY started DESC,rowid DESC LIMIT 1
+            ) END
+            LEFT JOIN settings s ON d.task IS NULL AND r.id IS NULL AND s.key='triage-state:' || t.id
+            WHERE t.project=? AND t.state='deferred'
+        """, (project,))
 
     def defer(self, task, decision):
         """把 queued/deferred 任务置为 deferred 并记录决策；终态或已认领任务拒绝改写。

@@ -4,6 +4,8 @@ import os
 import shutil
 from pathlib import Path
 
+from .config import check_detection_enabled
+
 IGNORED = {".git", "node_modules", ".venv", "venv", "target", "build", "dist", ".dart_tool",
            ".rsi", "vendor", ".gradle", "Pods", ".build", "__pycache__"}
 PROFILES = [
@@ -99,6 +101,22 @@ def detect(root):
     # A parent tool owns its subtree unless a nested module needs different commands.
     return {"modules": modules, "auxiliary": sorted(auxiliary), "files_seen": visited,
             "checks": [c for m in modules for c in m["checks"]]}
+
+
+def check_scope(config, root):
+    """Resolve the regression checks and the complete baseline check surface."""
+    configured = config.get("checks") or []
+    detected = detect(root)["checks"] if check_detection_enabled(config) else []
+    return list(configured or detected), add_detected_checks(configured, detected)
+
+
+def add_detected_checks(checks, detected):
+    full = list(checks)
+    for check in detected:
+        if not any(row["argv"] == check["argv"] and row.get("cwd", ".") == check.get("cwd", ".")
+                   for row in full):
+            full.append(check)
+    return full
 
 
 def module(language, manifest, cwd, tool, commands):

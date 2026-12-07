@@ -46,7 +46,7 @@ npm run --prefix desktop dev
 
 `npm run` 通过 uv 获取并运行固定版本的 Python 3.12，无需预装系统 `python3`。构建脚本先记录运行器的 Python 依赖，再安装 PyInstaller 等构建工具，将运行器打包为独立进程。应用版本读取 Python 包版本。安装包位于 `desktop/src-tauri/target/release/bundle/`。
 
-当前构建仅使用本地 ad-hoc 临时签名，未配置 Apple Developer ID 签名或公证；macOS 可能显示安全警告，不能宣称为已公证安装包。桌面版不使用服务器的源码热更新，以免界面和引擎版本错配；数据目录不随软件替换。
+当前公开安装包使用本地 ad-hoc 临时签名，macOS 可能显示安全警告。发布方可按 [macOS 公证候选验收](RELEASING.md#macos-公证候选验收) 检查单独构建的 Developer ID 候选及干净 Mac 上的首次启动。桌面更新包签名独立校验归档及版本。桌面版不使用服务器的源码热更新，以免界面和引擎版本错配；数据目录不随软件替换。
 
 ## 软件更新
 

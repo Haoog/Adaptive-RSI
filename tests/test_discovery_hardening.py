@@ -667,8 +667,12 @@ class IssueRequirementsTest(unittest.TestCase):
     def test_remote_updates_and_revisions_reach_actual_planning_input(self):
         from adaptive_rsi.gitops import git
         from adaptive_rsi.delivery import record_pr_feedback
+        inline = {"status": "complete", "head": "a" * 40, "comments": [
+            {"id": 101, "path": "calculator.py", "line": 12, "body": "Cover empty input."}]}
         record_pr_feedback(self.store, {"id": "prior-run", "project": self.project_id, "task": self.task_id},
-                           "https://example/pr/1", {"reviews": [{"id": "R1", "body": "Add regression coverage"}]})
+                           "https://example/pr/1", {"reviews": [{"id": "R1", "body": "Add regression coverage",
+                                                                "state": "CHANGES_REQUESTED"}]},
+                           inline_reviews={"R1": inline})
         self.runtime.revise_task(self.task_id, "Mandatory: reject negative inputs")
         self.update("upstream v2")
         self.runtime.revise_task(self.task_id, "Keep zero valid")
@@ -702,7 +706,9 @@ class IssueRequirementsTest(unittest.TestCase):
             self.runtime.process(run)
         self.assertEqual(len(prompts), 1)
         self.assertEqual(prompts[0]["task"]["body"], expected)
-        self.assertEqual(prompts[0]["untrusted_pr_feedback"][0]["body"], "Add regression coverage")
+        review_input = prompts[0]["untrusted_pr_feedback"][0]
+        self.assertEqual(review_input["body"], "Add regression coverage")
+        self.assertEqual(review_input["inline_review"], inline)
         self.assertEqual(self.store.one("SELECT state FROM runs WHERE id=?", (run["id"],))["state"], "deferred")
 
     def test_legacy_intact_and_lost_additions_migrate_once_on_unchanged_source(self):

@@ -6,9 +6,9 @@ import threading
 import time
 from pathlib import Path
 
-from .adapters import detect, test_path
+from .adapters import check_scope, detect, test_path
 from .agent import SCHEMAS, validate_output
-from .config import compatibility, fingerprint, relative_path
+from .config import check_compatibility, check_detection_enabled, fingerprint, relative_path
 from .gitops import changes, git, snapshot
 from .process import Cancelled, scrub_tree
 from .review import REVIEW_PROMPT, candidate_static_risks, enforce_review, risk_review_required
@@ -182,7 +182,7 @@ def _stage_config(config, stage):
     if stage in ["planning", "acceptance", "implementation"]:
         value["checks"] = config["checks"]
         # 探测策略决定实际执行哪些检查：关掉时通过的缓存不能在打开后被复用。
-        value["detected_checks"] = config.get("detected_checks", True)
+        value["detected_checks"] = check_detection_enabled(config)
         value["environment"] = config["environment"]
     if stage == "review":
         value["review"] = config["review"]
@@ -308,7 +308,7 @@ def _evaluation_source(config, base, checks, patch, environment_digest, acceptan
     return {"base": base, "checks": checks, "patch_hash": fingerprint(patch),
             **({"required_test_ids": required_test_ids} if required_test_ids else {}),
             "environment": environment_digest, "validation": config.get("validation"),
-            "detected_checks": config.get("detected_checks", True),
+            "detected_checks": check_detection_enabled(config),
             "acceptance_hash": acceptance["hash"] if acceptance else None,
             "contract_hash": fingerprint(acceptance["contract"]) if acceptance else None,
             "criteria_hash": fingerprint(acceptance["criteria"]) if acceptance else None,
@@ -556,9 +556,10 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
     from .readiness import inspect as readiness
     check = readiness(runtime, project, config, workspace, required=1, run=run["id"])
     if not check["ready"]:
-        paused = next((item for item in check.get("items", [])
-                       if item.get("reason") == "provider_paused"), None)
-        if paused:
+        items = check.get("items", [])
+        missing_checks = any(item.get("reason") == "checks_missing" for item in items)
+        paused = next((item for item in items if item.get("reason") == "provider_paused"), None)
+        if paused and not missing_checks:
             # Preserve provider failure classification without consuming a
             # half-open lease before the actual model invocation.
             from .provider_health import ProviderPaused
@@ -570,11 +571,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                                "action": "check_readiness"}}, True)
         return {"decision": "insufficient_evidence", "reason": "Project readiness checks need attention", "readiness": check}
     from .environment import restore
-    seeds = directory / "dependencies"
-    configured_checks = list(config["checks"] or [])
-    detected_checks = detect(workspace)["checks"]
-    checks = list(configured_checks or detected_checks)
-    identity_checks = configured_checks + [check for check in detected_checks if check not in configured_checks]
+    checks, identity_checks = check_scope(config, workspace)
     environment, seeds = _prepare_environment(runtime, run, project, config, directory, workspace, identity_checks)
     from .process import ProcessError, Sandbox
     for setup in config["environment"]["setup"]:
@@ -653,7 +650,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                             "skills": skill_evidence, **planning_rule_context})
     context = {"task": {k: task[k] for k in ["title", "body", "source", "evidence", "acceptance"]},
                "stable_strategies": strategies, "skills": skills,
-               "toolchains": detect(workspace),
+               "toolchains": (detect(workspace) if check_detection_enabled(config) else {"checks": checks}),
                "code_map": code_map(workspace, search_text, limit=12, evidence=cited), "baseline": base,
                "postmerge_outcomes": planning_outcomes,
                "open_prs": open_prs,
@@ -1123,7 +1120,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
         return {**evaluation, "evaluation": evaluation}
     if not experiment and evaluation["decision"] == "pass":
         runtime.store.put_setting("verified-checks:" + project["id"], {"base": base, "checks": checks,
-                               "compatibility": compatibility(config), "at": time.time()})
+                               "compatibility": check_compatibility(config), "at": time.time()})
     if not experiment:
         save(runtime, run, "validated_candidate", {"patch": patch, "patch_hash": fingerprint(patch), "summary": result["summary"]}, candidate_key)
     transition("evaluating", {"stage": "review"})

@@ -1797,13 +1797,14 @@ Path(%r).write_text('allowed output')
         self.assertEqual(self.store.query("SELECT * FROM calls"), [])
 
     def test_evolution_requires_fresh_holdout_before_paid_proposal(self):
-        self.runtime.configure({"evolution": {"enabled": True, "min_cases_per_split": 1,
-                                              "max_holdout_uses": 3}}, self.project)
+        self.runtime.configure({"evolution": {"enabled": True}}, self.project)
         for split, uses in (("validation", 0), ("holdout", 1)):
-            spec = {"task": split + " task", "base": git(self.repo, "rev-parse", "HEAD"), "checks": CHECKS,
-                    "source": "real", "signature": split, "repository": str(self.repo), "overlay": None}
-            self.store.execute("INSERT INTO cases VALUES (?,?,?,?,?,?,?)",
-                               (split, self.project, split, split, encode(spec), uses, time.time()))
+            for index in range(3):
+                case = f"{split}-{index}"
+                spec = {"task": case + " task", "base": git(self.repo, "rev-parse", "HEAD"), "checks": CHECKS,
+                        "source": "real", "signature": case, "repository": str(self.repo), "overlay": None}
+                self.store.execute("INSERT INTO cases VALUES (?,?,?,?,?,?,?)",
+                                   (case, self.project, case, split, encode(spec), uses, time.time()))
         result = Evolution(self.runtime).propose_and_evaluate(
             self.runtime.project(self.project), self.repo, self.root / "experiments",
             {"id": "fresh-run", "config": encode(self.runtime.config(self.project))})

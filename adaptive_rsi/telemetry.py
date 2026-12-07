@@ -1,5 +1,6 @@
 """从独立验收记录统计质量，不把模型自报或测试连接算成任务成功。"""
 import json
+import re
 import time
 from .config import fingerprint
 from .store import decode_object, decode_evidence
@@ -7,6 +8,11 @@ from .usage_report import one_snapshot
 
 
 MERGE_STATES = ("verified", "regressed")
+
+
+def delivery_sha(evidence):
+    sha = evidence.get("merged_sha")
+    return sha if isinstance(sha, str) and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", sha) else None
 
 
 def merge_attribution(evidence):

@@ -84,12 +84,16 @@ class SupersededRecoveryTest(test_release_endpoints.DeliveryRecoveryTest):
         pr = {'url': self.url, 'state': 'MERGED', 'headRefOid': self.head,
               'headRefName': 'feat/rsi-' + self.run['id'], 'baseRefName': 'main',
               'headRepository': {'nameWithOwner': 'example/project'},
-              'headRepositoryOwner': {'login': 'example'}, 'mergeCommit': {'oid': merged_sha}}
-        with patch.object(delivery, 'checked', return_value=json.dumps([pr])):
+              'headRepositoryOwner': {'login': 'example'}, 'mergeCommit': {'oid': merged_sha},
+              'mergedAt': '2026-12-07T10:00:00Z'}
+        with patch.object(delivery, 'checked', return_value=json.dumps([pr])) as command:
             delivery.tick(self.runtime, now=10000000000, project_id=self.project)
+        self.assertIn('mergedAt', command.call_args.args[0][-1].split(','))
         saved = self.store.one('SELECT state,result FROM runs WHERE id=?', (self.run['id'],))
         result = json.loads(saved['result'])
         self.assertEqual(result['merged_sha'], merged_sha)
+        self.assertEqual(result['github_merged_at'], 1796637600)
+        self.assertEqual(result['merged_at'], 10000000000)
         self.assertFalse(result['close_pending'])
         # 只记合并事实而停在 superseded 时，该运行退出后续扫描：同一段代码进了
         # 主线却没有合并后验证回执，release/deploy 也永远不推进。
