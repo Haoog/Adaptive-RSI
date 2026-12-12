@@ -106,7 +106,7 @@ Data and diagnostics shows recent backups and restore checks on the current mach
 - **Run recovery:** task details show the latest run source, stage checkpoints, and recorded reuse and invalidation. Project advanced settings support dependency files and shared directories for module inspection.
 - **Main retrospective:** open **Main retrospective and confirmed rules** from Experience to preview manually or enable weekly summaries for review. If there is no review cursor, enter a full local main SHA or choose the currently visible main revision. When the project is active, background maintenance saves the latest due batch of up to 20 commits with existing evidence. The cursor advances on manual confirmation. If rewritten history invalidates the start, the previous summary and cursor are kept and the retry time is shown.
 - **Cross-model project knowledge**  Rules confirmed during main retrospectives stay with the project across model changes. Planning, implementation and review retrieve them by branch and task path and check the snapshot before use. Invalidated rules await reverification. Experiments apply the same selection criteria without adding production hits.
-- **Learning and guardrails**  Maintenance drafts lessons from locally verifiable external changes and revert evidence. The host can confirm or ignore drafts through the Python API. Repeated lessons can become guardrails that first log hits and then offer advice. Enforcement requires detecting historical mistakes, accepting correct implementations and legitimate exceptions, and independent human confirmation. Existing acceptance gates remain in force.
+- **Learning and guardrails**  Maintenance drafts lessons from locally verifiable external changes and revert evidence. The host can confirm or ignore drafts through the console or Python API. Repeated lessons can become guardrails that first log hits and then offer advice. Enforcement requires detecting historical mistakes, accepting correct implementations and legitimate exceptions, and independent human confirmation. Existing acceptance gates remain in force.
 - **Value gate:** assess current evidence, duplicates, expected benefit, cost, and the impact of doing nothing before implementation.
 - **Isolation and verification:** implementation and review use separate contexts. The host runs new behavior tests in isolation on the baseline and candidate, then runs frozen regression and full-candidate checks. Unsupported runners, high-risk, and performance tasks use independent acceptance; model claims do not establish success.
 - **Code review:** check correctness, security, maintainability, architecture, tests, and scope. Blocking findings or insufficient evidence stop delivery.
@@ -155,6 +155,29 @@ Use the [offline scheduling and cost evaluation](docs/policy-evaluation.en.md) t
 | Linux/systemd and HTTPS deployment | [Server deployment](SERVER.en.md) |
 | Automated checks and live evidence | [Validation](VALIDATION.en.md) · [Live validation](LIVE_VALIDATION.en.md) |
 | Development, testing, and contribution rules | [Contributing](CONTRIBUTING.en.md) |
+
+## Precision Observatory and learning comparisons
+
+After signing in, GET `summary`, `lineage`, `repo-map` or `learning` under `/api/observatory/` with one `?project=<id>`. The summary compares tasks created in the two most recent seven-day windows. It distinguishes direct merges, human-modified merges, open takeovers, rejections, reversions and unknown outcomes. First pass requires evidence of passing evaluation and review. Cost per adoption is `null` when pricing is incomplete. The map uses the last 50 local commits and reports reasons for unavailable layers. A `proven` lineage event requires a human-verified intervention.
+
+POST under the same prefix with the session cookie, matching Origin, `X-RSI-CSRF` and JSON. Every request includes `project`, target `id` and the fixed `source="human:console"`. The console has one reviewer identity.
+
+| Action | Additional fields |
+| --- | --- |
+| `learning/decide` | Set `decision` to `confirm` or `dismiss`. Confirmation accepts optional `edits` to `rule`, `reason`, `validation_gap` and optional `supersedes` naming the knowledge it replaces |
+| `knowledge/revoke` | Provide a revocation `reason` |
+| `guardrails/promote` | Advance `tier` one step to `advise` or `enforce`. Enforcement requires independent review and `replay_digest` from the learning view's `replay.digest` after clean replay of mistakes, correct cases and legitimate exceptions |
+
+Hosts can opt into text comparisons through `Evolution.shadow_compare`. Assignment and input are frozen before execution and results are kept separate. Only human-adjudicated independent families contribute sequential votes. Hard regressions veto the comparison. Ordinary losses count toward net benefit. Shadow results never trigger production promotion.
+
+```sh
+python3 scripts/evaluate_learning.py --experiment b-vs-a --mode simulated --max-calls 24 --output output/ba
+python3 scripts/evaluate_learning.py --experiment d0-vs-b --mode simulated --output output/d0
+```
+
+Choose a fresh output directory each time. Simulated reports validate the workflow only. Give reviewers `report.json` or `report.md` and keep `unblind.json` separate. B/A budgets whole pairs including failed requests. Real inputs require `--mode live --input <frozen JSON file>`. Live B/A also requires `--model`, an HTTPS Chat Completions `--base-url` and the `RSI_EVALUATION_API_KEY` environment variable. This sends tasks, patches and B's knowledge to that service. Supply a full `repository_sha` and a `tasks` array containing a unique `family`, `task`, `patch` and a `knowledge` array per item.
+
+D₀/B stays offline in either mode. Supply a host check `kind`, `variants_unseen=true`, `regression` and `variants`. Both sets require nonempty `mistakes`, `correct` and `exceptions` arrays. Each observation includes the shared `patch`, boolean `b_blocked` and fields for its check. The data owner must verify that variants were unused during rule authoring. The script checks for overlapping patches and observations.
 
 ## Development
 

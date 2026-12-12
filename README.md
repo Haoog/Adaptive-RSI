@@ -106,7 +106,7 @@ python3 scripts/rsi doctor
 - **运行恢复**：任务详情展示最近一次运行来源、阶段检查点及实际复用和失效记录。模块巡检支持在项目高级设置声明依赖文件和共享目录。
 - **主线复盘**：从经验页打开「主线复盘与已确认规则」，可手动预览或开启每周待复核摘要。首次没有复盘游标时，填写本地主线完整 SHA 或选用当前本地主线为起点。未暂停时，后台维护按到期时间保存最新一批提交及已有证据，每批最多 20 个提交。人工确认才推进游标；主线改写导致起点失效时保留上次摘要和进度，并显示重试时间。
 - **跨模型项目知识**  在主线复盘中确认的规则会随项目保留。规划、实现和评审按分支与任务路径检索，使用前核对快照。更换模型不清空知识。前提失效时暂停注入，待重新核验。实验使用相同的检索条件，不累计生产命中。
-- **学习与护栏**  后台从本地可核实的外部接手差异和撤销证据生成待确认草稿。宿主通过 Python 接口确认或忽略草稿。重复教训可转为观察型护栏，先记录命中，再展示建议。阻断级护栏要求检出历史错例、放行正确实现和合法例外，并由独立人员确认。原有验收门槛保持生效。
+- **学习与护栏**  后台从本地可核实的外部接手差异和撤销证据生成待确认草稿。可通过控制台 API 或 Python 接口确认或忽略草稿。重复教训可转为观察型护栏，先记录命中，再展示建议。阻断级护栏要求检出历史错例、放行正确实现和合法例外，并由独立人员确认。原有验收门槛保持生效。
 - **价值门禁**：先核对现状、证据、重复任务、预期收益、成本和不做的影响，避免为了改而改。
 - **隔离与验证**：实现与评审使用独立上下文；宿主隔离运行新增测试验证基线失败、候选通过，并执行冻结回归和候选完整检查。不支持隔离调用的运行器、高风险及性能任务使用独立验收。
 - **代码评审**：检查正确性、安全、可维护性、架构、测试和改动范围；阻断问题及证据不足会阻止交付。
@@ -155,6 +155,29 @@ python3 scripts/rsi doctor
 | Linux/systemd 与 HTTPS 部署 | [服务器部署](SERVER.md) |
 | 自动化测试与真实联调证据 | [验证记录](VALIDATION.md) · [真实联调](LIVE_VALIDATION.md) |
 | 开发、测试和提交约定 | [贡献指南](CONTRIBUTING.md) |
+
+## Precision Observatory 与学习对照
+
+登录后，在 `/api/observatory/` 下用 GET 请求 `summary`、`lineage`、`repo-map` 或 `learning`，每次传一个 `?project=<id>`。摘要按最近两个七天窗口比较新建任务，分别列出直接合并、人工修改后合并、接手中、拒绝、回滚和未知。首次通过需要评估与评审通过的证据。成本不完整时，每次采纳成本为 `null`。地图统计最近 50 次本地提交，缺少路径证据的图层会标明原因。谱系中的 `proven` 需要人工核实的拦截记录。
+
+同一前缀下的 POST 请求使用会话 Cookie、同源 Origin、`X-RSI-CSRF` 和 JSON。每个请求都要带 `project`、目标 `id` 和固定的 `source="human:console"`。控制台使用单一审核身份。
+
+| 操作 | 其他字段 |
+| --- | --- |
+| `learning/decide` | `decision` 取 `confirm` 或 `dismiss`。确认时可用 `edits` 修改 `rule`、`reason`、`validation_gap`，可传 `supersedes` 指定被替代的知识 |
+| `knowledge/revoke` | `reason` 为撤销原因 |
+| `guardrails/promote` | `tier` 逐级升到 `advise`、`enforce`。后者需独立审核并提交学习视图中已通过正反例和合法例外回放的 `replay_digest`，其值取自 `replay.digest` |
+
+宿主可通过 `Evolution.shadow_compare` 显式运行文本对照。输入在执行前冻结，结果单独保存。独立任务族经人工裁决后才计入序贯统计。硬约束回归直接否决，普通损失进入净收益。影子结果不触发生产晋升。
+
+```sh
+python3 scripts/evaluate_learning.py --experiment b-vs-a --mode simulated --max-calls 24 --output output/ba
+python3 scripts/evaluate_learning.py --experiment d0-vs-b --mode simulated --output output/d0
+```
+
+每次选择新的输出目录。模拟报告只验证流程。盲审时提供 `report.json` 或 `report.md`，单独保管 `unblind.json`。B/A 按完整配对消耗预算，失败请求也计数。真实对照使用 `--mode live --input <冻结的 JSON 文件>`。B/A 还需指定 `--model`、支持 Chat Completions 的 HTTPS `--base-url` 并设置环境变量 `RSI_EVALUATION_API_KEY`。该模式会向指定服务发送任务、补丁与 B 组知识。清单包含完整 `repository_sha` 和 `tasks` 数组，每项提供唯一的 `family`、`task`、`patch` 和 `knowledge` 数组。
+
+D₀/B 在两种模式下均离线运行。清单包含宿主检查 `kind`、`variants_unseen=true`、`regression` 与 `variants`。两组分别提供非空的 `mistakes`、`correct`、`exceptions` 数组。每个观测包含共享的 `patch`、布尔值 `b_blocked` 和该检查所需字段。数据提供者须确认新变体未参与规则编写。脚本检查两组间的重复补丁和观测。
 
 ## 开发与验证
 

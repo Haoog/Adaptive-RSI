@@ -228,9 +228,14 @@ def learn_recent(store, project, max_items=12):
     return drafts
 
 
-def decide_candidate(store, project, identifier, *, reviewer, decision, supersedes=None):
+def decide_candidate(store, project, identifier, *, reviewer, decision, supersedes=None, edits=None):
     if not isinstance(reviewer, str) or not reviewer.strip() or decision not in ("confirmed", "ignored"):
         raise ValueError("Explicit reviewer and decision required")
+    if edits is not None and (decision != "confirmed" or not isinstance(edits, dict) or not edits
+                              or set(edits) - {"rule", "reason", "validation_gap"}
+                              or any(not isinstance(v, str) or not v.strip() or "\0" in v or len(v) > 1800
+                                     for v in edits.values())):
+        raise ValueError("Invalid draft edits")
     pending = store.one("SELECT c.*,p.path FROM learning_candidates c JOIN projects p ON c.project=p.id "
                         "WHERE c.id=? AND c.project=? AND c.status='pending'", (identifier, project))
     if not pending:
@@ -253,9 +258,12 @@ def decide_candidate(store, project, identifier, *, reviewer, decision, supersed
         if decision == "confirmed":
             evidence = json.loads(row["evidence_json"])
             kind = "verification_asset" if row["category"] == "verification_addition" else "maintenance_rule"
-            knowledge_id = _record(db, project, kind, row["rule"], row["reason"] + "\n" + row["validation_gap"],
+            reviewed = {**dict(row), **(edits or {})}
+            knowledge_id = _record(db, project, kind, reviewed["rule"],
+                                   reviewed["reason"] + "\n" + reviewed["validation_gap"],
                                    branch=row["branch"], scope=_scope(json.loads(row["paths_json"]), (), ()),
                                    provenance={"commit_sha": row["commit_sha"], "candidate": identifier,
+                                               "edited_fields": sorted(edits or {}),
                                                "confirmed_by": reviewer, "run_id": evidence.get("run_id")},
                                    validity=validity, supersedes=supersedes)
         db.execute("UPDATE learning_candidates SET status=?,knowledge_id=?,decided_by=?,updated=? WHERE id=?",
@@ -366,7 +374,7 @@ class Guardrails:
                 raise ValueError("Guardrail changed during replay")
         return report
 
-    def promote(self, project, identifier, tier, *, receipt=None):
+    def promote(self, project, identifier, tier, *, receipt=None, source=None):
         row = self._asset(project, identifier)
         if (row["tier"], tier) not in (("observe", "advise"), ("advise", "enforce")):
             raise ValueError("Guardrail promotion must advance one tier")
@@ -374,10 +382,19 @@ class Guardrails:
         reviewer = None
         if tier == "enforce":
             report = evidence.get("replay", {})
-            if (row["false_positives"] or not report.get("history") or report.get("spec") != fingerprint(row["spec_json"])
-                    or report.get("digest") != fingerprint([row["kind"], *report.get("cases", [])])
-                    or report.get("detected") != report.get("mistakes") or report.get("false_positives") != 0
-                    or not report.get("correct") or not report.get("exceptions")):
+            cases = report.get("cases") if isinstance(report, dict) else None
+            if (row["false_positives"] or not isinstance(cases, list) or len(cases) != 3
+                    or report.get("spec") != fingerprint(row["spec_json"])):
+                raise ValueError("Clean, complete historical replay required")
+            # Recompute from the bound cases. Edited summary counters cannot authorize enforcement.
+            try:
+                checked = replay_guardrail(row["kind"], *cases)
+                history = {sample["commit_sha"] for sample in cases[0]}
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError("Invalid historical replay") from exc
+            if (not all(full_sha(sha) for sha in history) or report.get("history") != sorted(history)
+                    or checked["detected"] != checked["mistakes"] or checked["false_positives"]
+                    or any(report.get(key) != value for key, value in checked.items() if key != "elapsed_seconds")):
                 raise ValueError("Clean, complete historical replay required")
             identity = self.verify_human(project, identifier, report["digest"], receipt) if (
                 self.verify_human and receipt is not None) else None
@@ -392,7 +409,7 @@ class Guardrails:
                               (tier, reviewer, time.time(), project, identifier, row["tier"], row["updated"])).rowcount:
                 raise ValueError("Guardrail changed during review")
             event(db, project, row["knowledge_id"], "tier_changed",
-                  {"asset": identifier, "tier": tier, "confirmed_by": reviewer})
+                  {"asset": identifier, "tier": tier, "confirmed_by": reviewer, "source": source})
 
     def check(self, project, identifier, branch, sample, *, run_id=None, task_id=None):
         row = self._asset(project, identifier)

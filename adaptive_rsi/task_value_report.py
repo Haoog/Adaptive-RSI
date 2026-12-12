@@ -4,6 +4,7 @@ from itertools import groupby
 import json
 import math
 
+from .maintenance_evidence import full_sha
 from .store import decode_evidence, decode_object
 from .task_feedback import RATINGS, recorded_rating
 from .telemetry import delivery_sha
@@ -43,14 +44,63 @@ def _merge_time(state, evidence, started, cutoff, *, external=False):
     return 'uncertain', None, None
 
 
+ATTRIBUTIONS = ("direct_merge", "modified_merge", "human_takeover", "rejected", "reverted", "unknown")
+
+
+def _read(db, sql, args=()):
+    # Support both a standalone offline snapshot and the dashboard's shared read transaction.
+    return db.stream(sql, args) if hasattr(db, "stream") else db.execute(sql, args)
+
+
+def delivery_attribution(state, evidence):
+    """Final observed head takes precedence over an earlier sticky takeover flag."""
+    status = evidence.get("delivery_status")
+    if state in ("pr_closed", "rejected") or status in ("closed", "rejected"):
+        return "unknown" if evidence.get("remote_merged") else "rejected"
+    if state == "pr_open" and (status == "human_takeover" or evidence.get("human_takeover") is True):
+        return "unknown" if evidence.get("remote_merged") else "human_takeover"
+    versions = evidence.get("pr_versions", {})
+    if (not isinstance(versions, dict) or not delivery_sha(evidence)
+            or state not in ("merged", "unverified_merge", "reverted")
+            or status not in ("merged", "unverified_merge")
+            or evidence.get("remote_merged", True) is not True
+            or evidence.get("merge_target_verified", True) is not True
+            or versions and versions.get("merge_sha") != delivery_sha(evidence)):
+        return "unknown"
+    if state == "reverted" and versions.get("post_merge_outcome") == "reverted":
+        return "reverted"
+    if evidence.get("includes_external_changes") is True:
+        head = versions.get("external_head_sha")
+        heads = versions.get("external_heads", [])
+        if (evidence.get("remote_merged") is True and evidence.get("merge_target_verified") is True
+                and evidence.get("merged_verified_candidate") is False
+                and evidence.get("merged_initial_candidate") is not True and full_sha(head)
+                and head not in (versions.get("initial_candidate_sha"), versions.get("agent_revised_sha"))
+                and isinstance(heads, list) and (not heads or heads[-1] == head)):
+            return "modified_merge"
+    elif (state in ("merged", "reverted") and status == "merged"
+          and evidence.get("includes_external_changes", False) is False
+          and evidence.get("merged_verified_candidate") is True
+          and evidence.get("merged_initial_candidate", not versions.get("agent_revised_sha")) is True
+          and (not versions or full_sha(versions.get("initial_candidate_sha")))):
+        return "direct_merge"
+    return "unknown"
+
+
+def _passed(evidence):
+    return (evidence.get("evaluation", {}).get("decision") == "pass"
+            and evidence.get("review", {}).get("decision") == "pass")
+
+
 def _events(db, cohort, args, end):
     ratings = {}
     implementation = defaultdict(set)
-    rows = db.execute(
+    passed = set()
+    rows = _read(db,
         cohort + "SELECT t.id AS task,t.created AS task_created,r.id AS run,r.started,r.ended,"
         "e.kind,e.data,e.created FROM cohort t JOIN runs r ON r.task=t.id AND r.project=t.project "
         "JOIN events e ON e.run=r.id AND e.project=t.project WHERE e.created<? AND "
-        "e.kind IN ('value_feedback','stage_started') ORDER BY e.created,e.seq", (*args, end))
+        "e.kind IN ('value_feedback','stage_started','awaiting_approval') ORDER BY e.created,e.seq", (*args, end))
     for row in rows:
         data = decode_object(row['data'])
         if row['kind'] == 'value_feedback':
@@ -58,10 +108,14 @@ def _events(db, cohort, args, end):
                     and data.get('task') == row['task']):
                 # A deletion or invalid replacement supersedes the earlier rating.
                 ratings[row['run']] = recorded_rating(data)
+        elif row["kind"] == "awaiting_approval":
+            if (_in_window(row["started"], row["task_created"], end) and row["started"] <= row["created"]
+                    and _passed(decode_evidence(row["data"]))):
+                passed.add(row["run"])
         elif (data.get('stage') == 'implementation' and _in_window(row['started'], row['task_created'], end)
               and row['started'] <= row['created'] and (row['ended'] is None or row['created'] <= row['ended'])):
             implementation[row['task']].add(row['run'])
-    return ratings, implementation
+    return ratings, implementation, passed
 
 
 def _window_groups(db, start, end, project):
@@ -71,16 +125,22 @@ def _window_groups(db, start, end, project):
         cohort += ' AND project=?'
         args += (project,)
     cohort += ') '
-    ratings, implementation = _events(db, cohort, args, end)
-    rows = db.execute(cohort + 'SELECT t.id AS task,t.project,t.source,t.state,t.created,t.updated,'
+    ratings, implementation, accepted = _events(db, cohort, args, end)
+    # SQLite otherwise picks project_runs for every task in a single-project cohort.
+    # Unary + excludes that index term without requiring named indexes in offline copies.
+    rows = _read(db, cohort + 'SELECT t.id AS task,t.project,t.source,t.state,t.created,t.updated,'
                       'r.id AS run,r.state AS run_state,r.started,r.ended,r.result,r.calls AS recorded_calls,'
                       + HISTORY_CALL_COLUMNS +
-                      ' FROM cohort t LEFT JOIN runs r ON r.task=t.id AND r.project=t.project '
-                      'LEFT JOIN calls c ON c.run=r.id AND c.project=t.project ORDER BY t.id,r.id,c.id', args)
+                      ' FROM cohort t LEFT JOIN runs r ON r.task=t.id AND +r.project=t.project '
+                      'LEFT JOIN calls c ON c.run=r.id AND +c.project=t.project ORDER BY t.id,r.started,r.id,c.id', args)
     groups = defaultdict(Counter)
     reverts = []
+    revert_outcomes = {}
     for task, task_rows in groupby(rows, key=lambda row: row['task']):
         costs, cost_issues, merge_sources = [], set(), set()
+        attempts, passes, outcomes = [], set(), []
+        latest_rating = None
+        revised = False
         rated = helpful = active_at_cutoff = has_run = external_adoption = False
         for run, run_rows in groupby(task_rows, key=lambda row: row['run']):
             records = list(run_rows)
@@ -98,20 +158,43 @@ def _window_groups(db, start, end, project):
             if finished:
                 bucket['finished_runs'] += 1
                 if rating := ratings.get(run):
+                    latest_rating = rating
                     bucket['rated_runs'] += 1
                     bucket[rating] += 1
                     rated = True
                     helpful |= rating == 'helpful'
+            evidence = decode_evidence(first["result"])
+            state = first["run_state"]
+            versions = evidence.get("pr_versions")
+            if finished and isinstance(versions, dict) and _in_window(first["updated"], first["created"], end):
+                revised |= full_sha(versions.get("agent_revised_sha"))
+            if ((finished and _passed(evidence)) or
+                    (run in accepted and not any(k in evidence for k in ("evaluation", "review", "evidence_error")))):
+                passes.add(run)
+            outcome = delivery_attribution(state, evidence)
+            if outcome in ("human_takeover", "rejected") and not _in_window(first["updated"], first["created"], end):
+                outcome = "unknown"
             # A GitHub merge can precede both the poll and the recorded run end.
             if first['run_state'] in ('merged', 'reverted', 'unverified_merge'):
-                evidence = decode_evidence(first['result'])
+                observed = None
                 if evidence.get('includes_external_changes') is True:
                     _, _, observed = _merge_time(first['run_state'], evidence, first['started'], end, external=True)
                     external_adoption |= observed is not None
                 source, earliest, latest = _merge_time(first['run_state'], evidence, first['started'], end)
                 merge_sources.add(source)
+                if latest is None and observed is None:
+                    outcome = "unknown"
+                elif outcome == "reverted" and not _in_window(first["updated"], first["created"], end):
+                    outcome = "unknown"
                 if latest is not None and first['run_state'] == 'reverted' and isinstance(evidence.get('reverted_by'), str):
                     reverts.append((evidence['reverted_by'], task, key, source, earliest, latest))
+                    revert_outcomes[task] = None
+            if (run in implementation[task] or run in passes or finished and evidence.get("evaluation")
+                    or outcome in ("direct_merge", "modified_merge", "human_takeover", "reverted")
+                    or any(c["role"] == "implementation" and _in_window(c["call_created"], first["started"], end)
+                           for c in records)):
+                attempts.append(run)
+            outcomes.append(outcome)
             calls = [row for row in records if row['call'] is not None]
             if not calls or (first['recorded_calls'] or 0) > len(calls):
                 cost_issues.add('missing_call_evidence')
@@ -129,6 +212,21 @@ def _window_groups(db, start, end, project):
                 else:
                     bucket['priced_calls'] += 1
                     costs.append(cost)
+        outcome = next((v for v in reversed(outcomes) if v in ("direct_merge", "modified_merge", "reverted")),
+                       outcomes[-1] if outcomes else "unknown")
+        if (outcome == "unknown" and first["state"] in ("rejected", "pr_closed")
+                and _in_window(first["updated"], first["created"], end)):
+            outcome = "rejected"
+        bucket[outcome] += 1
+        if task in revert_outcomes:
+            revert_outcomes[task] = outcome
+        bucket["executed"] += bool(attempts)
+        bucket["first_pass"] += bool(attempts and attempts[0] in passes)
+        bucket["reworked"] += len(attempts) > 1 or revised or outcome == "modified_merge"
+        bucket["deferred"] += first["state"] == "deferred" and _in_window(first["updated"], first["created"], end)
+        bucket["filtered"] += outcome == "rejected" and not attempts
+        if latest_rating:
+            bucket["task_" + latest_rating] += 1
         bucket['tasks'] += 1
         if active_at_cutoff:
             state = 'unfinished_tasks'
@@ -159,7 +257,7 @@ def _window_groups(db, start, end, project):
 
     if reverts:
         # Resolve linked rollback receipts independently of their task-creation window.
-        receipts = {row['id']: row for row in db.execute(
+        receipts = {row['id']: row for row in _read(db,
             "SELECT r.id,r.task,r.project,r.state,r.started,r.result,t.created "
             "FROM json_each(?) ids JOIN runs r ON r.id=ids.value "
             "JOIN tasks t ON t.id=r.task AND t.project=r.project WHERE t.source='rollback'",
@@ -178,14 +276,59 @@ def _window_groups(db, start, end, project):
                 sources.add('github' if source == original_source == 'github' else 'local_observation')
             elif source == 'uncertain' or (latest is not None and original_earliest <= latest):
                 sources.add('uncertain')
-        for (key, _), sources in rollback_sources.items():
+        for (key, task), sources in rollback_sources.items():
+            if sources.intersection(("github", "local_observation")):
+                # Old delivery receipts may have a verified rollback link but no pr_versions field.
+                groups[key][revert_outcomes[task]] -= 1
+                groups[key]["reverted"] += 1
             if 'github' in sources:
                 groups[key]['rollback_github_tasks'] += 1
             elif 'local_observation' in sources:
                 groups[key]['rollback_local_observation_tasks'] += 1
             elif 'uncertain' in sources:
                 groups[key]['rollback_uncertain_tasks'] += 1
-    return [_group_result(key, bucket) for key, bucket in sorted(groups.items(), key=lambda item: repr(item[0]))]
+    metrics = _maintenance_metrics(db, groups, cohort, args, project, end)
+    return ([_group_result(key, bucket) for key, bucket in sorted(groups.items(), key=lambda item: repr(item[0]))],
+            metrics)
+
+
+def _maintenance_metrics(db, groups, cohort, args, project, end):
+    totals, findings = Counter(), Counter()
+    for (_, source), bucket in groups.items():
+        if source == "inspection":
+            findings.update(bucket)
+        if source != "rollback" and not (source or "").startswith("system_"):
+            totals.update(bucket)
+    tables = {row["name"] for row in _read(db, "SELECT name FROM sqlite_master WHERE type='table'")}
+    duplicates = requeued = 0
+    if "inspection_observations" in tables:
+        for item in _read(db, cohort + "SELECT o.data FROM inspection_observations o JOIN cohort t ON t.id=o.task "
+                          "WHERE t.source='inspection' AND o.observed>=t.created AND o.observed<?", (*args, end)):
+            reason = decode_object(item["data"]).get("reason")
+            duplicates += reason in ("retained", "manual_review_wait", "environment_wait")
+            requeued += reason in ("rediscovered", "reported_recurrence")
+    prevented = None
+    if "knowledge_events" in tables:
+        where = " AND project=?" if project is not None else ""
+        prevented = next(iter(_read(db, "SELECT count(*) AS n FROM knowledge_events WHERE "
+                                     "kind='prevented_regression' AND created>=? AND created<?" + where, args)))["n"]
+    adopted = totals["direct_merge"] + totals["modified_merge"]
+    known = totals["known_cost_usd"] if totals["priced_calls"] else None
+    issue = ("no_confirmed_adoption" if not adopted else "incomplete_call_costs"
+             if known is None or totals["incomplete_cost_tasks"] else None)
+    return {
+        "attribution": {k: totals[k] for k in ATTRIBUTIONS},
+        "first_pass": totals["first_pass"], "rework": totals["reworked"], "executed": totals["executed"],
+        "confirmed_adoptions": adopted, "known_cost_usd": known,
+        "usd_per_confirmed_adoption": None if issue else known / adopted, "cost_reason": issue,
+        "prevented_regressions": prevented, "prevention_reason": "no_event_history" if prevented is None else None,
+        "funnel": {"discovered": findings["tasks"] + duplicates + requeued, "deduplicated": duplicates,
+                   "rediscovered": requeued, "unique_tasks": findings["tasks"], "deferred": findings["deferred"],
+                   "filtered": findings["filtered"], "executed": findings["executed"],
+                   "confirmed_adoptions": findings["direct_merge"] + findings["modified_merge"],
+                   "false_positive": findings["task_false_positive"], "unnecessary": findings["task_unnecessary"]},
+        "saved_hours": None, "intelligence_improvement_percent": None, "reason": "no_matched_human_control",
+    }
 
 
 def _group_result(key, bucket):
@@ -196,7 +339,7 @@ def _group_result(key, bucket):
     per_adoption = (known_usd / adopted if known_usd is not None and adopted
                     and not bucket['incomplete_cost_tasks'] else None)
     return dict(
-        project=key[0], source=key[1], tasks=tasks,
+        project=key[0], source=key[1], tasks=tasks, attribution={k: bucket[k] for k in ATTRIBUTIONS},
         terminal_tasks=bucket['terminal_tasks'], unfinished_tasks=bucket['unfinished_tasks'],
         unknown_state_tasks=bucket['unknown_state_tasks'],
         feedback=dict(finished_runs=runs, rated_runs=bucket['rated_runs'],
@@ -232,8 +375,8 @@ def report(db, boundaries, project=None):
         raise ValueError('Task value boundaries must be finite, strictly increasing Unix seconds')
     windows = []
     for start, end in zip(boundaries, boundaries[1:]):
-        groups = _window_groups(db, start, end, project)
-        windows.append(dict(start=start, end=end, observed_tasks=sum(row['tasks'] for row in groups), groups=groups))
+        groups, metrics = _window_groups(db, start, end, project)
+        windows.append(dict(start=start, end=end, maintenance=metrics, observed_tasks=sum(row['tasks'] for row in groups), groups=groups))
     return dict(format=1, provenance='local_sqlite_snapshot', project=project, cohort='task_created',
                 windows=windows, coverage='limited',
                 limitations=['snapshot_continuity_unverified', 'mutable_task_state', 'merge_records_only',

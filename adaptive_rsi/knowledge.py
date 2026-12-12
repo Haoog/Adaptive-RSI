@@ -11,7 +11,7 @@ from .config import fingerprint, relative_path
 from .gitops import git
 from .maintenance_evidence import full_sha
 from .process import Cancelled
-from .store import encode, uid
+from .store import decode_object, encode, uid
 
 
 class LanguageAnalyzer(Protocol):
@@ -350,7 +350,7 @@ class Knowledge:
             return _record(db, project, kind, title, content, branch=branch, scope=scope, validity=validity,
                            provenance=provenance or {}, risk_level=risk_level, supersedes=supersedes)
 
-    def revoke(self, project, identifier, reason):
+    def revoke(self, project, identifier, reason, *, reviewer=None):
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("A revocation reason is required")
         with self.store.connect() as db:
@@ -359,7 +359,10 @@ class Knowledge:
                              "status IN ('confirmed','needs_reverify','compressed')", (project, identifier)).fetchone()
             if not row:
                 raise ValueError("No current knowledge to revoke")
-            _retire(db, row, "revoked", "revoked", {"reason": reason})
+            evidence = {"reason": reason}
+            if reviewer:
+                evidence["reviewer"] = reviewer
+            _retire(db, row, "revoked", "revoked", evidence)
 
     def reverify(self, project, identifier, snapshot, *, branch, reason):
         row = self.store.one("SELECT * FROM project_knowledge WHERE project=? AND id=? AND branch=? "
@@ -523,3 +526,46 @@ class Knowledge:
                     _retire(db, row, "compressed", "compressed", {"reason": "unused_low_risk_180_days"})
                     counters["compressed"] += 1
         return counters
+
+
+def asset_snapshot(store, project):
+    """Capture identities and content before an actual switch, excluding mutable usage counters."""
+    with store.snapshot():
+        if not store.one("SELECT 1 FROM projects WHERE id=?", (project,)):
+            raise ValueError("Unknown project")
+        facts = store.query("SELECT id,branch,kind,title,content,scope_json,validity_json FROM project_knowledge "
+                            "WHERE project=? AND status='confirmed' ORDER BY id", (project,))
+        checks = store.query("SELECT g.id,g.knowledge_id,g.spec_json,g.tier FROM guardrail_assets g "
+                             "JOIN project_knowledge k ON g.project=k.project AND g.knowledge_id=k.id "
+                             "WHERE g.project=? AND g.status='active' AND k.status='confirmed' ORDER BY g.id", (project,))
+        return {"project": project, "knowledge": {r["id"]: fingerprint(r) for r in facts},
+                "guardrails": {r["id"]: fingerprint(r) for r in checks}}
+
+
+def verify_cross_model_retention(store, project, old_config, new_config, *, before=None):
+    """Compare a saved inventory or project both configurations on one consistent database snapshot."""
+    from .config import DEFAULTS, compatibility, merge
+
+    old, new = (compatibility(merge(DEFAULTS, layer)) for layer in (old_config, new_config))
+    with store.snapshot():
+        current = asset_snapshot(store, project)
+        baseline = before if before is not None else current
+        if baseline["project"] != project:
+            raise ValueError("Wrong project inventory")
+        result = {"basis": "observed_switch" if before is not None else "configuration_projection",
+                  "old_compatibility": old, "new_compatibility": new, "affected_strategies": []}
+        for kind in ("knowledge", "guardrails"):
+            previous = baseline[kind]
+            missing = sorted(k for k, digest in previous.items() if current[kind].get(k) != digest)
+            kept = len(previous) - len(missing)
+            result[kind] = {"before": len(previous), "after": len(current[kind]), "retained": kept,
+                            "retention_rate": kept / len(previous) if previous else None,
+                            "reason": None if previous else "no_prior_assets", "missing_or_changed": missing}
+        for row in store.query("SELECT id,kind,status,evidence FROM candidates WHERE project=? "
+                               "AND status IN ('stable','ready') ORDER BY id", (project,)):
+            evidence = decode_object(row.pop("evidence"))
+            expected = evidence.get("compatibility")
+            if expected and (expected == old) != (expected == new):
+                result["affected_strategies"].append({**row, "compatible_before": expected == old,
+                                                      "compatible_after": expected == new})
+        return result

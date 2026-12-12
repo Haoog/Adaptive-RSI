@@ -442,6 +442,11 @@ class Evolution:
         self.store = runtime.store
         self._plan_keys = {}
 
+    def shadow_compare(self, project, task_id, role, transport, **options):
+        """Observational comparison, separate from holdout exposure and promotion."""
+        from .pipeline import shadow_compare
+        return shadow_compare(self.runtime, project, task_id, role, transport, **options)
+
     def verify_inputs(self, project, manifest, case_rows=None):
         mismatches = []
         unsampled_mismatches = []

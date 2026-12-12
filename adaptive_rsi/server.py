@@ -90,6 +90,13 @@ POST /api/model-center/resume
 POST /api/model-center/routes
 POST /api/models
 GET /api/monitoring-feedback
+GET /api/observatory/summary
+GET /api/observatory/lineage
+GET /api/observatory/repo-map
+GET /api/observatory/learning
+POST /api/observatory/learning/decide
+POST /api/observatory/knowledge/revoke
+POST /api/observatory/guardrails/promote
 GET /api/operation
 GET /api/operations
 POST /api/operations
@@ -829,6 +836,11 @@ class Handler(BaseHTTPRequestHandler):
                     "csrf": self.server.csrf,
                     "state_schema": json.loads((Path(__file__).parent / "schemas/api-state-v2.schema.json").read_text())
                 })
+            elif parsed.path in ("/api/observatory/summary", "/api/observatory/lineage",
+                                 "/api/observatory/repo-map", "/api/observatory/learning"):
+                from .observatory import read
+                params = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+                self.respond(read(runtime, parsed.path.rsplit("/", 1)[1], params))
             elif parsed.path == "/api/usage":
                 from .usage_report import report
                 self.respond(report(store, params))
@@ -1401,7 +1413,16 @@ class Handler(BaseHTTPRequestHandler):
                 raise RequestError("Invalid request size")
             if self.headers.get_content_type() != "application/json":
                 raise RequestError("Expected application/json")
-            body = json.loads(self.rfile.read(length))
+            parsed = urlparse(self.path)
+            observatory_write = parsed.path in ("/api/observatory/learning/decide", "/api/observatory/knowledge/revoke",
+                                                "/api/observatory/guardrails/promote")
+            if observatory_write:
+                from .observatory import unique_fields, write
+                if parsed.query:
+                    raise ValueError("Unexpected query parameters")
+                body = json.loads(self.rfile.read(length), object_pairs_hook=unique_fields)
+            else:
+                body = json.loads(self.rfile.read(length))
             if not isinstance(body, dict):
                 raise RequestError("Expected an object")
             runtime = self.server.runtime
@@ -1421,6 +1442,11 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 100:
                     raise RequestError("request_id must contain 1..100 characters")
             response_code, response_headers, response_lock = 200, None, None
+            if observatory_write:
+                with runtime.operations.guard("observatory"):
+                    result = write(runtime, path.split("/", 3)[-1], body)
+                self.respond(result)
+                return
             if path == "/api/maintenance-review":
                 from .maintenance_evidence import configure_retrospective, confirm_retrospective
                 with runtime.operations.guard("maintenance-review"):

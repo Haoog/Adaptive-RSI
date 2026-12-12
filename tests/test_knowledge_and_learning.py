@@ -48,13 +48,13 @@ class KnowledgeTest(unittest.TestCase):
 
     def test_v14_upgrade_transaction_and_project_foreign_keys(self):
         state = self.root / "v14"
-        with patch.object(schema_migrations, "SCRIPTS", schema_migrations.SCRIPTS[:-1]):
+        with patch.object(schema_migrations, "SCRIPTS", tuple(s for s in schema_migrations.SCRIPTS if s[0] <= 14)):
             old = Store(state)
             old.execute("INSERT INTO projects VALUES ('p','project','/p','{}',0,0)")
             old.execute("INSERT INTO maintenance_rules VALUES ('p','rule','{}',1)")
             old.close()
         scripts = schema_migrations.scripts()
-        failed = scripts[:-1] + [(15, scripts[-1][1] + b"INVALID DDL;\n")]
+        failed = [(v, sql + b"INVALID DDL;\n" if v == 15 else sql) for v, sql in scripts]
         with patch.object(schema_migrations, "scripts", return_value=failed), self.assertRaises(sqlite3.OperationalError):
             Store(state)
         db = sqlite3.connect(state / "state.sqlite3")
@@ -63,7 +63,7 @@ class KnowledgeTest(unittest.TestCase):
         db.close()
         current = Store(state)
         self.addCleanup(current.close)
-        self.assertEqual(current.schema_migrations()[-1]["version"], 15)
+        self.assertEqual(current.schema_migrations()[-1]["version"], 16)
         self.assertEqual(current.one("SELECT id FROM maintenance_rules")["id"], "rule")
         self.assertEqual(current.query("PRAGMA foreign_key_check"), [])
         item = self.add()

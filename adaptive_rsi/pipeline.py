@@ -483,6 +483,54 @@ def _planning_related_work(store, project_id, run_id, task):
     return overlaps
 
 
+def _planning_paths(cited, text):
+    explicit = re.findall(r"(?<![\w./-])[\w.-]+(?:/[\w.-]+)*\.[\w-]+(?![\w./-])", text)
+    return [path for path, _ in cited] + explicit[:32]
+
+
+def shadow_compare(runtime, project, task_id, role, transport, *, family, patch=None, window_days=30):
+    """Opt-in role comparison. No invocation of the workspace-capable production agent."""
+    from .discovery import evidence_anchors
+    from .shadow import ExperimentContext, ROLES, run_shadow
+
+    if role not in ROLES or (role == "review" and (not isinstance(patch, str) or not patch.strip())):
+        raise ValueError("Choose a shadow role and provide the shared patch for review")
+    store = runtime.store
+    with store.snapshot():
+        repo = runtime.project(project)["path"]
+        config = runtime.config(project)
+        task = store.one("SELECT id,title,body,evidence,acceptance,source FROM tasks WHERE project=? AND id=?",
+                         (project, task_id))
+        if not task:
+            raise ValueError("Unknown project task")
+        if patch is not None:
+            task["patch"] = patch
+        base = git(repo, "--no-replace-objects", "rev-parse", "--verify", "HEAD", local_only=True)
+        def check_snapshot():
+            if (git(repo, "--no-optional-locks", "--no-replace-objects", "status", "--porcelain=v1",
+                    "--ignore-submodules=all", local_only=True)
+                    or git(repo, "--no-replace-objects", "rev-parse", "--verify", "HEAD", local_only=True) != base):
+                raise ValueError("Shadow retrieval requires the clean, frozen baseline")
+
+        check_snapshot()
+        branch = runtime.knowledge.branch(project, repo, base)
+        text = task["title"] + "\n" + (task["body"] or "")
+        cited = [(a["path"], "") for a in evidence_anchors(task["evidence"]) if a.get("path")][:8]
+        items = runtime.knowledge.retrieve(project, branch, repo, _planning_paths(cited, text), text,
+                                           repository=repo, base=base, persist=False) if branch else []
+        revision = fingerprint(store.query("SELECT id,updated FROM project_knowledge WHERE project=? "
+                                           "AND status='confirmed' ORDER BY id", (project,)))
+        strategies = sorted(runtime.active_strategies(project, config), key=lambda item: item["id"])
+        task["stable_strategies"] = strategies
+        version = fingerprint([ROLES[role], strategies])
+        check_snapshot()
+        context = ExperimentContext("with_knowledge@" + version, "without_knowledge@" + version, base,
+                                    {"revision": revision, "branch": branch, "items": items},
+                                    {"models": config["models"], "compatibility": check_compatibility(config)},
+                                    family, assignment_probability=1, outcome_window_days=window_days)
+    return run_shadow(store, project, task, context, role, transport)
+
+
 def execute_candidate(runtime, run, project, task, source, base, directory, workspace, strategies, experiment=False,
                       experiment_skills=None, baseline_ids=None):
     """One production path for real tasks and paired experiments; experiments never deliver.
@@ -630,7 +678,6 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
     search_text = "\n".join((task["title"], task["body"]))
 
     from .maintenance_evidence import applicable_rules
-    explicit_paths = re.findall(r"(?<![\w./-])[\w.-]+(?:/[\w.-]+)*\.[\w-]+(?![\w./-])", search_text)
     from .knowledge import Knowledge
     knowledge = getattr(runtime, "knowledge", None) or Knowledge(runtime.store)
     branch = knowledge.branch(project["id"], source, base, run.get("_knowledge_branch"))
@@ -650,7 +697,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
             knowledge.injected(project["id"], data.get("project_knowledge", []), stage, run, base)
         return response
 
-    planning_paths = [path for path, _ in cited] + explicit_paths[:32]
+    planning_paths = _planning_paths(cited, search_text)
     planning_rules = applicable_rules(runtime.store, project["id"], planning_paths, source, base, legacy_only=True)
     planning_rule_context = knowledge_context(planning_paths)
     if planning_rules:
