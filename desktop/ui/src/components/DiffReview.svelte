@@ -159,8 +159,11 @@
         </section>
       {/each}
     </div>
-    {#if snapshot.result.failure || snapshot.result.reason}
-      <h3>{t.reason}</h3><pre class="warning">{pretty(snapshot.result.failure || snapshot.result.reason)}</pre>
+    {#if snapshot.result.failure}
+      <h3>{t.reason}</h3><pre class="warning">{typeof snapshot.result.failure === 'string' ? snapshot.result.failure : pretty(snapshot.result.failure)}</pre>
+    {:else if snapshot.result.reason}
+      {@const ok = ['awaiting_approval', 'delivered', 'merged', 'in_review', 'completed'].includes(snapshot.state)}
+      <h3>{ok ? t.evalResult : t.reason}</h3><pre class:warning={!ok} class:verified={ok}>{typeof snapshot.result.reason === 'string' ? snapshot.result.reason : pretty(snapshot.result.reason)}</pre>
     {/if}
     {#each snapshot.result.evaluation?.failures || snapshot.result.failures || [] as fault}
       <details><summary class="warning">{fault.failure_kind} · {fault.summary} · {fault.fingerprint}</summary>
