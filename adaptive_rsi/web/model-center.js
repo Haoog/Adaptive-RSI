@@ -12,6 +12,7 @@ window.RSIModelCenter = (() => {
     lmstudio: {name:'LM Studio API',protocol:'chat_completions',base_url:'http://127.0.0.1:1234/v1',env_key:''}
   };
   const errors = {
+    write_not_enabled:'Claude Code 仅支持只读角色，请为代码实现选择其他引擎。',
     catalog_busy:'此连接正在刷新模型目录，请稍候。',probe_busy:'同时测试的模型已达上限，请稍候重试。',
     invalid_credential_registry:'凭据清理登记损坏，请保留状态并检查诊断。',credential_registry_full:'待清理凭据过多，请先完成凭据清理。',
     missing_key:'请填写密钥；环境变量不可用时，可改用钥匙串或会话密钥。', auth:'认证失败，请检查密钥及账号权限。',
@@ -224,7 +225,7 @@ window.RSIModelCenter = (() => {
       button.setAttribute('aria-pressed',String(provider.id===active));button.setAttribute('aria-label',provider.name);
       const symbol=el('span',provider.name.slice(0,1).toUpperCase(),'mc-provider-symbol'),copy=el('span',undefined,'mc-provider-copy');
       copy.append(el('strong',provider.id==='openai'?t('Codex 登录'):provider.name));
-      copy.append(el('small',['openai','opencode'].includes(provider.id)?t('本机账户'):provider.credential_status==='missing'?t('待配置凭据'):provider.builtin?t('本地服务'):protocolName(provider.protocol)));
+      copy.append(el('small',provider.protocol==='claude_code'?t('仅限只读角色'):['openai','opencode'].includes(provider.id)?t('本机账户'):provider.credential_status==='missing'?t('待配置凭据'):provider.builtin?t('本地服务'):protocolName(provider.protocol)));
       button.append(symbol,copy);list.append(button);
     }
   }
@@ -245,7 +246,7 @@ window.RSIModelCenter = (() => {
   function renderProvider(){
     const provider=selected(),catalog=provider.catalog;
     $('mc-provider-name').textContent=provider.id==='openai'?t('Codex 登录'):provider.name;
-    $('mc-provider-address').textContent=provider.base_url||t(provider.id==='opencode'?'沿用此运行机器的 OpenCode 连接':'沿用本机 Codex 账户');
+    $('mc-provider-address').textContent=provider.protocol==='claude_code'?t('使用独立的 CLAUDE_CODE_OAUTH_TOKEN，按 CLI 会话记录。'):provider.base_url||t(provider.id==='opencode'?'沿用此运行机器的 OpenCode 连接':'沿用本机 Codex 账户');
     const credential={login:'使用 Codex 登录',opencode:'使用 OpenCode 连接',configured:'凭据已配置',stored:'密钥已存入钥匙串',file:'密钥已保存到本机私有文件',missing:'待配置凭据',not_required:'无需密钥'};
     $('mc-credential-status').textContent=t(credential[provider.credential_status]);
     $('mc-catalog-status').textContent=catalog.fetched?t('已获取模型列表'):t('尚未获取模型列表');
@@ -536,7 +537,7 @@ window.RSIModelCenter = (() => {
     const {role,ownsView}=session,dialog=$('mc-picker-dialog');
     const list=$('mc-picker-list'),query=$('mc-picker-search').value.toLowerCase();list.replaceChildren();
     const providerFilter=$('mc-picker-provider').value;
-    const matches=data.providers.flatMap(p=>p.catalog.models.filter(m=>m.enabled&&!m.missing&&!m.kind&&(!providerFilter||p.id===providerFilter)&&(m.id+' '+m.name+' '+p.name).toLowerCase().includes(query)).map(m=>({provider:p,model:m})));
+    const matches=data.providers.filter(p=>!p.engine_capabilities?.allowed_roles||p.engine_capabilities.allowed_roles.includes(role)).flatMap(p=>p.catalog.models.filter(m=>m.enabled&&!m.missing&&!m.kind&&(!providerFilter||p.id===providerFilter)&&(m.id+' '+m.name+' '+p.name).toLowerCase().includes(query)).map(m=>({provider:p,model:m})));
     const pages=Math.max(1,Math.ceil(matches.length/pageSize));pickerPage=Math.min(pickerPage,pages-1);$('mc-picker-page').textContent=(pickerPage+1)+' / '+pages;$('mc-picker-prev').disabled=pickerPage===0;$('mc-picker-next').disabled=pickerPage===pages-1;
     const visible=matches.slice(pickerPage*pageSize,(pickerPage+1)*pageSize);
     for(const provider of data.providers){
@@ -558,13 +559,16 @@ window.RSIModelCenter = (() => {
     if(dialog.open||data?.project!==scope||!ownsView())return;
     const route=routes()[role];$('mc-advanced-title').textContent=t(roleNames[role])+' · '+t('高级参数');
     $('mc-advanced-effort').replaceChildren(effortControl(route,t(roleNames[role]),()=>{},true));
-    renderFallback(route.fallback);
+    renderFallback(route.fallback,role);
     ownsAdvancedView=ownsView;dialog.dataset.role=role;$('mc-advanced-error').textContent='';dialog.showModal();
   }
-  function renderFallback(fallback=null){
+  function renderFallback(fallback=null,role=$('mc-advanced-dialog').dataset.role){
     const select=$('mc-fallback-provider');select.replaceChildren();
     const none=el('option',t('不启用备用'));none.value='';select.append(none);
-    for(const provider of data.providers){const option=el('option',provider.name);option.value=provider.id;select.append(option);}
+    for(const provider of data.providers){
+      if(provider.engine_capabilities?.allowed_roles&&!provider.engine_capabilities.allowed_roles.includes(role))continue;
+      const option=el('option',provider.name);option.value=provider.id;select.append(option);
+    }
     select.value=fallback?.provider||'';renderFallbackModels(fallback);
   }
   function renderFallbackModels(fallback=null){

@@ -7,6 +7,7 @@ import shutil
 import time
 from pathlib import Path
 
+from .engine_adapters import EngineError, engine_for
 from .process import Cancelled, Sandbox, capture_cancel, run_process
 
 
@@ -243,6 +244,8 @@ def model_capabilities(model, protocol="", override=None):
         result.update(max_output_tokens=min(result["max_output_tokens"], 32768),
                       efforts=["default", "low", "medium", "high", "xhigh", "max"],
                       source="inferred_family", confidence="heuristic", evidence="heuristic")
+    if protocol == "claude_code":
+        result["efforts"] = ["default"]
     if override is not None:
         limits = normalize_capability_override(override)
         context_tokens = limits.get("context_tokens", result["context_tokens"])
@@ -364,11 +367,7 @@ class CodexAgent:
 
     @staticmethod
     def available(provider):
-        protocol = provider.get("protocol", "codex")
-        if protocol in ["codex", "codex_login", "opencode"]:
-            return bool(shutil.which("opencode" if protocol == "opencode" else "codex") or
-                        platform.system() == "Linux" and shutil.which("docker"))
-        return True
+        return engine_for(provider.get("protocol", "codex")).available()
 
     def invoke(self, role, prompt, workspace, project, run, config, cancel=None, protected=()):
         from .provider_health import ModelFailure, ProviderHealth, error_code, provider_text_code
@@ -376,6 +375,14 @@ class CodexAgent:
         health = ProviderHealth(self.store)
         primary = config["models"][role]
         routes = [primary] + ([primary["fallback"]] if primary.get("fallback") else [])
+        # Reject a forbidden primary or fallback even before a health cooldown
+        # can redirect execution. Frozen runs may predate config validation.
+        from .config import BUILTIN_PROVIDERS
+        providers = {p["id"]: p for p in [*BUILTIN_PROVIDERS, *config["providers"]]}
+        for route in routes:
+            provider = providers.get(route.get("provider", "openai"))
+            if provider:
+                engine_for(provider.get("protocol", "codex")).require_role(role)
         workspace_before = (workspace_signature(workspace, config["limits"]["max_output_mb"] * 1024 * 1024)
                             if role == "implementation" and len(routes) > 1 else None)
         primary_failure = None
@@ -438,13 +445,13 @@ class CodexAgent:
         route = config["models"][role]
         from .config import BUILTIN_PROVIDERS
         provider = next((p for p in [*config["providers"], *BUILTIN_PROVIDERS] if p["id"] == route.get("provider", "openai")), None)
-        if provider and provider.get("protocol") == "opencode":
-            from .opencode import OpenCodeAgent
-            return OpenCodeAgent(self.store).invoke(role, prompt, workspace, project, run, config, route, cancel, protected)
-        if provider and provider.get("protocol", "codex") not in ["codex", "codex_login"]:
-            from .native import NativeAgent
-            return NativeAgent(self.store).invoke(role, prompt, workspace, project, run,
-                                                 config, route, provider, cancel, protected)
+        if not provider:
+            raise EngineError("unknown_provider", str(route.get("provider")))
+        adapter = engine_for(provider.get("protocol", "codex"))
+        adapter.require_role(role)
+        return adapter.invoke(self, role, prompt, workspace, project, run, config, route, provider, cancel, protected)
+
+    def _invoke_codex(self, role, prompt, workspace, project, run, config, route, provider, cancel, protected):
         binary = shutil.which("codex")
         container = platform.system() != "Darwin" or config["sandbox"]["backend"] == "docker"
         if not binary and not container:

@@ -40,7 +40,7 @@
   $effect(() => {
     if (!source) {
       const first = sources.find(s => s.execution_ready && s.provider === config.models.implementation.provider)
-        || sources.find(s => s.execution_ready)
+        || sources.find(s => s.execution_ready && s.provider !== 'claude_code')
       if (first) choose(first, first.models.includes(config.models.implementation.model) ? config.models.implementation.model : '')
     }
   })
@@ -109,7 +109,7 @@
     mode = env_key ? 'env' : item?.port ? 'none' : 'session'
     base_url = item?.port ? 'http://127.0.0.1:' + item.port + '/v1' : ''
     key = customModel = providerError = ''
-    protocol = 'chat_completions'
+    protocol = item?.id === 'ANTHROPIC_API_KEY' ? 'anthropic' : 'chat_completions'
     dialog.showModal()
   }
   async function saveProvider(event: SubmitEvent) {
@@ -154,9 +154,9 @@
         <h2>{t.engine} <span class="number">{sources.length}</span></h2>
         {#each sources as item (item.id)}
           <button class="engine" class:selected={source === item} aria-pressed={source === item}
-            disabled={busy || item.status === 'detected_not_enabled'} onclick={() => choose(item)}>
+            disabled={busy || item.status === 'detected_not_enabled' || item.provider === 'claude_code'} onclick={() => choose(item)}>
             <span class="engine-glyph" aria-hidden="true">{item.kind === 'cli' ? '›_' : item.port ? '⌬' : '◇'}</span>
-            <span><b>{item.label}</b><small>{item.status === 'detected_not_enabled' ? t.disabled : t[item.kind]}</small></span>
+            <span><b>{item.label}</b><small>{item.status === 'detected_not_enabled' ? t.disabled : item.provider === 'claude_code' ? t.readOnly : t[item.kind]}</small></span>
             <span class="number">{item.execution_ready ? item.models.length : item.status === 'detected_not_enabled' ? '—' : '＋'}</span>
           </button>
         {/each}
@@ -233,6 +233,7 @@
         <option {value}>{value}</option>
       {/each}
     </select></label>
+    {#if protocol === 'anthropic'}<small>{t.httpKey}</small>{/if}
     <label>{t.credential}<select bind:value={mode}>
       <option value="session">{t.session}</option><option value="env">{t.environment}</option><option value="none">{t.none}</option>
     </select></label>

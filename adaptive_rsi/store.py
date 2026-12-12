@@ -1682,6 +1682,7 @@ class Store:
 
     def reserve_call(self, project, run, role, route, config):
         now = time.time()
+        from .engine_adapters import engine_for
         from .config import BUILTIN_PROVIDERS
         provider_id = route.get("provider", "openai")
         provider = next((p for p in (config.get("providers") or []) if p["id"] == provider_id), None)
@@ -1709,8 +1710,7 @@ class Store:
                        "input_price,output_price,cache_read_price,cache_write_price,price_basis) "
                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                        (call, project, run, role, route.get("model"), route.get("effort"), "reserved", now, provider_id, price,
-                        "opencode_session" if provider.get("protocol") == "opencode" else
-                        "codex_session" if provider.get("protocol", "codex") in ["codex", "codex_login"] else "http_request",
+                        engine_for(provider.get("protocol", "codex")).unit,
                         prices.get("input"), prices.get("output"), prices.get("cache_read"),
                         prices.get("cache_write"), None))
             db.execute("UPDATE runs SET calls=calls+1 WHERE id=?", (run,))

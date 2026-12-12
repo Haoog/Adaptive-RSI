@@ -1,5 +1,5 @@
 import {spawnSync} from 'node:child_process';
-import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
+import {copyFileSync, readdirSync, mkdirSync, readFileSync, writeFileSync} from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {buildConfig} from './build-config.mjs';
@@ -40,6 +40,13 @@ writeFileSync(path.join(generated, 'version.json'), JSON.stringify(config));
 if (config.build?.frontendDist === '../ui/dist') {
   const ui = path.join(desktop, 'ui');
   run(process.execPath, [path.join(ui, 'node_modules', 'vite', 'bin', 'vite.js'), 'build'], ui, unsignedEnv);
+  // Keep the classic console on the same packaged origin and native bridge.
+  const web = path.join(root, 'adaptive_rsi', 'web');
+  for (const item of readdirSync(web, {withFileTypes: true})) {
+    if (!item.isFile()) continue;
+    const name = item.name === 'index.html' ? 'console.html' : item.name;
+    copyFileSync(path.join(web, item.name), path.join(ui, 'dist', name));
+  }
 }
 run('uv', ['run', '--no-project', '--managed-python', '--python', pythonVersion,
   'python', path.join(desktop, 'scripts', 'engine.py')], root, unsignedEnv);

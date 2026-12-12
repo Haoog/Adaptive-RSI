@@ -6,6 +6,7 @@ export type Provider = { id: string, name: string, protocol?: string, base_url: 
 export type Config = { models: Record<string, Route>, providers: Provider[] }
 export type Source = {
   id: string, kind: 'cli' | 'loopback' | 'env' | 'saved', label: string, provider?: string,
+  capabilities?: { allowed_roles?: string[] }, protocol?: string, write_status?: string,
   status: string, present: boolean, execution_ready: boolean, models: string[], path?: string, port?: number
 }
 export type Discovery = { items: Source[], configured: boolean, legacy?: boolean }
@@ -16,8 +17,8 @@ export type Preview = {
 }
 export type Project = { name: string, path: string, paused: boolean, id: string, config: Config, overrides?: Partial<Config> }
 export type Workspace = {
-  config: Config, global_config_revision: number, projects: Project[], selected_project: string | null,
-  runs: {id: string, task: string, task_title?: string, project: string, ended: number | null}[],
+  config: Config, config_revision: number, global_config_revision: number, projects: Project[], selected_project: string | null,
+  runs: {id: string, state: string, started: number, task: string, task_title?: string, project: string, ended: number | null}[],
   tasks: {id: string, title: string}[]
 }
 
@@ -39,6 +40,6 @@ export function selection(source: Source | undefined, model: string) {
   return { provider: source.provider, model: id }
 }
 
-export function savePayload(preview: Preview) {
+export function savePayload(preview: Pick<Preview, 'revision'|'values'>) {
   return { revision: preview.revision, values: preview.values }
 }

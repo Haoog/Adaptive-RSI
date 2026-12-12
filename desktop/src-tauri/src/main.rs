@@ -1242,9 +1242,9 @@ fn runtime_snapshot(state: &RuntimeState) -> Value {
 #[tauri::command]
 fn set_native_language(app: tauri::AppHandle, language: String) {
     let english = language.to_ascii_lowercase().starts_with("en");
-    if let Some(tray) = app.tray_by_id("runtime-tray") {
-        let _ = tray_menu(&app, english).and_then(|menu| tray.set_menu(Some(menu)));
-    }
+    let mut status = app.state::<TrayState>().0.lock().unwrap().clone();
+    status.english = english;
+    refresh_tray(&app, status);
     let Some(menu) = app.menu() else { return };
     let Some(commands_item) = menu.get("commands") else { return };
     let Some(commands) = commands_item.as_submenu() else { return };
@@ -1741,12 +1741,85 @@ extern "C" fn report_unfinished_ssh_tunnel_startup() {
     }
 }
 
-fn tray_menu(app: &tauri::AppHandle, english: bool) -> tauri::Result<Menu<tauri::Wry>> {
+#[derive(Clone, Default, PartialEq)]
+struct TrayStatus {
+    running: u32,
+    takeover: u32,
+    latest: String,
+    english: bool,
+    connected: bool,
+}
+
+#[derive(Default)]
+struct TrayState(Mutex<TrayStatus>);
+
+impl TrayStatus {
+    fn label(&self) -> String {
+        if !self.connected {
+            return "Adaptive RSI".into();
+        }
+        // Never interpolate task titles, provider output or remote text into the OS menu.
+        let (zh, en) = match self.latest.as_str() {
+            "completed" => ("已完成", "Completed"),
+            "failed" => ("失败", "Failed"),
+            "blocked" => ("阻塞", "Blocked"),
+            "pr_open" => ("已创建 PR", "PR open"),
+            "awaiting_approval" => ("待批准", "Awaiting approval"),
+            "merged" => ("已合并", "Merged"),
+            "cancelled" => ("已取消", "Cancelled"),
+            "interrupted" => ("已中断", "Interrupted"),
+            "insufficient_evidence" => ("证据不足", "Insufficient evidence"),
+            _ => ("—", "—"),
+        };
+        if self.english {
+            format!("Running {} · Takeover {} · Latest {}", self.running, self.takeover, en)
+        } else {
+            format!("运行中 {} · 待接管 {} · 最近结果 {}", self.running, self.takeover, zh)
+        }
+    }
+}
+
+fn refresh_tray(app: &tauri::AppHandle, next: TrayStatus) {
+    if let Some(tray) = app.tray_by_id("runtime-tray") {
+        let state = app.state::<TrayState>();
+        if *state.0.lock().unwrap() == next { return; }
+        let _ = tray.set_tooltip(Some(next.label()));
+        if tray_menu(app, &next).and_then(|menu| tray.set_menu(Some(menu))).is_ok() {
+            *state.0.lock().unwrap() = next;
+        }
+    }
+}
+
+#[tauri::command]
+fn set_tray_status(app: tauri::AppHandle, connection_generation: u64,
+                   running: u32, takeover: u32, latest: String, connected: bool) {
+    if app.state::<RuntimeState>().connection_generation.load(Ordering::SeqCst) != connection_generation {
+        return;
+    }
+    let english = app.state::<TrayState>().0.lock().unwrap().english;
+    refresh_tray(&app, TrayStatus { running, takeover, latest, connected, english });
+}
+
+#[test]
+fn tray_formats_transitions_and_never_reflects_untrusted_text() {
+    let mut status = TrayStatus { running: 3, takeover: 2, connected: true,
+        latest: "failed".into(), ..TrayStatus::default() };
+    assert_eq!(status.label(), "运行中 3 · 待接管 2 · 最近结果 失败");
+    status.english = true;
+    status.latest = "remote\nquit".into();
+    assert_eq!(status.label(), "Running 3 · Takeover 2 · Latest —");
+    status.connected = false;
+    assert_eq!(status.label(), "Adaptive RSI");
+}
+
+fn tray_menu(app: &tauri::AppHandle, status: &TrayStatus) -> tauri::Result<Menu<tauri::Wry>> {
+    let english = status.english;
+    let counts = MenuItem::with_id(app, "tray-status", status.label(), false, None::<&str>)?;
     let open = if english { "Open Adaptive RSI" } else { "打开 Adaptive RSI" };
     let quit = if english { "Quit Adaptive RSI" } else { "退出 Adaptive RSI" };
     let open = MenuItem::with_id(app, "open", open, true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", quit, true, None::<&str>)?;
-    Menu::with_items(app, &[&open, &quit])
+    Menu::with_items(app, &[&counts, &open, &quit])
 }
 
 fn main() {
@@ -1768,6 +1841,7 @@ fn main() {
     }
     let builder = tauri::Builder::default()
         .manage(RuntimeState::default())
+        .manage(TrayState::default())
         .manage(native_update::NativeUpdater::default())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
@@ -1820,6 +1894,7 @@ fn main() {
             ,quit_gracefully
             ,quit_progress
             ,set_native_language
+            ,set_tray_status
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -1890,7 +1965,7 @@ fn main() {
                 "app-quit" => { let _ = quit_gracefully(app.clone()); }
                 _ => {}
             });
-            let menu = tray_menu(app.handle(), false)?;
+            let menu = tray_menu(app.handle(), &TrayStatus::default())?;
             let mut tray =
                 TrayIconBuilder::with_id("runtime-tray")
                     .menu(&menu)

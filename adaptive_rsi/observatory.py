@@ -69,7 +69,7 @@ def _track(store, project):
 
 
 def _priorities(store, project):
-    items = []
+    items, counts = [], {}
     for kind, sql in (
         ("awaiting_approval", "SELECT id,title,updated FROM tasks WHERE project=? AND state='awaiting_approval'"),
         ("policy_ready", "SELECT id,kind AS title,created AS updated FROM candidates WHERE project=? AND status='ready'"),
@@ -81,9 +81,13 @@ def _priorities(store, project):
         ("needs_reverify", "SELECT id,title,updated FROM project_knowledge WHERE project=? AND status='needs_reverify'"),
         ("pending_learning", "SELECT id,rule AS title,updated FROM learning_candidates WHERE project=? AND status='pending'"),
     ):
-        rows = store.query("SELECT * FROM (" + sql + ") ORDER BY updated DESC,id LIMIT 25", (project,))
-        items.extend({"kind": kind, **row} for row in rows)
-    return items
+        rows = store.query("SELECT *,count(*) OVER () AS total FROM (" + sql +
+                           ") ORDER BY updated DESC,id LIMIT 25", (project,))
+        counts[kind] = rows[0]["total"] if rows else 0
+        for row in rows:
+            row.pop("total")
+            items.append({"kind": kind, **row})
+    return items, counts
 
 
 def _weekly(store, project, start, now):
@@ -132,9 +136,10 @@ def summary(runtime, project):
                        "AS knowledge,(SELECT count(*) FROM guardrail_assets WHERE project=? AND status='active') "
                        "AS guardrails", (identifier, identifier))
     windows = report(store, [now - 2 * WEEK, now - WEEK, now], identifier)["windows"]
+    priorities, counts = _priorities(store, identifier)
     return {"status": {"name": project["name"], "paused": bool(project["paused"]),
                        "archived": bool(store.setting("project-archived:" + identifier))},
-            "track": _track(store, identifier), "priorities": _priorities(store, identifier),
+            "track": _track(store, identifier), "priorities": priorities, "priority_counts": counts,
             "learning": _weekly(store, identifier, now - WEEK, now),
             "maintenance": windows[-1]["maintenance"],
             "trend": [{k: w[k] for k in ("start", "end", "maintenance")} for w in windows],

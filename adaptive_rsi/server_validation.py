@@ -6,7 +6,7 @@ from pathlib import Path
 
 # 只允许已知机器错误码离开服务端；异常文本可能包含路径、请求正文或凭据。
 SAFE_ERROR_CODES = frozenset("""
-unknown_provider invalid_provider invalid_mode invalid_key invalid_reference missing_key
+write_not_enabled unknown_provider invalid_provider invalid_mode invalid_key invalid_reference missing_key
 keychain_unavailable keychain_locked keychain_failed credential_file_unavailable
 builtin_provider provider_in_use update_in_progress connection_changed invalid_model
 invalid_routes too_many_models unsupported_model_kind probe_failed default_effort_required

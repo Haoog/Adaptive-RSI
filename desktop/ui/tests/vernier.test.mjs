@@ -130,3 +130,92 @@ test('parallel tool invocations pair by ID and partial histories retain a gap', 
   assert.ok(c.incomplete)
   assert.equal(timeScale(24), 25)
 })
+
+import { replay } from '../build/tests/tape.js'
+import { evidenceChain, filmLayout, matrix, metrics, locked, search, decide, promote, revoke, stages,
+  layers, marks, roleKeys } from '../build/tests/stages.js'
+
+test('replay clips a later failure and hides future pulses without mutating evidence', () => {
+  const nodes = [{key:'review', start:20,end:26,status:'failed',duration:6000},
+    {key:'tool', start:22,end:25,status:'completed',tool:true}]
+  assert.deepEqual(replay(nodes,21),[{key:'review',start:20,end:21,status:'running',duration:1000}])
+  assert.equal(replay(nodes,23)[1].duration,1000)
+  assert.deepEqual(replay(nodes,26),nodes)
+})
+
+test('directed lineage follows ancestors and descendants only, even across a join and cycle', () => {
+  const edges = [['root','draft'],['root','sibling'],['draft','proof'],['other','proof'],['proof','end'],['end','proof']]
+    .map(([source,target]) => ({source,target}))
+  assert.deepEqual(evidenceChain(edges,'draft'), new Set(['draft','root','proof','end']))
+  const data = {nodes:[{id:'draft:1'},{id:'draft:2'},{id:'root'}], edges:[{source:'root',target:'draft:1'},{source:'root',target:'draft:2'}]}
+  const learning = {learning_candidates:[{id:1,created:5},{id:2,created:1}], project_knowledge:[], guardrail_assets:[]}
+  const layout = filmLayout(data,learning)
+  assert.deepEqual(layout,filmLayout({...data,nodes:[...data.nodes].reverse()},learning))
+  const [root,older,newer] = layout.nodes
+  assert.ok(root.x < older.x && older.y < newer.y)
+  assert.equal(layout.links.length,2)
+})
+
+test('missing repository layers never borrow heat, layout stays in directory order', () => {
+  const repo = {layers:{git_activity:{available:true}, confirmed_defects:{available:false}},
+    modules:['z','a'].map((module,i) => ({module,files:[],layers:{git_activity:i,confirmed_defects:55}}))}
+  const on = matrix(repo,'git_activity'), off = matrix(repo,'confirmed_defects')
+  assert.deepEqual(on.map(m => m.module),off.map(m => m.module))
+  assert.equal(on[0].intensity,1)
+  assert.equal(on[1].intensity,0)
+  assert.ok(off.every(m => m.hatched && m.value === null && m.intensity === null))
+  assert.equal(languages.zh.confirmed_defects,'关联失败')
+})
+
+test('route metrics distinguish missing prices from a known zero and reject write-only mismatches', () => {
+  const row = {calls:3,unknown_calls:3,model_seconds:4,priced_calls:0,unpriced_calls:3,estimated_usd:0,tokens:0}
+  assert.deepEqual(metrics(row),{calls:3,tokens:null,seconds:4,first:null,price:null,missing:1})
+  assert.equal(metrics({...row,priced_calls:2,unpriced_calls:1}).price,0)
+  assert.equal(metrics({...row,calls:0}).missing,null)
+  assert.equal(metrics({...row,first_response_seconds:0.7}).first,0.7)
+  const cli = {provider:'claude_code',execution_ready:true,capabilities:{allowed_roles:['planning']}}
+  assert.equal(locked(cli,'implementation'),'readOnly')
+  assert.equal(locked(cli,'planning'),'')
+  assert.equal(locked(cli,'planning',{health:{paused:true}}),'cooldown')
+})
+
+test('command palette ranks subsequences in either language without invoking a command', () => {
+  let done = false
+  const commands = ['仓库剖面','Profile','Project film'].map(label => ({label,group:'view',run:() => done = true}))
+  assert.equal(search(commands,'pRf')[0].label,'Profile')
+  assert.equal(search(commands,'仓 面')[0].label,'仓库剖面')
+  assert.deepEqual(search(commands,'xyz'),[])
+  assert.equal(done,false)
+  for (const key of [...marks,...layers,...stages,...roleKeys,'newGoal','inbox','revoke','promoteEnforce','editDraft']) {
+    assert.ok(languages.en[key] && languages.zh[key])
+  }
+})
+
+test('learning mutations bind console identity, project, review digest and CSRF, never replay a rejected write', async t => {
+  const writes = []
+  t.mock.method(globalThis,'fetch',async (url,init) => {
+    if (url === '/api/contract') return new Response('{"csrf":"fixture"}')
+    assert.equal(init.method,'POST')
+    assert.equal(init.headers['X-RSI-CSRF'],'fixture')
+    writes.push([url,JSON.parse(init.body)])
+    return writes.length === 6 ? new Response('{"error_code":"validation_error","error":"Independent human confirmation required"}',{status:400}) : new Response('{}')
+  })
+  const edits = {rule:'rule',reason:'why',validation_gap:'gap'}
+  await decide('p','d','confirm')
+  await decide('p','d','confirm',edits)
+  await decide('p','d','dismiss',edits)
+  await assert.rejects(revoke('p','k','  '),/invalid_reason/)
+  await revoke('p','k',' obsolete ')
+  await promote('p','g','advise','ignored')
+  await assert.rejects(promote('p','g','enforce','bad'),/invalid_replay/)
+  await assert.rejects(promote('p','g','enforce','e'.repeat(64)),/Independent human confirmation/)
+  const base = {source:'human:console',project:'p'}
+  assert.deepEqual(writes,[
+    ['/api/observatory/learning/decide',{...base,id:'d',decision:'confirm'}],
+    ['/api/observatory/learning/decide',{...base,id:'d',decision:'confirm',edits}],
+    ['/api/observatory/learning/decide',{...base,id:'d',decision:'dismiss'}],
+    ['/api/observatory/knowledge/revoke',{...base,id:'k',reason:'obsolete'}],
+    ['/api/observatory/guardrails/promote',{...base,id:'g',tier:'advise'}],
+    ['/api/observatory/guardrails/promote',{...base,id:'g',tier:'enforce',replay_digest:'e'.repeat(64)}]
+  ])
+})

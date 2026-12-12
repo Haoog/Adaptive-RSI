@@ -400,6 +400,12 @@ class ObservatoryTest(Project):
         self.assertFalse(result["inspector"]["policies"][0]["compatible"])
         self.assertEqual(result["priorities"][0]["kind"], "human_takeover")
         self.assertEqual(result["maintenance"]["attribution"]["human_takeover"], 1)
+        # The menu shows the total, even when the inbox list is capped.
+        for i in range(25):
+            self.run_row(self.task(), "more-" + str(i), "pr_open", {"human_takeover": True})
+        result = self.request("summary")
+        self.assertEqual(len(result["priorities"]), 25)
+        self.assertEqual(result["priority_counts"]["human_takeover"], 26)
 
 
 class ScriptTest(unittest.TestCase):

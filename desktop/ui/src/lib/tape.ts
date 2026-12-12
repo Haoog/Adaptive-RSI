@@ -6,7 +6,8 @@ export type Run = {
   phases: {phase: string, started: number, ended: number | null, duration?: number | null}[],
   stages: {stage: string, decision?: string, created: number}[],
   tools?: Tool[], tools_truncated?: boolean,
-  result: { reason?: string, failure?: { detail?: string, code?: string }, stage?: string }
+  result: { evaluation?: {checks?: Record<string, {name?: string, passed?: boolean, error?: string}[]>},
+    reason?: string, failure?: { detail?: string, code?: string }, stage?: string }
 }
 export type Segment = { key: string, track: number, label: string, start: number, end?: number,
   status: string, tool?: boolean, incomplete?: boolean, duration?: number }
@@ -68,4 +69,12 @@ export function timeScale(elapsed: number) {
   if (elapsed <= 0) return 1
   const unit = 10 ** Math.floor(Math.log10(elapsed / 5))
   return ( [1, 2, 5, 10].find(n => n * unit * 5 >= elapsed) ?? 10 ) * unit * 5
+}
+
+// Clip intervals at the cursor. An eventual failure is not evidence of an
+// earlier failure. Live and unpaired events retain their real timestamps.
+export function replay(nodes: Segment[], at: number): Segment[] {
+  return nodes.filter(n => n.start <= at).map(n => n.end != null && n.end <= at ? n : {
+    ...n, end: at, status: 'running', duration: Math.max(0, at - n.start) * 1000
+  })
 }

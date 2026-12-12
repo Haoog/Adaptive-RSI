@@ -51,7 +51,7 @@ export async function api<T>(path: string, body?: object): Promise<T> {
   }
   if (status < 200 || status >= 300) {
     const problem = text.startsWith('{') ? JSON.parse(text) : {}
-    throw new RequestError(status, problem.catalog_error || problem.reason_code || problem.error_code || problem.error || String(status))
+    throw new RequestError(status, problem.catalog_error || problem.reason_code || (problem.error_code === 'validation_error' && problem.error) || problem.error_code || problem.error || String(status))
   }
   return path.startsWith('patch?') ? text as T : JSON.parse(text)
 }
@@ -155,4 +155,14 @@ export function follow(project: string, refresh: (frame?: Frame) => void,
     clearInterval(poll)
     clearTimeout(retry)
   }
+}
+
+export const consolePath = () => native() ? '/console.html' : '/'
+export async function syncTray(running: number, takeover: number, latest: string, connected: boolean) {
+  if (native() && generation !== undefined) {
+    await invoke('set_tray_status', { running, takeover, latest, connected, connectionGeneration: generation })
+  }
+}
+export function nativeLanguage(language: string) {
+  if (native()) void invoke('set_native_language', { language }).catch(() => {})
 }

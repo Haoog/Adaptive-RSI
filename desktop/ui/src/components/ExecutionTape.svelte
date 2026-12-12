@@ -1,19 +1,36 @@
 <script lang="ts">
-  import { api, type FeedStatus } from '../lib/api'
+  import { api, consolePath, type FeedStatus } from '../lib/api'
   import type { Words } from '../lib/i18n'
-  import { tracks, segments, timeScale, type Run, type Segment } from '../lib/tape'
+  import { tracks, segments, replay, timeScale, type Run, type Segment } from '../lib/tape'
 
-  let { t, run, title, status, gap }: {
-    t: Words, run?: Run, title: string, status: FeedStatus, gap: boolean
+  let { t, run, title, status, gap, onNext }: {
+    t: Words, run?: Run, title: string, status: FeedStatus, gap: boolean, onNext: () => void
   } = $props()
   let focus = $state(''), patch = $state<string | null>()
   let now = $state(0)
   let nodes = $derived(run ? segments(run) : [])
-  let selected = $derived(nodes.find(n => n.key === focus))
   let elapsed = $derived(run ? Math.max(0, (run.ended ?? Math.max(now, run.observed_at)) - run.started) : 0)
+  let cursor = $state<number>(), inspecting = $state(false)
+  let offset = $derived(Math.min(cursor ?? elapsed, elapsed))
+  let evidence = $derived(replay(nodes, (run?.started ?? 0) + offset))
+  let selected = $derived(evidence.find(n => n.key === focus) || evidence.filter(n => !n.tool).sort((a,b) => b.start-a.start)[0])
+  let final = $derived(run?.ended != null && offset >= elapsed)
+  let pulses = $derived(evidence.filter(n => n.tool))
+  function seek(seconds: number, key = '') {
+    cursor = Math.max(0,Math.min(seconds,elapsed))
+    focus = key
+    inspecting = true
+  }
+  function reset() {cursor = undefined; inspecting = false; focus = ''}
   let span = $derived(timeScale(elapsed))
+  let slider = $state<HTMLInputElement>()!
+  let bounds: DOMRect | undefined
+  function drag(event: PointerEvent) {
+    if (!bounds) return
+    seek((event.clientX - bounds.left) / bounds.width * span)
+  }
   let runId = $derived(run?.id)
-  let inspecting = $derived(!!selected)
+
 
   $effect(() => {
     const snapshot = run
@@ -25,7 +42,7 @@
   })
   $effect(() => {
     const id = runId
-    if (!id || !inspecting) return
+    if (!id || !inspecting || !final) return
     let stale = false
     patch = undefined
     api<string>('patch?id=' + encodeURIComponent(id)).then(value => {
@@ -48,18 +65,18 @@
   const failed = (node: Segment) => ['fail', 'failed', 'cancelled', 'rejected', 'blocked'].includes(node.status)
 </script>
 
-<svelte:window onkeydown={event => { if (event.key === 'Escape') focus = '' }} />
-<section class="tape instrument" aria-label={t.tape}>
+<svelte:window onkeydown={event => { if (event.key === 'Escape' && !document.querySelector('dialog[open]')) reset() }} />
+<section class="tape instrument" class:inspecting aria-label={t.tape}>
   <div class="heading">
-    <div><h2>{t.tape}</h2><p>{title || t.emptyTape}</p></div>
-    <div class="elapsed"><small>{t.elapsed}</small><strong class="number">{elapsed.toFixed(2)} {t.seconds}</strong></div>
+    <div><h2>{title || t.emptyTape}</h2><p>{run ? t.playhead : t.idle}</p></div>
+    <div class="elapsed"><small>{cursor == null ? t.elapsed : t.cursor}</small><strong class="number">{offset.toFixed(2)} {t.seconds}</strong></div>
   </div>
   <div class="feed">
     <span class:verified={status === 'live'}>{status === 'live' ? '●' : '◌'} {t[status]}</span>
     {#if gap || run?.tools_truncated || nodes.some(n => n.incomplete)}
       <span class="warning">▧ {t.gap}</span>
     {/if}
-    {#if run}<code>{run.id}</code><span class:warning={run.state === 'failed'}>{stateName(run.state)}</span>{/if}
+    {#if run}<code>{run.id}</code><span class:warning={final && run.state === 'failed'}>{stateName(final ? run.state : selected?.status || 'running')}</span>{/if}
   </div>
   <div class="chart">
     <div class="axis">
@@ -78,31 +95,56 @@
               class:point={n.start === n.end} class:current={n.end === undefined}
               style:left={left(n.start) + '%'} style:width={Math.max(0, left(n.end ?? now) - left(n.start)) + '%'}
               title={n.label + ' · ' + duration(n)} aria-label={n.label + ' · ' + duration(n)}
-              aria-pressed={focus === n.key} onclick={() => focus = n.key}></button>
+              aria-pressed={focus === n.key} onclick={() => seek((n.end ?? n.start) - (run?.started || 0),n.key)}></button>
           {/each}
         </div>
       </div>
     {/each}
     <div class="head-track">
-      {#if run}<div class="playhead" style:left={elapsed / span * 100 + '%'}></div>{/if}
+      {#if run}
+        <button class="playhead" style:left={offset / span * 100 + '%'} aria-label={t.cursor}
+          onpointerdown={e => { bounds = slider.getBoundingClientRect(); e.currentTarget.setPointerCapture(e.pointerId) }}
+          onpointermove={drag} onlostpointercapture={() => bounds = undefined}
+          onclick={() => cursor == null ? seek(elapsed) : slider.focus()}></button>
+        <input class="scrub" bind:this={slider} aria-label={t.playhead} type="range" min="0" max={span} step={Math.min(0.01,span/500)}
+          value={offset} oninput={e => seek(e.currentTarget.valueAsNumber)}
+          onclick={e => seek(e.currentTarget.valueAsNumber)}/>
+      {/if}
     </div>
   </div>
   <div class="legend"><span>▬ {t.stage}</span><span>╹ {t.tools}</span>
-    <small>{run ? nodes.length ? t.timeline + ' · ' + nodes.length : t.noEvidence : t.idle}</small></div>
+    {#if cursor != null}<button onclick={reset}>{t.follow}</button>{/if}
+    {#if run}<button class="quiet" onclick={() => inspecting = true}>{t.inspect} ↗</button>{/if}
+    <small>{run ? nodes.length ? t.timeline + ' · ' + nodes.length : t.noEvidence : t.emptyTape}</small></div>
 </section>
-{#if selected && run}
+{#if inspecting && run}
   <aside class="inspector" aria-label={t.evidence}>
-    <div class="heading"><h2>{t.evidence}</h2><button aria-label={t.close} onclick={() => focus = ''}>×</button></div>
-    <h3>{selected.label}</h3>
+    <div class="heading"><h2>{t.evidence}</h2><button class="quiet" aria-label={t.close} onclick={reset}>×</button></div>
+    <h3>{selected?.label || t.cursor} · {offset.toFixed(2)} {t.seconds}</h3>
     <dl>
-      <dt>{t.status}</dt><dd class:warning={failed(selected)}>{stateName(selected.status)}</dd>
-      <dt>{t.duration}</dt><dd>{duration(selected)}</dd>
+      <dt>{t.status}</dt><dd>{stateName(final ? run.state : selected?.status || 'running')}</dd>
+      <dt>{t.duration}</dt><dd>{selected ? duration(selected) : '—'}</dd>
       <dt>{t.run}</dt><dd>{run.id}</dd>
     </dl>
-    {#if run.result.failure || run.state === 'failed'}
-      <h3>{t.reason}</h3><p class="warning">{run.result.failure?.detail || run.result.reason || run.result.failure?.code || run.state}</p>
-    {/if}
-    <h3>{t.diff}</h3>
-    {#if patch}<pre>{patch}</pre>{:else}<p>{patch === undefined ? t.loading : t.noDiff}</p>{/if}
+    <h3>{t.tools} · {pulses.length}</h3>
+    {#each pulses.slice(-8).reverse() as pulse}
+      <p class:warning={failed(pulse)}>{pulse.label} · {duration(pulse)} · {stateName(pulse.status)}</p>
+    {/each}
+    {#if final}
+      {#if run.result.failure || run.state === 'failed'}
+        <h3>{t.reason}</h3><p class="warning">{run.result.failure?.detail || run.result.reason || run.result.failure?.code || run.state}</p>
+      {/if}
+      <h3>{t.checks}</h3>
+      {#each Object.entries(run.result.evaluation?.checks || {}) as [branch, checks]}
+        <small>{branch}</small>
+        {#each checks as check}
+          <p class:warning={check.passed === false}>{check.name || '—'} · {check.passed == null ? t.notMeasured : check.passed ? t.pass : t.fail}</p>
+          {#if check.error}<pre>{check.error}</pre>{/if}
+        {/each}
+      {:else}<small>{t.notMeasured}</small>{/each}
+      <h3>{t.diff}</h3>
+      {#if patch}<pre>{patch}</pre>{:else}<p>{patch === undefined ? t.loading : t.noDiff}</p>{/if}
+    {:else}<p>{t.finalOnly}</p>{/if}
+    <h3>{t.next}</h3><button onclick={onNext}>{t.inbox}</button> <a href={consolePath()}>{t.console} ↗</a>
   </aside>
 {/if}

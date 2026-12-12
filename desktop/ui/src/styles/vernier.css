@@ -154,16 +154,6 @@ dialog::backdrop { background: #06070b99; backdrop-filter: blur(5px) }
 dialog label { display: block; margin: 10px 0; color: var(--muted); font-size: 13px }
 dialog input, dialog select { margin-top: 4px; color: var(--text) }
 .commands > button { display: block; width: 100%; text-align: left; overflow-wrap: anywhere; margin-top: 7px }
-.workspace { display: grid; grid-template-columns: 196px minmax(0, 1fr); min-height: calc(100vh - 48px) }
-nav { border-right: 1px solid var(--edge); background: color-mix(in srgb, var(--surface) 62%, transparent); backdrop-filter: blur(22px); padding: 28px 12px }
-nav h2 { font-size: 13px; color: var(--muted); padding: 0 12px 14px }
-nav button { display: block; width: 100%; text-align: left; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding-inline: 10px; margin-bottom: 3px }
-nav button span { font-size: 11px; margin-right: 9px; color: var(--muted) }
-nav .active { background: var(--edge); box-shadow: inset 2px 0 var(--orange) }
-nav .new { margin-top: 8px; color: var(--muted) }
-.workspace main { padding: clamp(18px, 3vw, 46px); min-width: 0 }
-.project-title { margin-bottom: 25px }
-.project-title h1 { font-size: 24px; overflow-wrap: anywhere }
 .dropzone { text-align: center; margin: clamp(22px, 16vh, 180px) auto; max-width: 660px; padding: 48px 32px; outline: 1px dashed var(--edge); outline-offset: -10px }
 .dropzone.dragging { outline-color: var(--orange) }
 .dropzone h2 { margin-top: 12px; font-size: 21px }
@@ -193,8 +183,6 @@ nav .new { margin-top: 8px; color: var(--muted) }
 .segment.failed { border-color: var(--coral); background: color-mix(in srgb, var(--coral) 55%, var(--sunken)) }
 .segment.incomplete { border-style: dashed }
 .head-track { top: 24px; bottom: 0; height: auto; pointer-events: none }
-.playhead { position: absolute; height: 100%; width: 2px; background: var(--orange); transition: left .18s linear }
-.playhead::before { content: ""; position: absolute; top: -6px; left: -5px; border: 6px solid transparent; border-top: 10px solid var(--orange) }
 .legend small { margin-left: auto }
 .inspector { position: fixed; z-index: 3; inset: 48px 0 0 auto; width: min(320px, 100vw); overflow: auto; padding: 22px; background: var(--surface); border-left: 1px solid var(--edge); box-shadow: -10px 0 36px #0002; animation: reveal .2s ease-out }
 @keyframes reveal { from { transform: translateX(100%) } }
@@ -202,10 +190,7 @@ dl { display: grid; grid-template-columns: auto 1fr; gap: 9px; font-size: 13px }
 dd { text-align: right }
 pre { background: var(--sunken); font-size: 12px; padding: 10px; border-radius: 6px }
 @media (max-width: 830px) {
-  .workspace { grid-template-columns: 1fr; grid-template-rows: auto 1fr }
-  nav { display: flex; align-items: center; overflow: auto; padding: 8px 14px; border-bottom: 1px solid var(--edge); min-width: 0 }
-  nav h2 { display: none }
-  nav button, nav .new { width: auto; flex-shrink: 0; margin: 0; max-width: 210px }
+
   .sources, .models { padding: 18px }
   .brand span { display: none }
 }
@@ -234,4 +219,195 @@ pre { background: var(--sunken); font-size: 12px; padding: 10px; border-radius: 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important }
   .armed .needle { transform: scaleX(1) }
+}
+
+/* Shared frame, calibrated to the 48 px title bar. */
+a { color: var(--verified); text-decoration: none }
+a:hover { text-decoration: underline }
+a:focus-visible, textarea:focus { outline: 2px solid var(--orange); outline-offset: 2px }
+svg { flex: none }
+header { position: sticky; top: 0; z-index: 6; gap: 18px }
+.controls button, .switch, .goal, .connection, nav button, .console {
+  display: flex; align-items: center; gap: 9px
+}
+.connection, .connection span { color: var(--muted); white-space: nowrap; font-size: 12px }
+.connection i, .project-list i { width: 7px; height: 7px; flex: none; border: 1px solid var(--muted); border-radius: 50% }
+i.online { border-color: var(--verified); background: var(--verified); box-shadow: 0 0 0 3px color-mix(in srgb,var(--ice) 10%,transparent) }
+.connection .verified { color: var(--verified) }
+.switch { max-width: min(27vw,320px); margin-left: auto; color: var(--text) }
+.switch svg, .goal svg, .inbox b { color: var(--accent-text) }
+.switch b, nav span, .recent b, .project-title b { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500 }
+.switch + .controls { margin-left: 0 }
+.workspace { --rail: 204px; display: grid; grid-template-columns: var(--rail) minmax(0,1fr); min-height: calc(100dvh - 48px) }
+.workspace main { min-width: 0; padding: 24px 30px 16px; grid-column: 2 }
+.workspace > nav {
+  position: sticky; top: 48px; display: flex; flex-direction: column; height: calc(100dvh - 48px);
+  background: color-mix(in srgb, var(--surface) 62%, transparent); backdrop-filter: blur(24px);
+  border-right: 1px solid var(--edge); padding: 20px 13px; overflow: auto
+}
+nav h2 { margin: 22px 10px 9px; font-size: 12px; color: var(--muted) }
+nav button, nav .console { width: 100%; padding: 9px 11px; gap: 12px; text-align: left; margin-bottom: 3px; font-size: 13px; min-height: 40px }
+nav button svg, nav .new, nav .console { color: var(--muted) }
+nav .active { background: color-mix(in srgb,var(--text) 7%,transparent); box-shadow: inset 2px 0 var(--orange) }
+nav .active svg { color: var(--accent-text) }
+nav .inbox { border-color: var(--edge); background: var(--surface) }
+nav b, nav i { margin-left: auto; font: 12px var(--mono) }
+nav .console { margin-top: auto; border-top: 1px solid var(--edge); padding-top: 16px }
+.project-list { min-height: 46px; overflow: auto }
+.rail-toggle, .shade { display: none }
+.setup-console { display: block; margin: 0 auto 36px; width: fit-content }
+.project-title { margin-bottom: 18px }
+.project-title h1 { font-size: 23px; flex: none }
+.project-title .slash { font: 18px var(--mono); color: var(--muted) }
+.project-title b { color: var(--muted) }
+.project-title button { flex: none }
+.goal { margin-left: auto; padding: 6px 12px; font-size: 13px }
+.workspace .instrument { box-shadow: inset 0 1px var(--highlight); border-radius: 11px; padding: 20px 23px }
+.workspace .instrument h2 { font-size: 18px; overflow-wrap: anywhere }
+.workspace .instrument > .heading:first-child { margin-bottom: 13px }
+.workspace h3 { margin: 16px 0 10px }
+.tape { --label: 127px }
+.tape .heading p { font-size: 12px; margin-bottom: 0 }
+.elapsed strong { color: var(--accent-text); font-size: 24px }
+.chart { margin: 22px 16px 12px 0 }
+.track { height: clamp(42px,7vh,65px) }
+.lane { background-image: repeating-linear-gradient(90deg, var(--edge) 0 1px,transparent 1px 20%),
+ repeating-linear-gradient(90deg, color-mix(in srgb,var(--edge) 40%,transparent) 0 1px,transparent 1px 4%) }
+.head-track { z-index: 2 }
+.playhead, .playhead:hover:not(:disabled) { position: absolute; width: 14px; height: 100%; margin-left: -7px; padding: 0;
+  border: 0; pointer-events: auto; touch-action: none; border-radius: 0; cursor: ew-resize;
+  background: linear-gradient(90deg,transparent 6px,var(--orange) 6px 8px,transparent 8px) }
+.playhead::before { content: ""; position: absolute; top: -5px; left: 1px; border: 6px solid transparent; border-top: 10px solid var(--orange) }
+.scrub { position: absolute; left: 0; top: -24px; height: 37px; padding: 0; margin: 0; opacity: 0; pointer-events: auto; cursor: ew-resize }
+.head-track:has(.scrub:focus-visible) { outline: 1px solid var(--verified) }
+.legend button { padding: 4px 7px; font-size: 12px }
+.recent { display: flex; gap: 9px; overflow-x: auto; padding: 2px 2px 10px }
+.recent button { flex: 0 0 165px; min-width: 0; padding: 10px 13px; text-align: left; background: var(--sunken) }
+.recent b { font-size: 13px; display: block }
+.recent i { display: block; color: var(--verified); background: repeating-linear-gradient(90deg,currentColor 0 3px, transparent 3px 5px); min-width: 3px; height: 8px; margin: 8px 0 }
+.recent .warning { color: var(--error) }
+.recent .live { color: var(--accent-text) }
+.recent [aria-pressed=true], .matrix [aria-pressed=true] { border-color: var(--orange) }
+.inspector { z-index: 5; overflow-wrap: anywhere; padding: 18px 20px }
+.inspector .heading, .drawer .heading { border-bottom: 1px solid var(--edge); padding-bottom: 10px; margin-bottom: 14px }
+.inspector dd { margin: 0 }
+.inspector .quiet, .drawer .quiet { padding: 4px 9px }
+.inspector button, .drawer button { padding: 7px 11px; font-size: 13px }
+.inspector fieldset { min-width: 0; border: none; padding: 0; margin: 0 }
+.inspector label { display: block; margin-top: 14px }
+textarea { font: inherit; font-size: 13px; display: block; width: 100%; color: var(--text); background: var(--sunken);
+  border: 1px solid var(--edge); padding: 9px; border-radius: 6px; resize: vertical; margin: 7px 0 12px }
+.drawer { width: 360px; max-height: 100dvh; height: 100dvh; margin: 0 0 0 auto; border-radius: 0; animation: reveal .18s ease-out }
+.queue-row, .review-box { width: 100%; text-align: left; overflow-wrap: anywhere; background: var(--sunken); margin: 5px 0; padding: 12px }
+.queue-row small { color: var(--verified) }
+.drawer .console { margin-top: 24px }
+.commands { width: min(560px,90vw); padding: 13px; margin-top: 13vh }
+.commands .heading { padding-left: 10px; border-bottom: 1px solid var(--edge); padding-bottom: 9px }
+.commands input { background: transparent; border: 0; outline: none; font-size: 16px }
+.commands [role=listbox] { max-height: 45vh; overflow: auto; padding: 8px 0 }
+.commands [role=option] { display: flex; width: 100%; text-align: left; justify-content: space-between; gap: 14px; overflow-wrap: anywhere }
+.commands [aria-selected=true] { background: var(--edge); box-shadow: inset 3px 0 var(--orange) }
+.commands > small { padding: 10px 10px 0; border-top: 1px solid var(--edge) }
+.segmented { display: flex; padding: 3px; border: 1px solid var(--edge); background: var(--sunken); border-radius: 8px; margin: 12px 0 }
+.segmented button { flex: 1; color: var(--muted); background: none; border: none; padding: 8px 4px; font-size: 13px }
+.segmented [aria-pressed=true] { color: var(--accent-text); background: var(--surface); box-shadow: inset 0 0 0 1px var(--edge) }
+.route-preview { border-bottom: 1px solid var(--edge); padding: 5px 0 }
+.route-preview code { text-align: right }
+.film-window { overflow: auto; height: clamp(280px,52vh,660px); margin: 16px -23px; border-block: 1px solid var(--edge);
+  background: radial-gradient(var(--edge) .7px, transparent 1px) 0 0/16px 16px, var(--sunken) }
+.film-grid { position: relative; margin: 14px auto }
+.film-grid path { fill: none; stroke: var(--muted); stroke-width: 1.3 }
+.film-grid .lit { stroke: var(--orange); stroke-width: 2 }
+.dim { opacity: .16 }
+.vertex, .vertex:hover:not(:disabled) { position: absolute; display: grid; justify-items: center; width: 154px; padding: 0; border: none;
+  transform: translate(-50%,-10px); background: transparent; transition: opacity .18s }
+.vertex:hover { opacity: 1 }
+.mark-key, .mark-key span { display: flex; align-items: center; gap: 10px; flex-wrap: wrap }
+.mark-key { gap: 24px; padding: 6px 0; color: var(--muted); font-size: 13px }
+.mark-key b { color: var(--text); font: 13px var(--mono) }
+.vertex i, .mark-key i { display: block; width: 20px; height: 20px; border: 2px solid var(--muted); border-radius: 50%; background: var(--sunken) }
+.mark-key i { width: 13px; height: 13px }
+i.confirmed { outline: 1px solid var(--verified); outline-offset: 2px; border-color: var(--verified) }
+i.used { background: var(--ice); border-color: var(--verified) }
+i.proven { background: var(--orange); border-color: var(--sunken); outline: 1px solid var(--orange); box-shadow: 0 0 0 6px #ff743823 }
+.vertex[aria-pressed=true] i, .vertex:hover i { outline: 2px solid var(--orange); outline-offset: 5px }
+.vertex b { margin-top: 9px; width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 560 }
+.vertex strong { position: absolute; left: 65%; top: 0; color: var(--accent-text); font-size: 11px }
+.vertex small { font: 11px var(--mono) }
+.empty-state { text-align: center; padding: 100px 36px }
+.matrix { --tone: var(--ice); display: grid; grid-template-columns: repeat(auto-fit,minmax(116px,1fr)); grid-auto-flow: dense; gap: 4px; margin: 16px 0 }
+.matrix.failure-map { --tone: var(--coral) }
+.matrix button { text-align: left; padding: 11px; background: color-mix(in srgb,var(--tone) var(--heat),var(--sunken)); border-radius: 4px; overflow: hidden }
+.matrix button.large { grid-column: span 2 }
+.matrix b { display: block; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; font: 13px var(--mono) }
+.matrix strong { display: block; margin: 6px 0 0; font: 20px var(--mono) }
+.matrix small { color: var(--text) }
+.blocks { display: flex; gap: 2px; height: 8px; margin-top: 9px; overflow: hidden }
+.blocks i { flex: 0 0 4px; background: var(--text); opacity: .15 }
+.blocks i.on { opacity: .9 }
+.hatched, .matrix .hatched { background: repeating-linear-gradient(-45deg,var(--edge) 0 1px,transparent 1px 8px),var(--sunken) }
+.missing { padding: 16px; margin-top: 12px }
+.tree button, .tree > div, .alternatives button { display: flex; gap: 16px; align-items: center; width: 100%; padding: 9px 4px; text-align: left; border: 0; border-top: 1px solid var(--edge); border-radius: 0; overflow-wrap: anywhere }
+.tree > div { background: var(--sunken); padding-inline: 22px }
+.tree :first-child, .alternatives span { margin-right: auto }
+.routes button { width: 100%; display: grid; gap: 12px; align-items: center; grid-template-columns: 14% 26% 1fr 22% 17%; text-align: left;
+  padding: 12px 10px; border: 0; border-top: 1px solid var(--edge); border-radius: 0; font-size: 13px }
+.routes [aria-pressed=true] { background: var(--sunken); box-shadow: inset 2px 0 var(--orange) }
+.routes .active b { color: var(--accent-text) }
+.routes button > * { overflow-wrap: anywhere; min-width: 0 }
+.routes button > small { text-align: right }
+.trace { position: relative; display: block; height: 14px; border-bottom: 1px solid var(--muted); margin-bottom: 10px;
+  background: repeating-linear-gradient(90deg,var(--edge) 0 1px,transparent 1px 10%) 0 bottom/100% 6px no-repeat }
+.trace::before,.trace::after { position: absolute; content: ""; bottom: -4px; width: 7px; height: 7px; border-radius: 50%; background: var(--verified) }
+.trace::after { right: 0; background: var(--edge) }
+.trace.bend::after { background: var(--accent-text) }
+.trace.bend i { display: block; position: absolute; right: 0; width: 30%; height: 10px; border-left: 1px solid var(--accent-text); border-top: 1px solid var(--accent-text); bottom: 0 }
+.meters { display: grid; grid-template-columns: repeat(6,minmax(0,1fr)); border-block: 1px solid var(--edge); background: var(--sunken) }
+.meters div { padding: 12px; border-left: 1px solid var(--edge); overflow-wrap: anywhere }
+.meters b { font: 16px/1.8 var(--mono) }
+.alternatives { margin-top: 13px; max-height: 250px; overflow: auto }
+.alternatives small { flex-shrink: 0 }
+@media (min-width: 960px) {
+  .inspecting { margin-right: 293px }
+  .tape.inspecting { --label: 104px }
+  .inspecting .track-name .number { display: none }
+}
+@media (max-width: 1080px) {
+  .workspace main { padding: 18px }
+  .workspace { --rail: 178px }
+  .workspace .instrument { padding: 16px }
+  .film-window { margin-inline: -16px }
+  .meters { grid-template-columns: repeat(3,minmax(0,1fr)) }
+  .routes button { gap: 7px }
+}
+@media (max-width: 959px) {
+  .workspace { --rail: 64px }
+  .workspace > nav { padding: 14px 10px; z-index: 4 }
+  .rail-toggle { display: flex }
+  nav:not(.drawer) :is(h2,span,i,b) { display: none }
+  nav:not(.drawer) button, nav:not(.drawer) a { justify-content: center }
+  .workspace nav.drawer { position: fixed; left: 0; width: 218px; background: var(--surface) }
+  .shade { display: block; position: fixed; inset: 48px 0 0; z-index: 3; border: none; background: #07080a80 }
+  header { gap: 10px; padding-inline: 14px }
+  .brand span { display: none }
+  .connection { gap: 6px }
+  .project-title { margin-bottom: 12px }
+  .tape { --label: 112px }
+  .inspecting { margin-right: 292px }
+  .tape.inspecting { --label: 78px }
+  .inspecting .track-name .number { display: none }
+  .inspecting .heading { flex-wrap: wrap }
+  .inspecting .axis { font-size: 9px }
+  .film .heading { flex-wrap: wrap }
+}
+@media (max-width: 740px) {
+  .inspecting { margin-right: 0 }
+  .connection { display: none }
+  .routes button { grid-template-columns: 20% 1fr 30% }
+  .trace, .routes .fallback { display: none }
+  .workspace main { padding: 12px }
+  .workspace .instrument { padding: 12px }
+  .matrix button.large { grid-column: auto }
+  .segmented { flex-wrap: wrap }
+  .segmented button { min-width: 90px }
 }

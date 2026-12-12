@@ -13,6 +13,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from .engine_adapters import engine_for
 from .agent import CodexAgent, model_capabilities, normalize_capability_override
 from .catalog import CatalogError, list_models, normalize
 from .config import BUILTIN_PROVIDERS as BUILTINS, fingerprint, merge, validate
@@ -151,22 +152,35 @@ def discover(store, config, *, force=False):
                           "status": "detected" if present else "missing", **fields})
 
         projects = {Path(row["path"]) for row in store.query("SELECT path FROM projects") if row["path"]}
-        for name, label, provider in (("codex", "Codex", "openai"), ("opencode", "OpenCode", "opencode"),
-                                      ("claude", "Claude Code", None), ("pi", "pi", None)):
-            path = _cli_path(name, projects)
-            enabled = bool(path and provider)
+        for spec in BUILTINS:
+            adapter = engine_for(spec["protocol"])
+            if not adapter.binary:
+                continue
+            name, provider = adapter.binary, spec["id"]
+            path = adapter.discover(lambda binary: _cli_path(binary, projects))
+            detail = adapter.diagnose()
+            enabled = bool(path and detail.get("credential_status") != "missing")
             models = []
             if enabled:
-                catalog = _saved_catalog(store, next(p for p in BUILTINS if p["id"] == provider))
+                catalog = _saved_catalog(store, spec)
                 models = [mid for mid, entry in catalog.items() if _usable(entry)]
                 for route in config["models"].values():
                     if route.get("provider", "openai") == provider and route["model"] not in catalog:
                         if route["model"] not in models:
                             models.append(route["model"])
-            add(name, "cli", label, bool(path), enabled, "executable" if path else "not_found",
-                "select_model" if enabled else ("not_enabled" if path else "install"),
-                models, provider=provider, path=path, model_source="saved_or_configured",
-                status="detected_not_enabled" if path and not provider else ("detected" if path else "missing"))
+                if adapter.protocol == "claude_code":
+                    models.extend(m["id"] for m in adapter.catalog(spec)["models"]
+                                  if m["id"] not in catalog and m["id"] not in models)
+            add(name, "cli", spec["name"], bool(path), enabled, "executable" if path else "not_found",
+                "select_model" if enabled else ("configure" if path else "install"),
+                models, provider=provider, path=path, **detail,
+                capabilities={**adapter.capabilities, "routing": enabled, "verified": False},
+                model_source="local_aliases_or_configured" if provider == "claude_code" else "saved_or_configured",
+                status="detected_not_enabled" if path and not enabled else ("detected" if path else "missing"))
+        path = _cli_path("pi", projects)
+        add("pi", "cli", "pi", bool(path), False, "executable" if path else "not_found",
+            "not_enabled" if path else "install", provider=None, path=path,
+            status="detected_not_enabled" if path else "missing")
         with ThreadPoolExecutor(max_workers=3) as pool:
             for spec, models in zip(_LOCAL, pool.map(_local_catalog, _LOCAL)):
                 provider, label, port, _ = spec
@@ -184,7 +198,9 @@ def discover(store, config, *, force=False):
                     models or [], provider=provider, port=port)
         for name in _ENV_KEYS:
             present = name in os.environ
-            add(name, "env", name, present, False, "presence_only", "configure" if present else "set_key")
+            detail = {"protocol": "anthropic", "credential_source": name,
+                      "billing_source": "http_request"} if name == "ANTHROPIC_API_KEY" else {}
+            add(name, "env", name, present, False, "presence_only", "configure" if present else "set_key", **detail)
         result = {"items": items, "checked_at": checked, "configured": configured,
                   "paid_probe": False}
         store._discovery = key, time.monotonic() + 15, copy.deepcopy(result)
@@ -220,9 +236,12 @@ def compile_preset(preset, selection, config, *, catalogs=None):
         if not _usable(entry):
             raise CenterError("invalid_model")
         protocol = providers[provider].get("protocol", "codex")
+        adapter = engine_for(protocol)
+        if key not in adapter.allowed_roles:
+            raise CenterError("write_not_enabled")
         efforts = model_capabilities(model, protocol)["efforts"]
         known = entry.get("efforts")
-        if protocol in ("gemini", "anthropic", "ollama") or provider in ("magpie", "lmstudio"):
+        if protocol in ("gemini", "anthropic", "ollama", "claude_code") or provider in ("magpie", "lmstudio"):
             efforts = ["default"]
         elif protocol == "opencode" or isinstance(known, list) and known:
             efforts = ["default"] + [e for e in _EFFORTS[1:] if isinstance(known, list) and e in known
@@ -345,7 +364,7 @@ class ModelCenter:
                     # 只在本快照中附加解析结果，不写回目录，避免把推导值固化。
                     model["capabilities"] = self._capability(provider, model)
             builtin = provider["id"] in {p["id"] for p in BUILTINS}
-            items.append({**provider, "builtin": builtin, "credential_status": "opencode" if provider["id"] == "opencode" else "login" if provider["id"] == "openai"
+            items.append({**engine_for(provider.get("protocol", "codex")).diagnose(), **provider, "builtin": builtin, "credential_status": "opencode" if provider["id"] == "opencode" else "login" if provider["id"] == "openai"
                           else self.credentials.status(provider), "catalog": directory,
                           "health": ProviderHealth(self.store).status(config, provider["id"], project or "model-center")})
         task_proofs = {}
@@ -742,10 +761,12 @@ class ModelCenter:
             config, provider_id, project or "model-center", model_id)
         directory = self.directory(provider, project)
         entry = next((item for item in directory.get("models", []) if item.get("id") == model_id), None)
-        credential = self.credentials.status(provider) if provider.get("credential") else "not_required"
-        return {"provider": provider_id, "model": model_id,
+        credential = self.credentials.status(provider)
+        source = provider.get("env_key") or provider.get("credential", "none")
+        return {**engine_for(provider.get("protocol", "codex")).diagnose(),
+                "provider": provider_id, "model": model_id,
                 "capabilities": capabilities, "health": health,
-                "credential_status": credential, "catalog": {
+                "credential_status": credential, "credential_source": source, "catalog": {
                     "fetched": bool(directory.get("fetched")),
                     "present": entry is not None,
                     "missing": bool(entry and entry.get("missing")),
@@ -795,7 +816,7 @@ class ModelCenter:
     def probe(self, provider_id, model_id, effort="default", project=None):
         config = self.runtime.config(project)
         route = {"provider": provider_id, "model": model_id, "effort": effort, "fallback": None}
-        validate(merge(config, {"models": {"implementation": route}}))
+        validate(merge(config, {"models": {"planning": route}}))
         provider = self.provider(provider_id, project)
         signature = self.signature(provider)
         key = self.key(provider, project, signature=signature)
@@ -812,7 +833,7 @@ class ModelCenter:
             with tempfile.TemporaryDirectory(prefix="rsi-model-test-") as workspace:
                 expected = "RSI_OK"
                 prompt = 'Call finish with {"summary":"RSI_OK"}. Do not read files or run commands.'
-                if provider.get("protocol", "codex") in ["codex", "codex_login", "opencode"]:
+                if engine_for(provider.get("protocol", "codex")).binary:
                     expected = uuid.uuid4().hex
                     (Path(workspace) / "probe.txt").write_text(expected)
                     prompt = 'Read probe.txt using a file-reading tool. Return JSON with summary equal to its exact content. Do not modify files or run other commands.'

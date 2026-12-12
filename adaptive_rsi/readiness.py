@@ -138,13 +138,18 @@ def inspect(runtime, project, config=None, workspace=None, required=4, run=None)
                 opencode_checks[key] = ("failed", exc)
         return opencode_checks[key]
 
-    def route_diagnostic(route):
+    def route_diagnostic(route, role):
         provider_id = route.get("provider", "openai")
         provider = providers.get(provider_id)
         detail = "Model route " + provider_id + "/" + route.get("model", "") + " at effort " + route.get("effort", "default")
         route_fields = {"provider": provider_id, "model": route.get("model"), "effort": route.get("effort")}
         if not provider:
             return False, detail + " references an unknown provider.", "models", "provider_unknown", {**route_fields, "probe": {"state": "unavailable"}}
+        from .engine_adapters import ENGINES
+        adapter = ENGINES.get(provider.get("protocol", "codex"))
+        if not adapter or role not in adapter.allowed_roles:
+            reason = "write_not_enabled" if adapter else "unsupported_protocol"
+            return False, detail + " " + reason, "models", reason, {**route_fields, "probe": {"state": "unavailable"}}
         from .agent import CodexAgent
         available = getattr(runtime.agent, "available", CodexAgent.available)(provider)
         if not available:
@@ -178,9 +183,9 @@ def inspect(runtime, project, config=None, workspace=None, required=4, run=None)
             capabilities = opencode[1]
             route_fields.update({"opencode_version": capabilities.version, "compatibility": "supported"})
             detail += " Detected OpenCode " + capabilities.version + " with compatible command parameters."
-        if provider.get("protocol", "codex") in ["codex", "codex_login", "opencode"] and isinstance(runtime.agent, CodexAgent):
+        if adapter.binary and isinstance(runtime.agent, CodexAgent):
             from .cli_worker import worker_available
-            binary = "opencode" if provider.get("protocol") == "opencode" else "codex"
+            binary = adapter.binary
             if not worker_available(config, binary):
                 return False, detail + " needs the " + binary + " worker and configured execution image.", "install", "worker_missing", {**route_fields, "probe": {"state": "unavailable"}}
         probe = {"state": "unverified", "effort": route.get("effort", "default")}
@@ -211,8 +216,8 @@ def inspect(runtime, project, config=None, workspace=None, required=4, run=None)
     model_evidence = []
     for role in ["planning", "implementation", "review"]:
         route = config["models"][role]
-        primary = route_diagnostic(route)
-        fallback = route_diagnostic(route["fallback"]) if route.get("fallback") else None
+        primary = route_diagnostic(route, role)
+        fallback = route_diagnostic(route["fallback"], role) if route.get("fallback") else None
         selected = primary if primary[0] or not fallback or not fallback[0] else fallback
         ready = primary[0] or bool(fallback and fallback[0])
         detail = selected[1]

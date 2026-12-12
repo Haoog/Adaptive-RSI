@@ -9,6 +9,7 @@ import threading
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
+from .engine_adapters import engine_for
 from .process import Sandbox, docker_mount, run_process
 
 
@@ -32,6 +33,8 @@ def container_endpoint(value):
 def cli_home(workspace):
     parent = Path(workspace) / ".rsi-agent"
     parent.mkdir(exist_ok=True)
+    if parent.is_symlink():
+        raise ValueError("CLI output directory must not be a symlink")
     with tempfile.TemporaryDirectory(prefix="home-", dir=parent) as directory:
         home = Path(directory)
         home.chmod(0o700)
@@ -75,8 +78,14 @@ def sync_codex_oauth(home, original):
     source.chmod(0o600)
 
 
-def run_cli(argv, workspace, home, config, cancel=None, protected=(), read_only=False, environment=None, state=None, timeout=0):
+def run_cli(argv, workspace, home, config, cancel=None, protected=(), read_only=False, environment=None, state=None, timeout=0,
+            *, protocol=None, input_data=None):
+    adapter = engine_for(protocol) if protocol else None
+    if adapter and (not adapter.binary or adapter.restriction == "read_only" and not read_only):
+        raise ValueError("Invalid CLI worker permissions")
+    stdin = {"input_data": input_data} if input_data is not None else {}
     home = Path(home).resolve()
+    output = home if adapter and adapter.restriction == "read_only" else home.parent
     temporary = home / ".tmp"
     temporary.mkdir(mode=0o700, exist_ok=True)
     try:
@@ -94,10 +103,10 @@ def run_cli(argv, workspace, home, config, cancel=None, protected=(), read_only=
     if platform.system() == "Darwin" and config["sandbox"]["backend"] != "docker":
         command = Sandbox(state or home.parent, config).worker(
             argv, workspace, protected=protected, read_only=read_only,
-            output_dir=home.parent)
+            output_dir=output)
         # CLI 数据库和缓存位于独立 HOME，源文件仍遵守只读角色限制。
         return run_process(command, workspace, timeout=timeout, cancel=cancel,
-                           output_mb=config["limits"]["max_output_mb"], env=env)
+                           output_mb=config["limits"]["max_output_mb"], env=env, **stdin)
     image = config["sandbox"]["worker_image"]
     if run_process(["docker", "image", "inspect", image], timeout=10)["exit_code"]:
         raise RuntimeError("CLI worker image is not cached. Build deploy/Dockerfile.worker first: " + image)
@@ -112,9 +121,11 @@ def run_cli(argv, workspace, home, config, cancel=None, protected=(), read_only=
                "--add-host", "host.docker.internal:host-gateway",
                "--tmpfs", "/tmp:rw,nosuid,size=256m", "--mount", docker_mount(root, root, read_only),
                "-w", root]
+    if stdin:
+        command.insert(2, "-i")
     # 只读角色仅允许将 CLI 输出写入内部目录，不可写项目代码。
     if read_only:
-        internal = str(Path(workspace).resolve() / ".rsi-agent")
+        internal = str(Path(output).resolve()) if adapter else str(Path(workspace).resolve() / ".rsi-agent")
         command += ["--mount", docker_mount(internal, internal)]
     metadata = Path(workspace) / ".git"
     if metadata.exists():
@@ -126,7 +137,7 @@ def run_cli(argv, workspace, home, config, cancel=None, protected=(), read_only=
     command += [image, Path(argv[0]).name, *argv[1:]]
     try:
         return run_process(command, workspace, timeout=timeout, cancel=cancel,
-                           output_mb=config["limits"]["max_output_mb"], env=env)
+                           output_mb=config["limits"]["max_output_mb"], env=env, **stdin)
     finally:
         run_process(["docker", "rm", "--force", name], timeout=15)
 
