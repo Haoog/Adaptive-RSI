@@ -249,14 +249,15 @@
   .workspace-status #current-work-detail { font-size:11px; margin:0 }
   #workspace-status-details:not([open]) { grid-row:1; grid-column:3 }
   .workspace-status .status-tools { gap:14px; justify-content:space-between }
-  #obs-live { margin-top:-10px; padding:4px 10px 8px }
+  #obs-live { margin-top:-10px; padding:4px 10px 6px }
   #obs-live .obs-caption { flex-wrap:nowrap }
   #obs-live .obs-clip { font-size:11px }
   #obs-live .obs-caption code { display:none }
+  #obs-live .obs-rails { height:108px; margin:2px 0 }
   .obs-panel { padding:10px 12px }
   .obs h2 { font-size:14px }
-  .obs-branch { height:42px; font-size:11px; gap:4px; padding:0 5px }
-  .obs-branches { gap:6px; width:111% }
+  .obs-branch { height:32px; font-size:11px; gap:4px; padding:0 5px }
+  .obs-branches { gap:4px; width:111% }
   .obs-step { font-size:11px; line-height:1.2; text-align:center }
   .obs-step small { font-size:10px }
   .obs-step i { width:11px; height:11px }
@@ -267,9 +268,7 @@
   .obs-step.delivery span { max-width:128% }
   .obs-comparison { column-gap:12px }
   .obs-comparison .obs-measure { flex-direction:column; gap:0 }
-  #obs-trend,#obs-learning,#obs-lineage { order:4 }
-  #obs-priorities { order:1 }
-  #obs-priorities[data-empty=true] { order:4 }
+  #obs-priorities,#obs-trend,#obs-learning,#obs-lineage { order:4 }
   #project-workspace>.readiness-panel.needs-attention { order:4 }
   .obs-step small { white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
   .obs-queue { max-height:132px }
