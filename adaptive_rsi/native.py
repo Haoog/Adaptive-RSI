@@ -732,7 +732,8 @@ class WorkspaceTools:
             self._file_cache = None
             self._text_cache.clear()
             self._text_cache_bytes = 0
-            return {"written": args["path"]}
+            from .diagnostics import l0_check_file
+            return {"written": args["path"], "diagnostics": l0_check_file(relative, text)}
         if name == "run_command":
             relative_path(args["cwd"])
             if not args["argv"] or any("\0" in x or len(x) > 4000 for x in args["argv"]):

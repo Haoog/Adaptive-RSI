@@ -30,31 +30,43 @@ def failure_excerpt(value, limit=1000):
     return joined[-limit:] if len(joined) > limit else joined
 
 
-def retry_feedback(row, protected=()):
-    result = decode_object(row["result"])
-    review, failure, evaluation = (result.get(key) for key in ("review", "failure", "evaluation"))
-    findings = review.get("findings") if isinstance(review, dict) else None
-    checks = evaluation.get("checks") if isinstance(evaluation, dict) else None
-    feedback = {key: row.get(key) for key in ["id", "base", "state"]}
-    variants = {variant for value in protected for variant in
+def feedback_redactor(protected):
+    variants = {variant for value in map(str, protected) for variant in
                 (value, json.dumps(value, ensure_ascii=True)[1:-1], repr(value)[1:-1]) if variant}
+    long = [v for v in variants if len(v) >= 24]
+    short = [v for v in variants if len(v) < 24]
+
     def excerpt(value, limit=700):
         raw = str(value or "")
+        if ".rsi-acceptance" in raw.lower():
+            return "<sealed>"
         text = safe_excerpt(raw, None)
         # Contextual redactions lose sample boundaries; hide rather than expose remnants.
         if variants and text != raw:
             return "<sealed>"
         # Bound the matcher by visible output, never by the size of sealed fixtures.
         text = text[:limit + 24]
-        windows = {text[i:i + 24] for i in range(len(text) - 23)}
-        pattern = re.compile("|".join(re.escape(part) for part in windows)) if windows else None
-        for fragment in sorted(variants, key=len, reverse=True):
-            if len(fragment) >= 24:
-                if pattern and pattern.search(fragment):
-                    return "<sealed>"
-            elif fragment and re.search(r"(?<!\w)" + re.escape(fragment) + r"(?!\w)", text):
+        for fragment in short:
+            if fragment in text and (len(fragment) >= 4 or
+                    re.search(r"(?<!\w)" + re.escape(fragment) + r"(?!\w)", text)):
+                return "<sealed>"
+        if long and len(text) >= 24:
+            windows = {text[i:i + 24] for i in range(len(text) - 23)}
+            if any(value[i:i + 24] in windows for value in long for i in range(len(value) - 23)):
                 return "<sealed>"
         return text[:limit]
+    return excerpt
+
+
+def retry_feedback(row, protected=()):
+    from .diagnostics import extract_failures
+    result = decode_object(row["result"])
+    review, failure, evaluation = (result.get(key) for key in ("review", "failure", "evaluation"))
+    findings = review.get("findings") if isinstance(review, dict) else None
+    checks = evaluation.get("checks") if isinstance(evaluation, dict) else None
+    feedback = {key: row.get(key) for key in ["id", "base", "state"]}
+    protected = tuple(protected)
+    excerpt = feedback_redactor(protected)
     for key in ["summary", "patch_hash"]:
         if key in result:
             feedback[key] = excerpt(result[key])
@@ -70,12 +82,21 @@ def retry_feedback(row, protected=()):
             break
     # Sealed acceptance files, commands, logs and protected samples never enter retry prompts.
     feedback["failed_regression_checks"] = []
+    if isinstance(checks, dict):
+        feedback["structured_failures"] = []
     for stage in ["candidate", "candidate_full"]:
         rows = checks.get(stage) if isinstance(checks, dict) else None
         for check in rows if isinstance(rows, list) else []:
             if not isinstance(check, dict) or check.get("passed"):
                 continue
             exit_code = check.get("exit_code")
+            changed = result.get("files")
+            if not isinstance(changed, list):
+                edits = evaluation.get("edit_diagnostics")
+                changed = edits.get("changed_files") if isinstance(edits, dict) else None
+            failures = extract_failures(check, protected=protected, evidence_ref=stage,
+                                        changed_files=changed if isinstance(changed, list) else ())
+            feedback["structured_failures"].extend(f.to_dict() for f in failures[:5])
             feedback["failed_regression_checks"].append({
                 "stage": stage, "name": excerpt(check.get("name"), 200),
                 "exit_code": exit_code if type(exit_code) is int else None,
@@ -88,31 +109,36 @@ def retry_feedback(row, protected=()):
 
 def protected_feedback_values(store, task):
     """Remove literal sealed samples even when quoted in application-file findings."""
-    import ast
-    values = set()
     rows = store.query("SELECT s.data FROM stages s JOIN runs r ON r.id=s.run WHERE r.task=? AND s.stage='acceptance' ORDER BY s.created DESC LIMIT 2", (task,))
+    fixtures = []
     for row in rows:
         files = decode_object(row["data"]).get("files")
-        if not isinstance(files, list):
+        if isinstance(files, list):
+            fixtures.extend(files)
+    return protected_literals(fixtures)
+
+
+def protected_literals(files):
+    import ast
+    values = set()
+    for item in files:
+        content = item.get("content") if isinstance(item, dict) else None
+        if not isinstance(content, str):
             continue
-        for item in files:
-            content = item.get("content") if isinstance(item, dict) else None
-            if not isinstance(content, str):
-                continue
-            values.update(line.strip() for line in content.splitlines() if len(line.strip()) >= 10)
+        values.update(line.strip() for line in content.splitlines() if len(line.strip()) >= 10)
+        try:
+            for node in ast.walk(ast.parse(content)):
+                if isinstance(node, ast.Constant) and type(node.value) in [str, int, float]:
+                    values.add(str(node.value))
+        except (SyntaxError, ValueError, RecursionError, OverflowError):
+            values.update(re.findall(r"[\"']([^\"'\n]+)[\"']", content))
+        # Acceptance may use JavaScript, shell or other languages, not only Python.
+        for number in re.findall(r"(?<![\w.])(?:0[xX][\da-fA-F_]+|[+-]?\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)(?!\w)", content):
+            values.add(number)
             try:
-                for node in ast.walk(ast.parse(content)):
-                    if isinstance(node, ast.Constant) and type(node.value) in [str, int, float]:
-                        values.add(str(node.value))
-            except (SyntaxError, ValueError):
-                values.update(re.findall(r"[\"']([^\"'\n]+)[\"']", content))
-            # Acceptance may use JavaScript, shell or other languages, not only Python.
-            for number in re.findall(r"(?<![\w.])(?:0[xX][\da-fA-F_]+|[+-]?\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)(?!\w)", content):
-                values.add(number)
-                try:
-                    values.add(str(int(number.replace('_', ''), 16)) if number.lower().startswith('0x') else format(float(number.replace('_', '')), '.15g'))
-                except (ValueError, OverflowError):
-                    pass
+                values.add(str(int(number.replace('_', ''), 16)) if number.lower().startswith('0x') else format(float(number.replace('_', '')), '.15g'))
+            except (ValueError, OverflowError):
+                pass
     return sorted((v for v in values if v), key=len, reverse=True)
 
 

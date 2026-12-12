@@ -807,7 +807,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
     context = {"task": {k: task[k] for k in ["title", "body", "source", "evidence", "acceptance"]},
                "stable_strategies": strategies, "skills": skills,
                "toolchains": (detect(workspace) if check_detection_enabled(config) else {"checks": checks}),
-               "code_map": code_map(workspace, search_text, limit=12, evidence=cited), "baseline": base,
+               "baseline": base,
                "postmerge_outcomes": planning_outcomes,
                "open_prs": open_prs,
                "related_work": overlaps,
@@ -822,6 +822,14 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
     from .experience import protected_feedback_values, retry_feedback
     protected_feedback = [] if experiment else protected_feedback_values(runtime.store, task["id"])
     context["previous_attempts"] = [retry_feedback(r, protected_feedback) for r in context["previous_attempts"]]
+    traces = [row["stderr"] for attempt in context["previous_attempts"]
+              for row in attempt["failed_regression_checks"] if row["stderr"]]
+    traces.extend('File "{}", line {}, in {}'.format(frame["path"], frame["line"], frame["symbol"])
+                  for attempt in context["previous_attempts"] for failure in attempt.get("structured_failures", ())
+                  for frame in failure["frames"])
+    # The implementation snapshot is depth one. Only the host reads prior history.
+    context["code_map"] = code_map(workspace, search_text, limit=12, evidence=cited,
+                                   base_sha=base, tracebacks=traces, history_workspace=source)
     saved_plan = None
     if task["source"] == "rollback":
         try:
@@ -1197,10 +1205,13 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                 graph.observe("implement", candidate_key, patch, "scope_expansion")
                 raise RuntimeError("Change escaped planned scope: " + path)
         (directory / "candidate.patch").write_text(patch + "\n", encoding="utf-8")
+        from .diagnostics import diagnose_workspace_diff
+        edit_diagnostics = diagnose_workspace_diff(workspace, base_sha=base, changed_files=touched)
         if not experiment:
             # Store the patch itself, not only its hash: an evaluation-window
             # failure must be recoverable by replaying this exact change.
             save(runtime, run, "implementation", {"files": files, "patch": patch,
+                                                  "diagnostics": edit_diagnostics,
                                                   "patch_hash": fingerprint(patch),
                                                   "summary": result["summary"]}, candidate_key)
         sensitive_paths = candidate_static_risks(touched)
@@ -1262,6 +1273,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                 test_first_kind=change_type, changed_files=files,
                 **({"required_test_ids": required_test_ids} if required_test_ids else {})),
                 "source": evaluation_source}
+        evaluation = {**evaluation, "edit_diagnostics": edit_diagnostics}
     finally:
         if acceptance_executor is not None:
             acceptance_cancel.set()

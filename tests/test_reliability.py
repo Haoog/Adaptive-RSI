@@ -770,7 +770,9 @@ class ReliabilityTest(unittest.TestCase):
         self.assertEqual(result["files"][0]["anchors"][0], {"line": 10001, "declaration": declaration})
         explicit = code_map(self.repo, "unrelated", limit=1,
                             evidence=(("caller_1.py", f"storage.{symbol}(workspace)"),))
-        self.assertEqual(explicit["files"][0], {"path": "caller_1.py", "anchors": [
+        self.assertIn("evidence", explicit["files"][0]["reasons"])
+        self.assertEqual({k: explicit["files"][0][k] for k in ("path", "anchors")},
+                         {"path": "caller_1.py", "anchors": [
             {"line": 1, "declaration": f"storage.{symbol}(workspace)"}]})
         large.write_text(prefix + "def updated_snapshot(): pass\n")
         self.assertNotEqual(code_map(self.repo, symbol, limit=1)["files"][0]["path"], "storage.py")
