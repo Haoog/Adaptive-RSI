@@ -1,0 +1,71 @@
+export const tracks = ['planning', 'implementation', 'acceptance', 'review', 'delivery'] as const
+type Tool = { invocation?: string, seq: number, stage?: string, tool: string, created: number,
+  duration_ms?: number, status?: string }
+export type Run = {
+  id: string, state: string, started: number, ended: number | null, observed_at: number,
+  phases: {phase: string, started: number, ended: number | null, duration?: number | null}[],
+  stages: {stage: string, decision?: string, created: number}[],
+  tools?: Tool[], tools_truncated?: boolean,
+  result: { reason?: string, failure?: { detail?: string, code?: string }, stage?: string }
+}
+export type Segment = { key: string, track: number, label: string, start: number, end?: number,
+  status: string, tool?: boolean, incomplete?: boolean, duration?: number }
+
+function lane(stage: string) {
+  if (/review/.test(stage)) return 3
+  if (/accept|test|check|evaluat|validat|verif/.test(stage)) return 2
+  if (/implement|coding|executing/.test(stage)) return 1
+  if (/deliver|releas|deploy|merg|approval|pr_open/.test(stage)) return 4
+  if (/prepar|plan|analysis/.test(stage)) return 0
+  return -1
+}
+
+export function segments(run: Run): Segment[] {
+  const nodes: Segment[] = []
+  const phases = run.phases.filter(p => lane(p.phase) >= 0 && Number.isFinite(p.started))
+  for (const [i, p] of phases.entries()) {
+    const last = i === phases.length - 1
+    const status = last && run.ended != null ? run.state : p.ended == null ? 'running' : 'completed'
+    nodes.push({ key: 'phase-' + i, track: lane(p.phase), label: p.phase, start: p.started,
+      end: p.ended ?? run.ended ?? undefined, status, incomplete: p.duration === -1,
+      duration: p.duration != null && p.duration >= 0 ? 1000 * p.duration : undefined })
+  }
+  for (const [i, stage] of run.stages.entries()) {
+    if (lane(stage.stage) < 0) continue
+    nodes.push({ key: 'stage-' + i, track: lane(stage.stage), label: stage.stage,
+      start: stage.created, end: stage.created, status: stage.decision || 'completed' })
+  }
+  const pending = new Map<string, Segment>()
+  for (const e of run.tools ?? []) {
+    if (!Number.isFinite(e.created)) continue
+    const matched = e.invocation && pending.get(e.invocation)
+    if (e.status !== 'started' && matched) {
+      matched.end = e.created
+      matched.status = e.status || 'unpaired'
+      matched.duration = e.duration_ms
+      pending.delete(e.invocation!)
+      continue
+    }
+    const phase = phases.find(p => p.started <= e.created && (!p.ended || p.ended >= e.created))
+    const track = lane(e.stage || phase?.phase || '')
+    if (track < 0) continue
+    const started = e.status === 'started'
+    const node: Segment = { key: 'tool-' + e.seq, label: e.tool, track, tool: true,
+      start: e.created, end: started ? undefined : e.created, duration: e.duration_ms,
+      status: started ? 'running' : e.status || 'unpaired', incomplete: !started || !e.invocation }
+    if (e.invocation && started) pending.set(e.invocation, node)
+    nodes.push(node)
+  }
+  if (run.ended != null) for (const node of pending.values()) {
+    node.incomplete = true
+    node.end = node.start
+    node.status = 'unpaired'
+  }
+  return nodes
+}
+
+export function timeScale(elapsed: number) {
+  if (elapsed <= 0) return 1
+  const unit = 10 ** Math.floor(Math.log10(elapsed / 5))
+  return ( [1, 2, 5, 10].find(n => n * unit * 5 >= elapsed) ?? 10 ) * unit * 5
+}

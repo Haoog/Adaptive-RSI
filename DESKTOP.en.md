@@ -32,6 +32,22 @@ The connection dialog shows address validation and connection progress. The addr
 
 Real call records are grouped by task, including failures and retries. Filter by project, dates, model/task search, and inspect details. Background checks and connection tests are identified separately. Missing usage is unknown, not zero; missing historical input/output/cache fields cannot be reconstructed. Model time is summed call duration, not task wall time. Daily buckets and date ranges follow the browser timezone. Estimates prefer frozen input, output and cache prices, falling back to blended pricing when components are incomplete. Unpriced calls are disclosed; estimates do not represent bills or impose quotas.
 
+## Vernier desktop preview
+
+Build the preview from the repository root. [Start the runtime from source](README.en.md#run-from-source) and open its authenticated link. Visit `/desktop/` in the same browser using the same host and port. The original console remains at `/`.
+
+```sh
+npm ci --ignore-scripts --prefix desktop/ui
+npm run --prefix desktop/ui build
+```
+
+For a native preview, use the tools in the next section. Install dependencies in both `desktop` and `desktop/ui`, then run `RSI_DESKTOP_UI=vernier npm run --prefix desktop dev`. Replace `dev` with `build` to bundle it. Omitting the variable bundles the original console.
+
+1. Choose a runtime model and Fast saver, Balanced or Deep flagship. Discovery checks executable paths, three fixed loopback catalogs and the presence of six environment variables. CLI login is unknown. Claude Code and pi are detection-only. Session keys entered for API providers must be supplied again after the runtime restarts.
+2. Expand **View five roles** to check models, effort levels, fallback routes and prices. Presets select supported effort levels and replace the five global primary and fallback routes. Project overrides and delivery authorization stay intact. **Use configuration** checks the configuration revision. **Verify connection (may incur charges)** makes a separate model call. Press ⌘K or Ctrl+K to switch models or projects.
+3. Drop a Git repository root in the native window or paste the path on the runtime. Preview the canonical path and confirm. New projects stay paused. Duplicates keep their current state. Start tasks from the original console.
+4. The execution tape shows the active or most recent run for the selected project. Select a phase or tool pulse to inspect elapsed time, the run patch and failure details. A disconnected stream shows a gap and falls back to polling. Reconnection resumes by runtime epoch and event sequence. The tape flags truncation beyond the most recent 512 tool events.
+
 ## Build
 
 Official releases include a macOS ARM64 installer named `adaptive-rsi-version-macos-arm64-adhoc.dmg` and its `.dmg.sha256` checksum on GitHub Releases. Installation on other platforms has not been verified; the local runtime is not supported on Windows yet.

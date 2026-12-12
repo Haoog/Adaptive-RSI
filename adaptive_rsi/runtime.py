@@ -376,7 +376,7 @@ class Runtime(Maintenance):
             self.wake.set()
             return {"project": project, "archived": False, "paused": True, "name": row["name"]}
 
-    def _add_project(self, path, name=None, enabled=False):
+    def preview_project(self, path):
         root = repository(path)
         if self.store.root == root or self.store.root in root.parents or root in self.store.root.parents:
             raise ValueError("Project and controller state must be in separate directory trees")
@@ -393,6 +393,13 @@ class Runtime(Maintenance):
             other = Path(item["path"]).resolve()
             if root in other.parents or other in root.parents:
                 raise ValueError("Projects must not contain each other's directories")
+        return {"existing": False, "name": root.name, "path": str(root), "paused": True}
+
+    def _add_project(self, path, name=None, enabled=False):
+        preview = self.preview_project(path)
+        if preview["existing"]:
+            return preview
+        root = Path(preview["path"])
         project = uid()
         project_name = self.project_name(name, root)
         overrides = {"github": {"repository": origin_repository(root)}}

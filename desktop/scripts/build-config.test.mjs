@@ -62,3 +62,10 @@ for (const credential of credentials) {
     assert.equal(effective.plugins.updater.requireSignedVersion, true);
   });
 }
+
+test('Vernier is an explicit bundled frontend and preserves updater signing', () => {
+  const config = generate({...signing, RSI_DESKTOP_UI: 'vernier'});
+  assert.deepEqual(config.build, {frontendDist: '../ui/dist'});
+  assert.equal(config.plugins.updater.pubkey, publicKey);
+  assert.equal(config.bundle.createUpdaterArtifacts, true);
+});

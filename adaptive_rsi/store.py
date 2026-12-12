@@ -251,6 +251,110 @@ def catalog_keys(project, provider_id, signature, legacy_signature):
     return keys
 
 
+_STAGES = frozenset("""
+analysis preparation planning acceptance executing implementation evaluating evaluation verification
+validation checking review risk_review delivery delivering release deployment evolution probe
+""".split())
+_STATES = _STAGES | frozenset("""
+started reserved running failed completed cancelled skipped blocked pending confirmed ignored
+needs_reverify superseded revoked compressed recorded injected hit reverified invalidated
+compiled_guardrail prevented_regression guardrail_hit guardrail_reviewed tier_changed
+queued waiting_budget awaiting_approval pr_open merged deferred rejected removed
+interrupted insufficient_evidence obsolete assessed
+""".split())
+_TOOLS = frozenset("list_files read_file search read_artifact search_artifact write_file replace_text run_command finish".split())
+
+
+def _notice(stage, status, seconds, count):
+    data = {}
+    if isinstance(stage, str) and stage in _STAGES:
+        data["stage"] = stage
+    if isinstance(status, str) and status in _STATES:
+        data["status"] = status
+    if type(seconds) in (int, float) and 0 <= seconds < 1e10:
+        data["duration_ms"] = round(seconds * 1000)
+    if type(count) is int and 0 <= count < 2**53:
+        data["counts"] = count
+    return data
+
+
+def _install_notifications(db):
+    """Connection-local triggers cover direct SQL writers and roll back with them.
+
+    Nothing is installed in the persistent schema or required of offline
+    database readers. Do not reference tables absent from a legacy ledger.
+    """
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "events" not in tables:
+        return
+    db.create_function("rsi_notice", 4, lambda *args: encode(_notice(*args)))
+    project = "(SELECT project FROM runs WHERE id=NEW.run)"
+    specs = (
+        ("runs", "run", "NEW.project", "NEW.id", "NEW.state,NEW.state,NULL,NULL", "state,ended"),
+        ("stages", "stage", project, "NEW.run", "NEW.stage,'completed',NULL,NULL", "stage"),
+        ("phase_times", "phase", project, "NEW.run",
+         "NEW.phase,CASE WHEN NEW.ended IS NULL THEN 'started' ELSE 'completed' END,NEW.duration,NULL", "ended"),
+        ("calls", "call", "NEW.project", "NEW.run", "NEW.role,NEW.state,NEW.seconds,NEW.tokens", "state,seconds,tokens"),
+        ("project_knowledge", "knowledge", "NEW.project", "NULL", "NULL,NEW.status,NULL,NEW.hit_count", "*"),
+        ("knowledge_events", "knowledge", "NEW.project", "NEW.run_id", "NULL,NEW.kind,NULL,NULL", None),
+        ("learning_candidates", "learning", "NEW.project", "NULL", "NULL,NEW.status,NULL,NULL", "*"),
+    )
+    for table, kind, scope, run, fields, columns in specs:
+        if table not in tables:
+            continue
+        operations = ["INSERT"]
+        if columns:
+            operations.append("UPDATE" if columns == "*" else "UPDATE OF " + columns)
+        if columns == "*":
+            operations.append("DELETE")
+        for operation in operations:
+            name = "rsi_" + table + "_" + operation.split()[0]
+            target = "OLD.project" if operation == "DELETE" else scope
+            args = "NULL,'removed',NULL,NULL" if operation == "DELETE" else fields
+            # Never turn a damaged evidence link into a second orphan event.
+            valid = f"EXISTS(SELECT 1 FROM projects WHERE id={target})"
+            if run != "NULL":
+                valid += f" AND ({run} IS NULL OR EXISTS(SELECT 1 FROM runs WHERE id={run} AND project={target}))"
+            if table == "calls":
+                valid = f"({valid}) OR (NEW.project='model-center' AND NEW.run LIKE 'model-test-%')"
+            db.execute(f"""CREATE TEMP TRIGGER {name} AFTER {operation} ON main.{table} WHEN {valid}
+                         BEGIN
+                           INSERT INTO events(project,run,kind,message,data,created)
+                           VALUES ({target},{run},'{kind}','{kind}',rsi_notice({args}),
+                                   (julianday('now')-2440587.5)*86400.0);
+                         END""")
+
+
+def stream_event(row):
+    """Project historical audit rows through a closed vocabulary too."""
+    try:
+        raw = decode_object(row["data"])
+    except RecursionError:
+        raw = {}
+    kind = row["kind"]
+    if kind not in ("stage", "phase", "run", "call", "knowledge", "learning", "native_tool", "config", "project"):
+        kind = "change"
+    data = _notice(raw.get("stage", raw.get("role")), raw.get("status", raw.get("state")),
+                   raw.get("seconds"), raw.get("counts"))
+    ms = raw.get("duration_ms")
+    if type(ms) is int and 0 <= ms < 10**13:
+        data["duration_ms"] = ms
+    if kind == "native_tool":
+        tool = raw.get("tool")
+        data["tool"] = tool if isinstance(tool, str) and tool in _TOOLS else "unknown"
+        invocation = raw.get("invocation")
+        if isinstance(invocation, str) and invocation:
+            data["invocation"] = hashlib.sha256(invocation.encode("utf-8", "replace")).hexdigest()[:24]
+    run = row["run"]
+    if isinstance(run, str) and re.fullmatch("[a-f0-9]{16}", run):
+        data["run"] = run
+    created = row["created"]
+    if type(created) not in (float, int) or not math.isfinite(created):
+        created = None
+    return {"seq": row["seq"], "kind": kind, "created": created,
+            "evidence_ref": "event/" + str(row["seq"]), **data}
+
+
 class PooledConnection(sqlite3.Connection):
     """携带创建时数据库文件标识的连接，用于识别被整体替换的数据库。"""
 
@@ -267,6 +371,9 @@ class Store:
         self._pool = queue.LifoQueue(maxsize=POOL_SIZE)
         self._pool_lock = threading.Lock()
         self._pool_generation = 0
+        self.runtime_epoch = uuid.uuid4().hex
+        self._event_identity = None
+        self._notifications_ready = False
         self._clock_samples = {}
         self._connection_capacity = threading.BoundedSemaphore(MAX_CONNECTIONS + POOL_SIZE)
         self.connection_wait = CONNECTION_WAIT_SECONDS
@@ -298,6 +405,10 @@ class Store:
                 if not db.execute("SELECT 1 FROM settings WHERE key='instance-id'").fetchone():
                     db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)",
                                ("instance-id", encode(uid())))
+
+            _install_notifications(db)
+            self._event_identity = db.identity
+            self._notifications_ready = True
 
     def _bootstrap(self, db):
         from .schema_migrations import BOOTSTRAP_SCHEMA
@@ -382,6 +493,8 @@ class Store:
         db = sqlite3.connect(str(self.path), timeout=15, check_same_thread=False, factory=PooledConnection)
         try:
             db.identity = self._file_identity()
+            if self._notifications_ready:
+                _install_notifications(db)
             db.execute("PRAGMA journal_mode=WAL")
             # WAL 下 NORMAL 将每笔提交从 FULL fsync 降到 checkpoint 才落盘；
             # 崩溃只丢最后未 checkpoint 的事务，库不损坏，备份/恢复体系兜底。
@@ -1027,6 +1140,27 @@ class Store:
             db.execute("INSERT INTO settings VALUES (?,?)", (key, encode({"state": "possible_exposure",
                 "case": case, "experiment": experiment, "created": time.time()})))
         return key
+
+    def event_bounds(self):
+        identity = self._file_identity()
+        with self._pool_lock:
+            if identity != self._event_identity:
+                self._event_identity = identity
+                self.runtime_epoch = uuid.uuid4().hex
+        return self.one("SELECT (SELECT min(seq) FROM events) AS oldest, "
+                        "coalesce((SELECT seq FROM sqlite_sequence WHERE name='events'),0) AS latest")
+
+    def events_since(self, since, project=None, limit=128):
+        sql = ("SELECT seq,run,kind,created,substr(data,1,8192) AS data FROM events WHERE seq>? "
+               + ("AND project=? " if project else "") + "ORDER BY seq ASC LIMIT ?")
+        args = (since, project, limit) if project else (since, limit)
+        return [stream_event(row) for row in self.query(sql, args)]
+
+    def tool_history(self, run):
+        rows = self.query("SELECT seq,run,kind,created,substr(data,1,8192) AS data FROM events "
+                          "WHERE run=? AND kind='native_tool' ORDER BY seq DESC LIMIT 513", (run,))
+        return {"tools": [stream_event(row) for row in reversed(rows[:512])],
+                "tools_truncated": len(rows) > 512}
 
     def event(self, kind, message, project=None, run=None, data=None, *, db=None):
         execute = self.execute if db is None else db.execute

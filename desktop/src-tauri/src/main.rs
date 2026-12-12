@@ -28,6 +28,7 @@ mod updater_signature;
 #[cfg(test)]
 mod update_boundary_tests;
 mod transport;
+mod stream;
 mod update_check_race;
 
 #[derive(Clone)]
@@ -51,6 +52,7 @@ struct RuntimeState {
     update: Mutex<Option<DesktopUpdate>>,
     download_starts: AtomicU64,
     transport: transport::Control,
+    streams: transport::Control,
     connection_generation: AtomicU64,
     generation: AtomicU64,
     pid: AtomicU32,
@@ -668,6 +670,7 @@ fn shutdown_runtime(state: &RuntimeState, grace: Duration) -> Result<Child, Stri
     let mut meta = state.remote_meta.lock().unwrap();
     if meta.is_null() && target.as_ref().is_some_and(|connection| connection.owned) {
         state.transport.cancel_all();
+        state.streams.cancel_all();
         state.connection_generation.fetch_add(1, Ordering::SeqCst);
         *target = None;
     }
@@ -704,6 +707,7 @@ fn publish_local_runtime(state: &RuntimeState, child: Child, connection: Connect
     *local = Some(connection.clone());
     if select && meta.is_null() {
         if state.recovering.load(Ordering::SeqCst) {
+            state.streams.cancel_all();
             state.connection_generation.fetch_add(1, Ordering::SeqCst);
         }
         *target = Some(connection);
@@ -735,6 +739,7 @@ fn invalidate_exited_local(state: &RuntimeState) {
         .as_ref()
         .is_some_and(|current| current.owned && current.origin == connection.origin)
     {
+        state.streams.cancel_all();
         *state.remote_meta.lock().unwrap() = Value::Null;
         target.take()
     } else {
@@ -1580,6 +1585,7 @@ async fn switch_runtime_locked(state: &RuntimeState, remote: Option<RemoteTarget
             // Only cancel once every fallible step has succeeded. Publish the generation
             // under the same lock as the request's target selection.
             state.transport.cancel_all();
+            state.streams.cancel_all();
             *state.remote_meta.lock().unwrap() = meta;
             state.connection_generation.fetch_add(1, Ordering::SeqCst);
             target.replace(connection)
@@ -1797,6 +1803,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             request,
             cancel_request,
+            stream::subscribe_events,
+            stream::unsubscribe_events,
             runtime_info,
             validate_connection_target,
             connect,
@@ -1952,6 +1960,7 @@ fn main() {
                 api.prevent_exit();
                 return;
             };
+            app.state::<RuntimeState>().streams.cancel_all();
             QUITTING.store(true, Ordering::SeqCst);
             if let Some(mut child) = app.state::<RuntimeState>().child.lock().unwrap().take() {
                 // 正常关闭最多十秒，强杀后回收也有独立上限。

@@ -37,6 +37,10 @@ const {config, updaterPublicKey, developerId} = buildConfig(
 const generated = path.join(desktop, '.generated');
 mkdirSync(generated, {recursive: true});
 writeFileSync(path.join(generated, 'version.json'), JSON.stringify(config));
+if (config.build?.frontendDist === '../ui/dist') {
+  const ui = path.join(desktop, 'ui');
+  run(process.execPath, [path.join(ui, 'node_modules', 'vite', 'bin', 'vite.js'), 'build'], ui, unsignedEnv);
+}
 run('uv', ['run', '--no-project', '--managed-python', '--python', pythonVersion,
   'python', path.join(desktop, 'scripts', 'engine.py')], root, unsignedEnv);
 runTauri(['icon', 'app-icon.svg'], unsignedEnv);

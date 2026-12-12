@@ -64,6 +64,8 @@ Cancellation previews affected downstream tasks and defaults to cancelling only 
 
 Download the desktop installer for your platform from the [latest official GitHub release](https://github.com/Haoog/Adaptive-RSI/releases/latest) and open the app. See the [desktop guide](DESKTOP.en.md) for supported systems and installation instructions. You can also [run from source](#run-from-source) and follow the same console steps.
 
+The [Vernier desktop preview](DESKTOP.en.md#vernier-desktop-preview) offers read-only model discovery, three routing presets, paused Git project registration and a live execution tape. Build it from source and open `/desktop/` on the same authenticated service.
+
 ### Run your first candidate
 
 This walkthrough uses a small local Python repository. [Prepare the practice repository](EXPERIENCE.en.md#prepare-the-practice-repository) on the machine running Adaptive RSI.

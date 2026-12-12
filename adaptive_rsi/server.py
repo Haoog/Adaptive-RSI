@@ -5,6 +5,7 @@ import mimetypes
 import os
 import re
 import secrets
+import select
 import sqlite3
 import stat
 import threading
@@ -13,9 +14,9 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from socketserver import TCPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
-from . import __version__
+from . import __version__, model_center
 from .build import BUILD_ID
 from .dashboard import records
 from .store import StoreBusy, decode_object, decode_evidence
@@ -37,6 +38,7 @@ from .server_validation import (SAFE_ERROR_CODES, SAFE_VALIDATION_MESSAGES, Requ
                                 project_display_name, configuration_error)
 
 
+STREAM_HEARTBEAT = 15
 PATCH_PREVIEW_TOO_LARGE = ("Candidate patch exceeds the 2 MiB UI size limit; "
                            "download it from the run directory instead")
 
@@ -73,6 +75,7 @@ POST /api/diagnostics/export
 GET /api/diagnostics/preview
 GET /api/diff-files
 GET /api/events
+GET /api/events/stream
 POST /api/evolution/promote
 POST /api/goal
 GET /api/health
@@ -89,6 +92,8 @@ POST /api/model-center/remove
 POST /api/model-center/resume
 POST /api/model-center/routes
 POST /api/models
+GET /api/models/discover
+POST /api/models/preset/preview
 GET /api/monitoring-feedback
 GET /api/observatory/summary
 GET /api/observatory/lineage
@@ -107,6 +112,7 @@ POST /api/project/archive
 POST /api/project/restore
 POST /api/projects
 POST /api/projects/import
+POST /api/projects/preview
 GET /api/readiness
 GET /api/rehearsal
 POST /api/rehearsal
@@ -182,6 +188,12 @@ def openapi_paths():
     for entry in OPENAPI_ROUTES.strip().splitlines():
         method, path = entry.split()
         operation = {"responses": {"200": {"description": "JSON response"}, **denied}}
+        if path == "/api/events/stream":
+            operation["description"] = ("Same-origin SSE. Optional project, since and runtime_epoch query parameters. "
+                                        "Last-Event-ID takes precedence over since. Refresh state on resync.")
+            operation["responses"]["200"] = {"description": "snapshot, update and resync events",
+                "content": {"text/event-stream": {"schema": {"type": "string"}}}}
+            operation["responses"]["429"] = {"description": "Stream limit reached", **_openapi_json(error)}
         if method == "POST":
             operation["parameters"] = [{"$ref": "#/components/parameters/Origin"},
                                        {"$ref": "#/components/parameters/Csrf"}]
@@ -347,6 +359,10 @@ class Server(ThreadingHTTPServer):
         self.token = secrets.token_urlsafe(32)
         self.csrf = secrets.token_urlsafe(32)
         self._connection_gate = threading.BoundedSemaphore(self.max_connections)
+        self.desktop_root = Path(__file__).resolve().parents[1] / "desktop" / "ui" / "dist"
+        self._request_slot = threading.local()
+        self._stream_gate = threading.BoundedSemaphore(8)
+        self._streams_closed = threading.Event()
         self._session_lock = threading.RLock()
         self._diagnostic_snapshots = {}
         self._storage_usage_gate = threading.Lock()
@@ -383,10 +399,15 @@ class Server(ThreadingHTTPServer):
             raise
 
     def process_request_thread(self, request, client_address):
+        self._request_slot.gate = self._connection_gate
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self._connection_gate.release()
+            self._request_slot.gate.release()
+
+    def server_close(self):
+        self._streams_closed.set()
+        super().server_close()
 
     def cookie_header(self, host):
         return (self.cookie + "=" + self.token + "; Path=/; HttpOnly; SameSite=Strict" +
@@ -739,6 +760,105 @@ class Handler(BaseHTTPRequestHandler):
         self._authenticated_token = token
         return True
 
+    def desktop_asset(self, path):
+        root = self.server.desktop_root
+        try:
+            if not (root / "index.html").is_file() or root.is_symlink():
+                raise ValueError
+            if path == "/desktop":
+                return self.redirect("/desktop/")
+            relative = unquote(path[len("/desktop/"):], errors="strict") or "index.html"
+            parts = relative.split("/")
+            if any(not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", part) for part in parts):
+                raise ValueError
+            asset = root.joinpath(*parts).resolve(strict=True)
+            if not asset.is_relative_to(root.resolve(strict=True)) or not asset.is_file():
+                raise ValueError
+            data = asset.read_bytes()
+        except (OSError, RuntimeError, ValueError):
+            return self.respond({"error": "Not found"}, 404)
+        mime = mimetypes.guess_type(asset.name)[0] or "application/octet-stream"
+        self.respond(data, content_type=mime)
+
+    def event_stream(self, params):
+        server = self.server
+        origin = self.headers.get("Origin")
+        if origin is not None and origin not in (server.origin, server.local_origin):
+            return self.respond({"error": "Invalid origin"}, 403)
+        project = params.get("project", [""])[0]
+        resume = self.headers.get("Last-Event-ID") or params.get("since", [None])[0]
+        epoch = params.get("runtime_epoch", [None])[0]
+        if (project and not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", project)) or (
+                resume is not None and (not re.fullmatch("[0-9]{1,19}", resume) or int(resume) >= 2**63)):
+            raise RequestError("Invalid stream cursor or project")
+        if self.command == "HEAD":
+            return self.respond(b"", content_type="text/event-stream")
+        if not server._stream_gate.acquire(blocking=False):
+            return self.respond({"error": "Too many streams"}, 429, headers={"Retry-After": "3"})
+        # Transfer ownership only after authentication and stream admission.
+        # The request thread releases its current semaphore on every exit path.
+        server._request_slot.gate = server._stream_gate
+        server._connection_gate.release()
+        # A closing stream must not wait for a request-log write lock.
+        self._request_log_skipped = True
+        store = server.runtime.store
+        bounds = store.event_bounds()
+        cursor = int(resume) if resume is not None else bounds["latest"]
+        current = store.runtime_epoch
+        self.close_connection = True
+        self._response_status, self._response_error_code = 200, ""
+
+        def send(event, data, seq=None):
+            prefix = f"id: {seq}\n" if seq is not None else ""
+            self.wfile.write((prefix + "event: " + event + "\ndata: " + json.dumps(data) + "\n\n").encode())
+            self.wfile.flush()
+
+        def snapshot():
+            return {"project": project, "runtime_epoch": store.runtime_epoch, "latest_seq": bounds["latest"]}
+
+        try:
+            _start_response(self, 200, {"X-Accel-Buffering": "no", "Connection": "close"},
+                            "text/event-stream; charset=utf-8")
+            send("snapshot", snapshot())
+            heartbeat = time.monotonic() + STREAM_HEARTBEAT
+            while not server._streams_closed.is_set() and self._authenticated_token == server.token:
+                oldest = bounds["oldest"] or bounds["latest"] + 1
+                if (epoch is not None and epoch != current or store.runtime_epoch != current
+                        or cursor > bounds["latest"] or cursor < oldest - 1):
+                    current = store.runtime_epoch
+                    epoch = current
+                    cursor = bounds["latest"]
+                    send("resync", snapshot(), cursor)
+                rows = store.events_since(cursor, project) if bounds["latest"] > cursor else []
+                # Only state invalidations are replaceable. Keep every tool
+                # boundary, and emit the surviving seqs in ascending order.
+                pending = {}
+                for row in rows:
+                    key = (row["kind"], row.get("run"), row.get("stage"), row.get("status"))
+                    if row["kind"] == "native_tool":
+                        key = row["seq"]
+                    pending[key] = row
+                for row in sorted(pending.values(), key=lambda item: item["seq"]):
+                    if self._authenticated_token != server.token:
+                        return
+                    cursor = row["seq"]
+                    send("update", {**row, "runtime_epoch": current, "project": project}, cursor)
+                if len(rows) < 128:
+                    # Do not repeatedly scan other projects while this one is idle.
+                    cursor = max(cursor, bounds["latest"])
+                now = time.monotonic()
+                if now >= heartbeat:
+                    self.wfile.write(b": heartbeat\n\n")
+                    self.wfile.flush()
+                    heartbeat = now + STREAM_HEARTBEAT
+                # EOF is readable even when there are no events to write.
+                if select.select([self.connection], [], [], 0 if len(rows) == 128 else .1)[0]:
+                    return
+                bounds = store.event_bounds()
+        except (OSError, sqlite3.Error, ValueError):
+            # Headers already went out. Let clients recover via Last-Event-ID.
+            return
+
     def _dispatch_GET(self):
         self._request_id = secrets.token_hex(8)
         self._request_log_skipped = False
@@ -794,20 +914,21 @@ class Handler(BaseHTTPRequestHandler):
             name = "install.html" if parsed.path == "/install" else parsed.path[1:]
             self.respond(self.server.assets[name], content_type=mimetypes.guess_type(name)[0] or "application/octet-stream")
             return
-        if parsed.path == "/" and "token" in params:
+        if parsed.path in ("/", "/desktop", "/desktop/") and "token" in params:
             valid = self.headers.get("Host") in self.server.allowed_hosts and self._token_matches(params["token"][0], self.server.token)
             if not valid:
                 # 旧启动地址携带的 token 可能已轮换；已持有有效会话时仍直接回到控制台。
                 if not self.authenticated():
                     return
-            headers = {"Location": "/"}
+            target = "/" if parsed.path == "/" else "/desktop/"
+            headers = {"Location": target}
             if valid:
                 headers["Set-Cookie"] = self.server.cookie_header(self.headers.get("Host"))
             # 登录跳转也要走统一响应路径：带请求标识，并进入 request_log。
             # 先记录再发送，避免浏览器已跳转而日志行尚未落库的竞态。
             self._response_status, self._response_error_code = 303, ""
             self._record_get(request_id, started)
-            self.redirect("/", headers=headers)
+            self.redirect(target, headers=headers)
             return
         if not self.authenticated():
             return
@@ -844,6 +965,11 @@ class Handler(BaseHTTPRequestHandler):
             elif parsed.path == "/api/usage":
                 from .usage_report import report
                 self.respond(report(store, params))
+            elif parsed.path == "/api/events/stream":
+                self.event_stream(params)
+            elif parsed.path == "/api/models/discover":
+                self._request_log_skipped = True
+                self.respond(model_center.discover(store, runtime.config(), force=params.get("force") == ["1"]))
             elif parsed.path == "/api/events":
                 try:
                     before = int(params.get("before", [str(2**63 - 1)])[0])
@@ -1320,8 +1446,11 @@ class Handler(BaseHTTPRequestHandler):
                     store.setting("feedback-polled:" + run["id"]) if run["result"].get("merged_sha") else None)
                 run["risk_review_evidence_requests"] = risk_review_evidence_requests(run["result"].get("risk_review"))
                 run["config"] = decode_object(run["config"])
+                if params.get("tools") == ["1"]:
+                    run.update(store.tool_history(run["id"]), observed_at=time.time())
                 run["stages"] = store.query("SELECT stage,created,data FROM stages WHERE run=? ORDER BY created", (run["id"],))
-                run["phases"] = store.query("SELECT phase,started,ended FROM phase_times WHERE run=? ORDER BY id", (run["id"],))
+                phase_fields = "phase,started,ended,duration" if params.get("tools") == ["1"] else "phase,started,ended"
+                run["phases"] = store.query("SELECT " + phase_fields + " FROM phase_times WHERE run=? ORDER BY id", (run["id"],))
                 from .task_feedback import summary as task_evidence_summary
                 run["evidence_summary"] = task_evidence_summary(store, run["id"])
                 for stage in run["stages"]:
@@ -1374,6 +1503,8 @@ class Handler(BaseHTTPRequestHandler):
                     elif current and line.startswith("-") and not line.startswith("---"):
                         current["deletions"] += 1
                 self.respond([{**item, "path": item["path"] or "unknown"} for item in files])
+            elif parsed.path == "/desktop" or parsed.path.startswith("/desktop/"):
+                self.desktop_asset(parsed.path)
             elif parsed.path in ["/", "/index.html", "/app.js", "/experience.js", "/native-update.js", "/batch.js", "/model-center.js", "/auth.js", "/desktop.js", "/usage.js", "/i18n.js", "/lang-bootstrap.js", "/style.css", "/model-center.css", "/workspace.css",
                                  "/observatory.css", "/visualizations.js", "/observatory.js", "/favicon.svg"]:
                 name = "index.html" if parsed.path == "/" else parsed.path[1:]
@@ -1525,6 +1656,20 @@ class Handler(BaseHTTPRequestHandler):
                         self.respond({"error": "Not found"}, 404)
                         return
                 self.respond(result)
+                return
+            if path == "/api/models/preset/preview":
+                self._request_log_skipped = True
+                project = body.get("project") or None
+                if project is not None and not isinstance(project, str):
+                    raise RequestError("Invalid project")
+                with runtime.store.snapshot():
+                    result = model_center.preview(runtime.store, runtime.config(project), body)
+                self.respond(result)
+                return
+            if path == "/api/projects/preview":
+                if not isinstance(body.get("path"), str) or not body["path"].strip():
+                    raise RequestError("Invalid project path")
+                self.respond(runtime.preview_project(body["path"]))
                 return
             if path.startswith("/api/model-center/"):
                 center = runtime.model_center

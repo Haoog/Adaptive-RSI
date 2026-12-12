@@ -64,6 +64,8 @@ flowchart LR
 
 从 [GitHub 最新正式版](https://github.com/Haoog/Adaptive-RSI/releases/latest) 下载与你的平台匹配的桌面安装包，打开应用。桌面版支持的系统和安装方式见[桌面版说明](DESKTOP.md)。也可以[从源码启动](#从源码启动)，再使用下面的控制台步骤。
 
+[刻度桌面预览](DESKTOP.md#刻度桌面预览)支持只读发现模型、三档路由预设、暂停接入 Git 项目和实时执行带。源码构建后可在同一已登录的服务下打开 `/desktop/`。
+
 ### 跑出第一个候选
 
 下面以一个本地 Python 小仓库为例。[准备练习仓库](EXPERIENCE.md#准备首跑练习仓库)后，在同一台运行机器上操作。
