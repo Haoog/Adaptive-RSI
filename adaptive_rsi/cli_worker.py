@@ -9,7 +9,7 @@ import threading
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
-from .engine_adapters import engine_for
+from .engine_adapters import EngineError, WRITE_ROLES, engine_for
 from .process import Sandbox, docker_mount, run_process
 
 
@@ -78,14 +78,65 @@ def sync_codex_oauth(home, original):
     source.chmod(0o600)
 
 
+_WRITE_ADMISSION = object()
+
+
+def print_binary(store, adapter, role, workspace, run, config, route, cancel, protected, required):
+    """Check write capabilities using a credential-free read-only worker before reservation."""
+    from .gitops import isolated_workspace
+    from .graph_engine import ExecutionGraph
+    from .model_center import _cli_path
+    from .process import Cancelled
+    adapter.require_role(role, config)
+    if cancel and cancel():
+        raise Cancelled("CLI cancelled")
+    if route.get("effort", "default") != "default":
+        raise EngineError("default_effort_required", adapter.protocol)
+    binary = adapter.binary
+    if platform.system() == "Darwin" and config["sandbox"]["backend"] != "docker":
+        projects = {Path(row["path"]).resolve() for row in store.query("SELECT path FROM projects") if row["path"]}
+        binary = _cli_path(binary, projects | {Path(workspace).resolve()})
+        if not binary:
+            raise EngineError("provider_runtime_missing", adapter.protocol)
+    if role in WRITE_ROLES:
+        ExecutionGraph(store, run).ensure_writable()
+        if not isolated_workspace(store, run, workspace):
+            raise EngineError("write_not_enabled", "Isolated engine snapshot required")
+        with cli_home(workspace) as home:
+            # Load no project extensions even for the credential-free capability probe.
+            flags = [flag for flag in required if flag.startswith("--no-")] if adapter.protocol == "pi" else []
+            probe = run_cli([binary, "--help", *flags], workspace, home, config, cancel=cancel, protected=protected,
+                            read_only=True, state=store.root, timeout=10, protocol=adapter.protocol)
+        import re
+        flags = set(re.findall(r"--[a-zA-Z-]+", probe.get("stdout", "")))
+        if probe.get("exit_code") != 0 or probe.get("error") or not set(required) <= flags:
+            raise EngineError("write_not_enabled", "CLI tool restrictions unavailable")
+    return binary
+
+
+def run_print(store, run, role, argv, workspace, home, config, **kwargs):
+    from .gitops import isolated_workspace
+    from .graph_engine import ExecutionGraph
+    write = role in WRITE_ROLES
+    if write:
+        ExecutionGraph(store, run).ensure_writable()
+        if not isolated_workspace(store, run, workspace):
+            raise EngineError("write_not_enabled", "Snapshot expired")
+    return run_cli(argv, workspace, home, config, read_only=not write,
+                   admission=_WRITE_ADMISSION if write else None, state=store.root, **kwargs)
+
+
 def run_cli(argv, workspace, home, config, cancel=None, protected=(), read_only=False, environment=None, state=None, timeout=0,
-            *, protocol=None, input_data=None):
+            *, protocol=None, input_data=None, admission=None):
     adapter = engine_for(protocol) if protocol else None
     if adapter and (not adapter.binary or adapter.restriction == "read_only" and not read_only):
         raise ValueError("Invalid CLI worker permissions")
+    if adapter and adapter.restriction == "tool_allowlist" and not read_only and (
+            admission is not _WRITE_ADMISSION or "implementation" not in adapter.roles(config)):
+        raise ValueError("Invalid CLI worker permissions")
     stdin = {"input_data": input_data} if input_data is not None else {}
     home = Path(home).resolve()
-    output = home if adapter and adapter.restriction == "read_only" else home.parent
+    output = home if adapter and adapter.restriction in ("read_only", "tool_allowlist") else home.parent
     temporary = home / ".tmp"
     temporary.mkdir(mode=0o700, exist_ok=True)
     try:
@@ -101,9 +152,17 @@ def run_cli(argv, workspace, home, config, cancel=None, protected=(), read_only=
            "XDG_CACHE_HOME": str(home / ".cache"), "XDG_STATE_HOME": str(home / ".local/state"),
            "CODEX_HOME": str(home / ".codex"), "TMPDIR": str(temporary), "NO_COLOR": "1"}
     if platform.system() == "Darwin" and config["sandbox"]["backend"] != "docker":
+        options = {}
+        if protocol == "pi" and Path(argv[0]).suffix in (".js", ".mjs", ".cjs"):
+            from .model_center import _cli_path
+            excluded = {Path(path).resolve() for path in (*protected, workspace, state or home.parent)}
+            node = _cli_path("node", excluded)
+            if not node:
+                raise EngineError("provider_runtime_missing", "Node.js for pi")
+            options["interpreter"] = node
         command = Sandbox(state or home.parent, config).worker(
             argv, workspace, protected=protected, read_only=read_only,
-            output_dir=output)
+            output_dir=output, **options)
         # CLI 数据库和缓存位于独立 HOME，源文件仍遵守只读角色限制。
         return run_process(command, workspace, timeout=timeout, cancel=cancel,
                            output_mb=config["limits"]["max_output_mb"], env=env, **stdin)

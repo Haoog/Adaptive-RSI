@@ -1440,6 +1440,8 @@ class Handler(BaseHTTPRequestHandler):
                 from .review import risk_review_evidence_requests
                 project_exists = store.one('SELECT 1 FROM projects WHERE id=?', (run['project'],))
                 config = runtime.config(run['project'] if project_exists else None)
+                from .graph_engine import summary as graph_summary
+                run.update(graph_summary(store, run["id"]))
                 run["delivery_record"] = delivery_details(store, run, config)
                 run["result"] = decode_evidence(run["result"])
                 run["delivery_observation"] = delivery_window(run["result"], config, time.time(),

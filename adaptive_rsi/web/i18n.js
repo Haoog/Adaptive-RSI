@@ -1,6 +1,7 @@
 'use strict';
 // 界面文案独立于任务内容；切换语言不会改写用户数据和运行证据。
 const english = {
+  "pi 会话": "pi session",
   "Claude Code 会话": "Claude Code session",
   "Claude Code 仅支持只读角色，请为代码实现选择其他引擎。": "Claude Code supports read-only roles. Choose another engine for implementation.",
   "谱系底片": "Lineage film",
@@ -63,6 +64,8 @@ const english = {
   "供应商暂停或冷却中": "Provider paused or cooling down",
   "缺少凭据": "Missing credentials",
   "仅限只读角色": "Read-only roles only",
+  "隔离快照内受控写入": "Controlled writes in isolated snapshots",
+  "使用独立的 PI_ANTHROPIC_API_KEY，按 CLI 会话记录。": "Uses PI_ANTHROPIC_API_KEY, tracked per CLI session.",
   "使用独立的 CLAUDE_CODE_OAUTH_TOKEN，按 CLI 会话记录。": "Uses CLAUDE_CODE_OAUTH_TOKEN, tracked per CLI session.",
   "Anthropic HTTP 使用 API 密钥，按请求记录。": "Anthropic HTTP uses an API key, tracked per request.",
   "调用数": "Calls",

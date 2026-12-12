@@ -1,55 +1,47 @@
-"""Claude Code print-mode worker. No host profile, HTTP key, or write tools."""
+"""Claude Code print-mode worker. No host profile or HTTP key."""
 import json
 import os
-from pathlib import Path
-import platform
 import time
 
 from .agent import SCHEMAS, validate_output
-from .cli_worker import cli_home, run_cli
-from .engine_adapters import CLAUDE_TOKEN, EngineError, engine_for
-from .process import Cancelled, capture_cancel
+from .cli_worker import cli_home, print_binary, run_print
+from .engine_adapters import CLAUDE_TOKEN, WRITE_ROLES, engine_for
+from .process import capture_cancel
 from .provider_health import ModelFailure, cli_failure
 from .usage import native_usage
 
 
 ALIASES = {"planner": "planning", "reviewer": "review", "risk_review": "review",
-           "analyzer": "analysis", "discovery": "analysis"}
+           "implementer": "implementation", "analyzer": "analysis", "discovery": "analysis"}
 
 
 def invoke(store, role, prompt, workspace, project, run, config, route, cancel, protected):
-    from .model_center import _cli_path
     adapter = engine_for("claude_code")
-    adapter.require_role(role)
-    if cancel and cancel():
-        raise Cancelled("Claude Code cancelled")
-    if route.get("effort", "default") != "default":
-        raise EngineError("default_effort_required", adapter.protocol)
+    write = role in WRITE_ROLES
+    binary = print_binary(store, adapter, role, workspace, run, config, route, cancel, protected,
+                          ("--tools", "--allowedTools", "--disallowedTools", "--permission-mode", "--strict-mcp-config"))
     token = os.environ.get(CLAUDE_TOKEN)
     if not token:
         raise ModelFailure("Missing " + CLAUDE_TOKEN, "auth")
-    binary = adapter.binary
-    if platform.system() == "Darwin" and config["sandbox"]["backend"] != "docker":
-        projects = {Path(row["path"]).resolve() for row in store.query("SELECT path FROM projects") if row["path"]}
-        binary = _cli_path(binary, projects | {Path(workspace).resolve()})
-        if not binary:
-            raise EngineError("provider_runtime_missing", "Claude Code CLI")
+    tools = "Read,Glob,Grep,Edit,Write" if write else "Read,Glob,Grep"
     schema = SCHEMAS[ALIASES.get(role, role)]
-    argv = [binary, "-p", "--output-format", "json", "--permission-mode", "plan",
+    argv = [binary, "-p", "--output-format", "json", "--permission-mode", "acceptEdits" if write else "plan",
             "--model", route["model"], "--no-session-persistence", "--strict-mcp-config",
             "--setting-sources", "user", "--settings", '{"disableAllHooks":true}',
-            "--disable-slash-commands", "--tools", "Read,Glob,Grep", "--allowedTools", "Read,Glob,Grep",
+            "--disable-slash-commands", "--tools", tools, "--allowedTools", tools,
+            "--disallowedTools", "Bash,Agent,mcp__*",
             "--json-schema", json.dumps(schema, separators=(",", ":"))]
     call = store.reserve_call(project, run, role, route, config)
     started = time.monotonic()
     try:
-        store.event("model", role + ": claude_code / " + route["model"], project, run)
+        store.event("model", role + ": claude_code / " + route["model"], project, run,
+                    {"event_granularity": adapter.events})
         with cli_home(workspace) as home:
             result, cancelled = capture_cancel(
-                run_cli, argv, workspace, home, config, cancel=cancel, protected=protected, read_only=True,
+                run_print, store, run, role, argv, workspace, home, config, cancel=cancel, protected=protected,
                 environment={CLAUDE_TOKEN: token, "CLAUDE_CONFIG_DIR": str(home / ".claude"),
                              "DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"},
-                state=store.root, timeout=config["deadlines"]["model_seconds"] or 3600,
+                timeout=config["deadlines"]["model_seconds"] or 3600,
                 protocol=adapter.protocol, input_data=prompt.encode("utf-8"))
         # Never persist raw CLI output or pass model text into provider diagnostics.
         for field in ("stdout", "stderr"):
@@ -77,6 +69,8 @@ def invoke(store, role, prompt, workspace, project, run, config, route, cancel, 
         except (ValueError, TypeError, KeyError, RuntimeError):
             raise ModelFailure("Claude Code returned invalid structured output", "tool_format") from None
         return data
-    except Exception:
+    except Exception as exc:
+        if write:
+            exc.fallback_allowed = False
         store.execute("UPDATE calls SET state='failed',seconds=? WHERE id=?", (time.monotonic() - started, call))
         raise

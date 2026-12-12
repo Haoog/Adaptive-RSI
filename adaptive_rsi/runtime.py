@@ -1053,7 +1053,9 @@ class Runtime(Maintenance):
                 result = {}
             if not isinstance(result, dict):
                 result = {}
-            if result.get("human_takeover"):
+            from .graph_engine import ExecutionGraph
+            graph = ExecutionGraph(self.store, run_id, original["project"])
+            if result.get("human_takeover") or not graph.can_write(db, authorizing_delivery=True):
                 raise ValueError("External changes require a new verified candidate")
             if result.get("evaluation", {}).get("decision") != "pass" or result.get("review", {}).get("decision") != "pass":
                 raise ValueError("Independent gates have not passed")
@@ -1098,6 +1100,7 @@ class Runtime(Maintenance):
                     db.execute("INSERT INTO events(project,run,kind,message,data,created) VALUES (?,?,?,?,?,?)",
                                (original["project"], run_id, "delivery_policy_grant", "Project policy authorized candidate",
                                 encode(receipt), now))
+            graph.authorized(db, bound, task, automatic)
             if not automatic:
                 publication = db.execute("SELECT state FROM tasks WHERE id=?", (task,)).fetchone()
                 # Only a per-candidate user decision contributes a positive observation.
@@ -1159,6 +1162,8 @@ class Runtime(Maintenance):
                     self.store.execute("UPDATE projects SET paused=1")
                 self.updates.restore_startup()
                 self.store.recover()
+                from .gitops import WorktreeLease
+                WorktreeLease.recover(self.store)
                 # 旧版本没有待办索引；一次性为历史 pending 记录补索引，之后每轮只按索引领取。
                 self._index_postprocess_pending()
                 self.store.execute("DELETE FROM settings WHERE key IN "
@@ -2393,7 +2398,8 @@ class Runtime(Maintenance):
         if self._deadline_expired(run):
             return True
         row = self.store.one("SELECT t.state,p.paused,EXISTS(SELECT 1 FROM settings s "
-                             "WHERE s.key='run-stop:' || r.id) AS stop_requested "
+                             "WHERE s.key='run-stop:' || r.id) OR EXISTS(SELECT 1 FROM graph_interrupts i "
+                             "WHERE i.run=r.id AND i.status='takeover') AS stop_requested "
                              "FROM runs r JOIN tasks t ON r.task=t.id "
                              "JOIN projects p ON p.id=r.project WHERE r.id=?", (run["id"],))
         return self.stop.is_set() or not row or row["paused"] or row["stop_requested"] or row["state"] == "cancelled"
@@ -2709,6 +2715,9 @@ class Runtime(Maintenance):
                                     "; publishing stopped")
                 from .delivery import StaleCandidate, pr_versions
                 from .delivery_approval import setting
+                from .graph_engine import ExecutionGraph
+                graph = ExecutionGraph(self.store, original["id"], project["id"])
+                graph.ensure_writable()
                 try:
                     url = self.publish(project, source_task, original, candidate, config)
                 except StaleCandidate as exc:
@@ -2750,6 +2759,7 @@ class Runtime(Maintenance):
                     if state == "superseded":
                         outcome.update(replanned=True, close_pending=True)
                     db.execute("UPDATE runs SET state=?,result=? WHERE id=?", (state, encode(outcome), original["id"]))
+                    graph.observe("delivery_receipt", original["base"], [url, policy], db=db)
                     if state == "pr_open":
                         db.execute("UPDATE tasks SET state='pr_open',updated=? WHERE id=? "
                                    "AND state='awaiting_approval'", (time.time(), original["task"]))

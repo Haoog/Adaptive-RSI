@@ -21,6 +21,7 @@ REVIEW_AREAS = ["correctness", "security", "maintainability", "architecture", "t
 VERDICT = {"type": "string", "enum": ["pass", "fail", "insufficient_evidence"]}
 SCHEMAS = {
     "probe": object_schema({"summary": TEXT}),
+    "delegation": object_schema({"conclusion": TEXT, "evidence_refs": STRINGS, "uncertainties": STRINGS}),
     "analysis": object_schema({"findings": {"type": "array", "items": object_schema({
         "title": TEXT, "body": TEXT, "path": TEXT, "quote": TEXT,
         "acceptance": STRINGS, "priority": {"type": "integer"}})}}),
@@ -244,7 +245,7 @@ def model_capabilities(model, protocol="", override=None):
         result.update(max_output_tokens=min(result["max_output_tokens"], 32768),
                       efforts=["default", "low", "medium", "high", "xhigh", "max"],
                       source="inferred_family", confidence="heuristic", evidence="heuristic")
-    if protocol == "claude_code":
+    if protocol in ("claude_code", "pi"):
         result["efforts"] = ["default"]
     if override is not None:
         limits = normalize_capability_override(override)
@@ -365,6 +366,21 @@ class CodexAgent:
     def __init__(self, store):
         self.store = store
 
+    def delegation_runner(self, project, run, config, budget, cancel=None):
+        """Each child gets one request, a fresh empty sandbox and a projected evidence packet."""
+        import tempfile
+        from .delegation import DelegationRunner
+        def transport(role, snapshot, capabilities, limit, cancelled):
+            route = config["models"]["review" if role == "reviewer" else "analysis"]
+            child = {**config, "models": {"delegation": {**route, "fallback": None}}}
+            prompt = ("Act as a read-only " + role + ". Use only this frozen evidence. "
+                      "Report conclusion, evidence_refs and uncertainties.\n" + json.dumps(snapshot))
+            protected = [p["path"] for p in self.store.query("SELECT path FROM projects WHERE path IS NOT NULL")]
+            with tempfile.TemporaryDirectory(dir=self.store.root) as workspace:
+                response = self.invoke("delegation", prompt, workspace, project, run, child, cancelled, protected)
+            return {**response, "usage": 1}
+        return DelegationRunner(run, budget, transport, cancel)
+
     @staticmethod
     def available(provider):
         return engine_for(provider.get("protocol", "codex")).available()
@@ -382,9 +398,12 @@ class CodexAgent:
         for route in routes:
             provider = providers.get(route.get("provider", "openai"))
             if provider:
-                engine_for(provider.get("protocol", "codex")).require_role(role)
+                engine_for(provider.get("protocol", "codex")).require_role(role, config)
+        if role in ("implementation", "implementer") and hasattr(self.store, "connect"):
+            from .graph_engine import ExecutionGraph
+            ExecutionGraph(self.store, run, project).ensure_writable()
         workspace_before = (workspace_signature(workspace, config["limits"]["max_output_mb"] * 1024 * 1024)
-                            if role == "implementation" and len(routes) > 1 else None)
+                            if role in ("implementation", "implementer") and len(routes) > 1 else None)
         primary_failure = None
         for index, route in enumerate(routes):
             provider_id = route.get("provider", "openai")
@@ -448,7 +467,7 @@ class CodexAgent:
         if not provider:
             raise EngineError("unknown_provider", str(route.get("provider")))
         adapter = engine_for(provider.get("protocol", "codex"))
-        adapter.require_role(role)
+        adapter.require_role(role, config)
         return adapter.invoke(self, role, prompt, workspace, project, run, config, route, provider, cancel, protected)
 
     def _invoke_codex(self, role, prompt, workspace, project, run, config, route, provider, cancel, protected):
@@ -484,7 +503,7 @@ class CodexAgent:
             mode = "workspace-write" if role == "implementation" else "read-only"
             argv = [binary, "-a", "never", "exec", "--ignore-user-config", "--ignore-rules",
                     "--ephemeral", "--model", route["model"]] + provider_args
-            if role == "probe":
+            if role in ("probe", "delegation"):
                 argv += ["--skip-git-repo-check"]
             if secret:
                 argv += ["-c", 'shell_environment_policy.exclude=["RSI_PROVIDER_API_KEY"]']

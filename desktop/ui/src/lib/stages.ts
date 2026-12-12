@@ -132,7 +132,7 @@ export function metrics(row: Totals) {
 }
 export function locked(source: Source, role: Role, engine?: Engine): ''|'readOnly'|'noCredential'|'cooldown'|'disabled' {
   if (source.capabilities?.allowed_roles && !source.capabilities.allowed_roles.includes(role)) return 'readOnly'
-  if (source.provider === 'claude_code' && role === 'implementation') return 'readOnly'
+  if (['claude_code','pi'].includes(source.provider || '') && !source.capabilities?.allowed_roles && role === 'implementation') return 'readOnly'
   if (engine?.credential_status === 'missing') return 'noCredential'
   if (engine?.health?.paused || (engine?.health?.retry_at ?? 0) > Date.now()/1000) return 'cooldown'
   if (!source.execution_ready) return 'disabled'

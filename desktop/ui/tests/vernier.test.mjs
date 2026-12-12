@@ -176,6 +176,10 @@ test('route metrics distinguish missing prices from a known zero and reject writ
   const cli = {provider:'claude_code',execution_ready:true,capabilities:{allowed_roles:['planning']}}
   assert.equal(locked(cli,'implementation'),'readOnly')
   assert.equal(locked(cli,'planning'),'')
+  for (const provider of ['pi','claude_code']) {
+    assert.equal(locked({...cli,provider},'implementation'),'readOnly')
+    assert.equal(locked({...cli,provider,capabilities:{allowed_roles:['implementation']}},'implementation'),'')
+  }
   assert.equal(locked(cli,'planning',{health:{paused:true}}),'cooldown')
 })
 

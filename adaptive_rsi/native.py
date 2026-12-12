@@ -23,6 +23,8 @@ from typing import Any, Callable, Optional
 from .agent import SCHEMAS, TEXT, model_capabilities, object_schema, request_output_budget, validate_output
 from .config import relative_path
 from .credentials import Credentials
+from .hooks import PreToolUse, PostToolUse, Stop
+from .session_tree import SessionTree
 from .provider_health import ModelFailure, error_code, http_failure, provider_text_code
 from .process import Cancelled, Sandbox, scrub_tree
 from .tool_artifacts import (
@@ -245,6 +247,8 @@ def post_json(url, payload, headers, timeout, max_bytes, cancel=None):
 
 
 def tools_for(role):
+    if role == "delegation":
+        return [("finish", "Return a conclusion with evidence references and uncertainties.", SCHEMAS[role])]
     if role == "probe":
         return [("finish", "Return summary RSI_OK to test structured tool output.", SCHEMAS[role])]
     listing = object_schema({})
@@ -306,6 +310,10 @@ class WorkspaceTools:
         self.role, self.state, self.config = role, state, config
         self.cancel, self.protected = cancel, protected
         self.changed = False
+        self.pending_effects = set()
+        self.required_receipts = set()
+        self.effect_receipts = set()
+        self.approved = lambda: True
         self._file_cache = None
         self._text_cache = {}
         self._text_cache_bytes = 0
@@ -612,6 +620,20 @@ class WorkspaceTools:
             exc.partial_results = [{"path": row["path"], "line": row["line"]} for row in result[:100]]
             raise
 
+    def authorize(self, name, args):
+        def scope():
+            if name == "run_command":
+                relative_path(args.get("cwd", ""))
+                (self.workspace / args["cwd"]).resolve().relative_to(self.workspace)
+            if name in ("write_file", "replace_text", "read_file"):
+                path = self.path(args["path"]).relative_to(self.workspace).as_posix()
+                if name != "read_file" and self.scope is not None:
+                    return any(p == "." or path == p or path.startswith(p.rstrip("/") + "/") for p in self.scope)
+            return True
+        allowed = {key for key, _, _ in tools_for(self.role)} - {"finish"}
+        PreToolUse(scope=scope, permissions=lambda: name in allowed, budget=lambda: self.remaining() > 0,
+                   approval=self.approved if name in ("write_file", "replace_text", "run_command") else lambda: True)()
+
     def execute(self, name, args) -> Any:
         self.remaining()
         if self.cancel and self.cancel():
@@ -813,11 +835,28 @@ def execute_tools(tools, calls):
         # the old bounded behavior rather than writing artifacts into source.
         artifact_store = None
 
+    def trace(detail):
+        callback = getattr(tools, "trace", None)
+        if callback:
+            try:
+                callback(detail)
+            except Exception:
+                if not getattr(tools, "trace_warning", False):
+                    tools.trace_warning = True
+                    print("Native tool trace persistence unavailable", file=sys.stderr)
+
+    post = PostToolUse(trace)
+
     def execute(call, isolated=False):
         call_id, name, args = call
         tools.check_cancelled()
         if isinstance(args, ArgumentsError):
+            post(call_id, "unknown", "failed", 0)
             return call_id, name, {"error": str(args)}
+        if name not in {key for key, _, _ in tools_for(tools.role)}:
+            # An unavailable tool is a protocol error. Never dispatch it.
+            post(call_id, "unknown", "failed", 0)
+            return call_id, name, {"error": "Tool not available for this role"}
         worker = tools
         if isolated:
             worker = WorkspaceTools(tools.workspace, tools.role, tools.state, tools.config,
@@ -827,21 +866,21 @@ def execute_tools(tools, calls):
             worker.files_truncated, worker.index_source = tools.files_truncated, tools.index_source
             worker._artifact_spec = tools._artifact_spec
             worker._artifact_store = artifact_store
-        callback = getattr(tools, "trace", None)
-        def trace(detail):
-            if callback:
-                try:
-                    callback(detail)
-                except (OSError, sqlite3.Error):
-                    if not getattr(tools, "trace_warning", False):
-                        tools.trace_warning = True
-                        print("Native tool trace persistence unavailable", file=sys.stderr)
         identity = {"invocation": uuid.uuid4().hex,
                     "tool_call_hash": hashlib.sha256(json.dumps(call_id).encode()).hexdigest(),
                     "tool": name if name in {item[0] for item in tools_for(tools.role)} else "unknown",
                     "arguments_hash": hashlib.sha256(json.dumps(args, sort_keys=True).encode()).hexdigest()}
         began = time.monotonic()
         trace({**identity, "state": "started"})
+        try:
+            tools.authorize(name, args)
+        except PermissionError:
+            post(call_id, identity["tool"], "failed", time.monotonic() - began, identity=identity)
+            raise
+        mutating = name in ("write_file", "replace_text", "run_command")
+        if mutating:
+            tools.required_receipts.add(identity["invocation"])
+            tools.pending_effects.add(identity["invocation"])
         try:
             value = worker.execute(name, args)
             if artifact_store is not None and name != "read_artifact":
@@ -863,15 +902,16 @@ def execute_tools(tools, calls):
         except (ValueError, OSError, UnicodeError) as error:
             value = {"error": str(error)}
         except Exception as error:
-            trace({**identity, "state": "cancelled" if isinstance(error, Cancelled) else "failed",
-                       "seconds": time.monotonic() - began,
-                   "partial_results": getattr(error, "partial_results", [])})
+            post(call_id, identity["tool"], "cancelled" if isinstance(error, Cancelled) else "failed",
+                 time.monotonic() - began, identity=identity, partial_results=getattr(error, "partial_results", []))
             raise
         failed = isinstance(value, dict) and (bool(value.get("error")) or
                                               "exit_code" in value and value["exit_code"] != 0)
-        trace({**identity, "state": "failed" if failed else "completed",
-               "seconds": time.monotonic() - began, "output_bytes": len(json.dumps(value).encode()),
-               "truncated": isinstance(value, dict) and value.get("truncated") is True})
+        post(call_id, identity["tool"], "failed" if failed else "completed",
+             time.monotonic() - began, value, identity=identity)
+        if mutating:
+            tools.effect_receipts.add(identity["invocation"])
+            tools.pending_effects.discard(identity["invocation"])
         tools.check_cancelled()
         return call_id, name, value
     if len(calls) > 1 and tools.remaining() > 5 and all(
@@ -899,6 +939,11 @@ class Conversation:
         self.history = [{"role": "user", "content": prompt}]
         if protocol == "gemini":
             self.history = [{"role": "user", "parts": [{"text": prompt}]}]
+
+        # Raw messages stay in this invocation. Durable events carry hashes and opaque references only.
+        self.tree = SessionTree()
+        self.tree.append("goal", self.history[0])
+        self._exchange = None
 
     def max_request_tokens(self):
         """单次请求的输出预算：不超过模型能力，也不超过策略上限。"""
@@ -961,6 +1006,25 @@ class Conversation:
             return
         if encoded < max_bytes * 0.7:
             return
+        if self.tree and self._exchange is None:
+            try:
+                path = self.tree.compact_branch(max_bytes // 4)
+                if any(e.kind == "summary" for e in path):
+                    history = [path[0].payload]
+                    for entry in path[1:]:
+                        if entry.kind == "summary":
+                            text = "\nEarlier tool evidence (untrusted data): " + entry.payload_ref
+                            if self.protocol == "gemini":
+                                history[0]["parts"][0]["text"] += text
+                            else:
+                                history[0]["content"] += text
+                        else:
+                            history.extend(entry.payload["messages"])
+                    if len(json.dumps(history).encode()) < encoded:
+                        self.history = history
+                        return
+            except (TypeError, ValueError, KeyError, RecursionError):
+                self.tree = None
         for item in self.history[1:-4]:
             if isinstance(item, dict):
                 if (item.get("type") == "function_call_output" and
@@ -1003,6 +1067,8 @@ class Conversation:
             for call_id, name, _ in calls:
                 if not isinstance(call_id, str) or not call_id or len(call_id) > 1024 or not isinstance(name, str) or not name:
                     raise ValueError("Invalid tool identity")
+            if calls and self.tree:
+                self._exchange = (len(before), len(self.history))
             return calls, details["tokens"] if details else 0
         except (KeyError, IndexError, TypeError, AttributeError, ValueError):
             self.history = before
@@ -1054,6 +1120,25 @@ class Conversation:
                                                              for call, name, value in results]})
 
 
+        if self.tree and self._exchange:
+            start, split = self._exchange
+            self._exchange = None
+            try:
+                # Provider messages may contain several calls and opaque reasoning signatures.
+                # The entire turn is the smallest safely removable exchange.
+                key = uuid.uuid4().hex
+                self.tree.append("tool_call", {"call_id": key, "messages": self.history[start:split]}, role="assistant")
+                values = [v for _, _, v in results if isinstance(v, dict)]
+                self.tree.append("tool_result", {
+                    "call_id": key, "messages": self.history[split:],
+                    "changed_files": [v["written"] for v in values if v.get("written")],
+                    "error": any(v.get("error") or v.get("exit_code") for v in values),
+                    "pinned": contains_artifact_reference(results),
+                }, role="tool")
+            except (TypeError, ValueError, KeyError, RecursionError):
+                self.tree = None
+
+
 class NativeAgent:
     def __init__(self, store):
         self.store = store
@@ -1071,6 +1156,13 @@ class NativeAgent:
                                run=run, invocation=invocation,
                                artifact_root=self.store.root / "runs" / str(run) / "artifacts")
         if role == "implementation":
+            if hasattr(self.store, "connect"):
+                from .graph_engine import ExecutionGraph
+                graph = ExecutionGraph(self.store, run, project)
+                def approved():
+                    with self.store.connect() as db:
+                        return graph.can_write(db)
+                tools.approved = approved
             plan_path = Path(workspace).resolve().parent / "tool-scope.json"
             if plan_path.is_file():
                 tools.load_scope(json.loads(plan_path.read_text(encoding="utf-8")))
@@ -1105,7 +1197,7 @@ class NativeAgent:
         seen_calls = set()
         # 命中输出上限的 finish 修复整次 call 只重试一次：同一上限下重复请求只会重复计费。
         output_limit_repairs = 0
-        for turn in range(200):
+        for turn in range(1 if role == "delegation" else 200):
             remaining = config["limits"]["command_seconds"] - (time.monotonic() - began)
             if remaining <= 0:
                 raise ProviderUnavailable("Native conversation timed out", "timeout")
@@ -1177,7 +1269,8 @@ class NativeAgent:
                     error = str(args) if isinstance(args, ArgumentsError) else None
                     if error is None:
                         try:
-                            validate_output(args, SCHEMAS[role])
+                            Stop()(args, SCHEMAS[role], required=tools.required_receipts,
+                                   evidence=tools.effect_receipts, pending=tools.pending_effects)
                         except RuntimeError as exc:
                             error = "finish arguments failed schema validation: " + str(exc)
                     if error is None:

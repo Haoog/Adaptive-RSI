@@ -147,9 +147,11 @@ def inspect(runtime, project, config=None, workspace=None, required=4, run=None)
             return False, detail + " references an unknown provider.", "models", "provider_unknown", {**route_fields, "probe": {"state": "unavailable"}}
         from .engine_adapters import ENGINES
         adapter = ENGINES.get(provider.get("protocol", "codex"))
-        if not adapter or role not in adapter.allowed_roles:
+        if not adapter or role not in adapter.roles(config):
             reason = "write_not_enabled" if adapter else "unsupported_protocol"
             return False, detail + " " + reason, "models", reason, {**route_fields, "probe": {"state": "unavailable"}}
+        if adapter.protocol in ("pi", "claude_code"):
+            route_fields.update(adapter.diagnose(config))
         from .agent import CodexAgent
         available = getattr(runtime.agent, "available", CodexAgent.available)(provider)
         if not available:
@@ -231,11 +233,11 @@ def inspect(runtime, project, config=None, workspace=None, required=4, run=None)
         items.append(item("model", ready, detail, selected[2],
                           reason=selected[3], role=role, provider=selected[4]["provider"], model=selected[4]["model"],
                           effort=selected[4]["effort"], probe=selected[4]["probe"], fallback=route.get("fallback"),
-                          **{key: selected[4][key] for key in ("opencode_version", "compatibility")
+                          **{key: selected[4][key] for key in ("opencode_version", "compatibility", "write_status", "engine_capabilities")
                              if key in selected[4]}))
         model_evidence.append({"role": role, "provider": selected[4]["provider"], "model": selected[4]["model"],
                                "effort": selected[4]["effort"], "configured": ready,
-                               **{key: selected[4][key] for key in ("opencode_version", "compatibility")
+                               **{key: selected[4][key] for key in ("opencode_version", "compatibility", "write_status", "engine_capabilities")
                                   if key in selected[4]},
                                "tool_tested": selected[4]["probe"].get("state") == "pass",
                                "task_verified": task_verified})

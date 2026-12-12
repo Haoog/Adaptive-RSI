@@ -152,13 +152,13 @@ class ShadowTest(Project):
 
     def test_v15_upgrade_is_additive(self):
         state = self.root / "v15"
-        with patch.object(schema_migrations, "SCRIPTS", schema_migrations.SCRIPTS[:-1]):
+        with patch.object(schema_migrations, "SCRIPTS", tuple(s for s in schema_migrations.SCRIPTS if s[0] <= 15)):
             old = Store(state)
             old.execute("INSERT INTO projects VALUES ('p','test','fixture','{}',1,1)")
             old.close()
         current = Store(state)
         self.addCleanup(current.close)
-        self.assertEqual(current.schema_migrations()[-1]["version"], 16)
+        self.assertEqual(current.schema_migrations()[-1]["version"], 17)
         self.assertTrue(current.one("SELECT 1 FROM projects WHERE id='p'"))
         self.assertEqual(current.query("SELECT * FROM shadow_observations"), [])
 

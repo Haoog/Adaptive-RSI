@@ -1277,6 +1277,8 @@ def publish(runtime, project, task, run, workspace, config):
         raise RuntimeError("Publishing source identity does not match the approved run")
 
     def authorize_write():
+        from .graph_engine import ExecutionGraph
+        ExecutionGraph(store, run["id"], project["id"]).ensure_writable()
         live = runtime.config(project["id"])
         job = store.one("SELECT * FROM runs WHERE task=? AND ended IS NULL", (approval["id"],))
         pending = store.one("SELECT * FROM tasks WHERE id=?", (approval["id"],))

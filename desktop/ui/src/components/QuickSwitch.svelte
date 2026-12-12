@@ -1,7 +1,7 @@
 <script lang="ts">
   import { api } from '../lib/api'
   import { errorText, type Words } from '../lib/i18n'
-  import { choices, presets, roles, selection, savePayload, type Discovery, type Preset, type Preview, type Workspace, type Source } from '../lib/models'
+  import { readOnlyEngine, choices, presets, roles, selection, savePayload, type Discovery, type Preset, type Preview, type Workspace, type Source } from '../lib/models'
   import { roleKeys, locked, type Role } from '../lib/stages'
   let { t, discovery, workspace, project, onChange, setup }: { t: Words, discovery: Discovery,
     workspace: Workspace, project: string, onChange: () => Promise<void>, setup: () => void } = $props()
@@ -21,7 +21,7 @@
     role = selectedRole || 'all'
     const route = workspace.config.models.implementation
     const first = sources.find(s => s.provider === (provider || route.provider)) || (provider ? undefined : sources[0])
-    if (first?.provider === 'claude_code' && project && role === 'all') role = 'planning'
+    if (readOnlyEngine(first) && project && role === 'all') role = 'planning'
     engine = first?.id || ''
     model = id || (first?.provider === route.provider ? route.model : first?.models[0] || '')
     shown = true
@@ -35,14 +35,14 @@
     let stale = false
     const timer = setTimeout(async () => {
       try {
-        // The server rejects any preset that would give the CLI a write role.
+        // Read-only backends cannot preview a preset that also assigns implementation.
         // Single-role edits keep the other four routes read from the same revision.
         if (key !== 'all') {
           const state = await api<Workspace>('state?sections=core&project=' + encodeURIComponent(scope))
           const config = state.projects.find(p => p.id === scope)?.config
           if (!config || state.selected_project !== scope) throw Error('runtime_changed')
           if (stale) return
-          const proposal = choice.provider === 'claude_code' ? undefined
+          const proposal = ['claude_code', 'pi'].includes(choice.provider) ? undefined
             : await api<Preview>('models/preset/preview', {project:scope, selection:choice, preset})
           if (proposal?.values.providers) throw Error(t.registerFirst)
           if (proposal && proposal.revision !== state.config_revision) throw Error('config_revision_conflict')
@@ -74,17 +74,19 @@
   <label>{t.engine}<select disabled={busy} value={engine} onchange={e => {
     engine = e.currentTarget.value
     model = sources.find(s => s.id === engine)?.models[0] || ''
-    if (engine === 'claude' && project && (role === 'all' || role === 'implementation')) role = 'planning'
+    if (readOnlyEngine(sources.find(s => s.id === engine)) && project && (role === 'all' || role === 'implementation')) role = 'planning'
   }}>{#each sources as item}<option value={item.id}>{item.label}</option>{/each}</select></label>
   {#if !source}<small>{t.emptyHint}</small>{/if}
-  {#if source?.provider === 'claude_code'}<p>{t.readOnly} · {t.oauth}</p>{/if}
+  {#if source?.provider === 'claude_code' || source?.provider === 'pi'}
+    <p>{#if readOnlyEngine(source)}{t.readOnly} · {/if}{source.provider === 'pi' ? t.piCredential : t.oauth}</p>
+  {/if}
   <label>{t.model}<input disabled={busy} list="model-ids" bind:value={model} maxlength="256" placeholder={t.manual}/></label>
   <datalist id="model-ids">{#each source?.models || [] as id}<option value={id}></option>{/each}</datalist>
   <label>{t.scope}<select disabled={busy} bind:value={role}>
     <option value="all">{t.configScope}</option>
     {#if project}{#each roleKeys as key,i}<option value={key}>{t[roles[i]]} · {t.roleOnly}</option>{/each}{/if}
   </select></label>
-  {#if source?.provider !== 'claude_code'}
+  {#if !readOnlyEngine(source)}
     <div class="segmented">{#each presets as p}
       <button aria-pressed={p === level} disabled={busy} onclick={() => level = p}>{t[p]}</button>
     {/each}</div>

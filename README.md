@@ -6,6 +6,8 @@ Adaptive RSI 是一款独立软件，让 AI 在隔离环境中持续检查、修
 
 Adaptive RSI 会把项目巡检、用户目标和 GitHub Issues 转成经过价值判断的维护任务。修改经过规划、隔离实现、宿主检查和代码评审；高风险与性能任务另做独立验收。只有项目明确授权后，才创建 PR、合并或交付。
 
+Claude Code 和 pi CLI 默认支持只读角色。隔离写入准入与运行检查点见[桌面指南](DESKTOP.md)。
+
 [![最新版本](https://img.shields.io/github/v/release/Haoog/Adaptive-RSI?display_name=tag&label=release)](https://github.com/Haoog/Adaptive-RSI/releases/latest)
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-blue)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)

@@ -268,6 +268,14 @@ def list_models(provider, key=None, config=None):
     return engine_for(provider.get("protocol", "codex")).catalog(provider, key, config)
 
 
+def pi_models(config=None):
+    """Local suggestions only. Discovery must not start pi or read its user profile."""
+    ids = [r["model"] for r in (config or {}).get("models", {}).values() if r.get("provider") == "pi"]
+    ids.extend(["claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"])
+    return {"models": [{"id": name, "name": name, "efforts": ["default"]} for name in dict.fromkeys(ids)],
+            "truncated": False, "source": "configured_and_suggestions"}
+
+
 def opencode_models(config=None):
     from .cli_worker import cli_home, clean_environment, run_cli
     from .config import DEFAULTS

@@ -33,6 +33,11 @@ export function choices(discovery: Discovery, config: Config): Source[] {
   return items.sort((a, b) => Number(b.execution_ready) - Number(a.execution_ready))
 }
 
+export function readOnlyEngine(source?: Source) {
+  return (source?.provider === 'claude_code' || source?.provider === 'pi')
+    && !source.capabilities?.allowed_roles?.includes('implementation')
+}
+
 export function selection(source: Source | undefined, model: string) {
   const id = model.trim()
   if (!source?.provider || !source.execution_ready || !/^[a-zA-Z0-9._/:-]{1,256}$/.test(id)) return null

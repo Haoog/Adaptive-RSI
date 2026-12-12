@@ -241,7 +241,7 @@ class Sandbox:
                 return "docker"
         raise RuntimeError("No working sandbox. Enable Docker or use macOS sandbox-exec.")
 
-    def worker(self, argv, workspace, protected=(), read_only=False, output_dir=None):
+    def worker(self, argv, workspace, protected=(), read_only=False, output_dir=None, interpreter=None):
         if platform.system() != "Darwin" or not shutil.which("sandbox-exec"):
             raise RuntimeError("Use the isolated Docker CLI worker on Linux")
         workspace = Path(workspace).resolve()
@@ -253,6 +253,10 @@ class Sandbox:
             packages = next((p for p in executable.parents if p.name == "node_modules"), executable.parent)
             allowed.append(packages)
         profile = '(version 1)(deny default)(allow process*)(allow sysctl-read)(allow mach-lookup)(allow network*)'
+        if interpreter:
+            # npm-installed CLIs can use a user-local Node outside the package tree.
+            profile += '(allow file-read* (literal %s))' % quote_sb(interpreter)
+            argv = [interpreter, *argv]
         profile += '(allow file-read-metadata)(allow file-read* (literal "/"))'
         # CLI standalone servers redirect child stdio to this device.
         profile += '(allow file-write-data (literal "/dev/null"))'

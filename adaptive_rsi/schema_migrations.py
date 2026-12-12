@@ -15,7 +15,8 @@ SCRIPTS = ((3, "003_seal_bootstrap.sql"), (4, "004_revision_snapshots.sql"),
            (9, "009_open_runs_index.sql"), (10, "010_failure_monitor_outbox.sql"),
            (11, "011_task_recovery.sql"), (12, "012_revision_requests.sql"),
            (13, "013_usage_components.sql"), (14, "014_maintenance_evidence.sql"),
-           (15, "015_knowledge_and_learning.sql"), (16, "016_shadow_observatory.sql"))
+           (15, "015_knowledge_and_learning.sql"), (16, "016_shadow_observatory.sql"),
+           (17, "017_execution_graph.sql"))
 
 # _bootstrap() 的建表 DDL：executescript 会隐式提交，与后续补列/数据迁移事务分离，
 # 进程可能在两者之间中断。提取为常量供 Store 复用，也让回归测试能直接构造
@@ -160,6 +161,16 @@ EVIDENCE = {
     16: ("isolated shadow observations with recent and cohort indexes",
          lambda db, tables, indexes: "shadow_observations" in tables and
          {"shadow_recent", "shadow_cohort"} <= indexes),
+    17: ("execution graph, session and worktree journals with lookup indexes",
+         lambda db, tables, indexes:
+         {"graph_history", "graph_pending", "graph_receipts", "session_branch", "lease_expiry"} <= indexes and
+         all(set(columns.split()) <= set(_columns(db, table)) for table, columns in {
+             "graph_checkpoints": "seq run branch node attempt parent_ids_json input_digest output_ref status version created",
+             "graph_interrupts": "id run project branch node reason options_json digest revision status resolution_json "
+                                 "resolved_by created resolved_at expires head binding",
+             "session_entries": "id run role parent_id branch_id kind payload_ref token_estimate digest created",
+             "worktree_leases": "id baseline path created expires cleanup_json",
+         }.items())),
 }
 
 
@@ -349,6 +360,8 @@ def apply(db):
                     statement = ""
             if statement.strip():
                 raise RuntimeError("Incomplete database migration statement")
+        if version == 17 and not _effect_visible(db, version, _tables(db), _indexes(db)):
+            raise RuntimeError("Incomplete execution graph migration")
         try:
             recorded = db.execute("INSERT OR IGNORE INTO schema_migrations VALUES (?,?,?)",
                                   (version, hashlib.sha256(content).hexdigest(), time.time())).rowcount

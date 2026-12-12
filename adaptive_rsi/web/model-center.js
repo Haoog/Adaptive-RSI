@@ -225,7 +225,7 @@ window.RSIModelCenter = (() => {
       button.setAttribute('aria-pressed',String(provider.id===active));button.setAttribute('aria-label',provider.name);
       const symbol=el('span',provider.name.slice(0,1).toUpperCase(),'mc-provider-symbol'),copy=el('span',undefined,'mc-provider-copy');
       copy.append(el('strong',provider.id==='openai'?t('Codex 登录'):provider.name));
-      copy.append(el('small',provider.protocol==='claude_code'?t('仅限只读角色'):['openai','opencode'].includes(provider.id)?t('本机账户'):provider.credential_status==='missing'?t('待配置凭据'):provider.builtin?t('本地服务'):protocolName(provider.protocol)));
+      copy.append(el('small',['claude_code','pi'].includes(provider.protocol)?t(provider.write_status==='requires_isolated_snapshot_and_tools'?'隔离快照内受控写入':'仅限只读角色'):['openai','opencode'].includes(provider.id)?t('本机账户'):provider.credential_status==='missing'?t('待配置凭据'):provider.builtin?t('本地服务'):protocolName(provider.protocol)));
       button.append(symbol,copy);list.append(button);
     }
   }
@@ -246,7 +246,7 @@ window.RSIModelCenter = (() => {
   function renderProvider(){
     const provider=selected(),catalog=provider.catalog;
     $('mc-provider-name').textContent=provider.id==='openai'?t('Codex 登录'):provider.name;
-    $('mc-provider-address').textContent=provider.protocol==='claude_code'?t('使用独立的 CLAUDE_CODE_OAUTH_TOKEN，按 CLI 会话记录。'):provider.base_url||t(provider.id==='opencode'?'沿用此运行机器的 OpenCode 连接':'沿用本机 Codex 账户');
+    $('mc-provider-address').textContent=provider.protocol==='pi'?t('使用独立的 PI_ANTHROPIC_API_KEY，按 CLI 会话记录。'):provider.protocol==='claude_code'?t('使用独立的 CLAUDE_CODE_OAUTH_TOKEN，按 CLI 会话记录。'):provider.base_url||t(provider.id==='opencode'?'沿用此运行机器的 OpenCode 连接':'沿用本机 Codex 账户');
     const credential={login:'使用 Codex 登录',opencode:'使用 OpenCode 连接',configured:'凭据已配置',stored:'密钥已存入钥匙串',file:'密钥已保存到本机私有文件',missing:'待配置凭据',not_required:'无需密钥'};
     $('mc-credential-status').textContent=t(credential[provider.credential_status]);
     $('mc-catalog-status').textContent=catalog.fetched?t('已获取模型列表'):t('尚未获取模型列表');

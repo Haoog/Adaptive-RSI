@@ -135,7 +135,8 @@ def discover(store, config, *, force=False):
     """Return bounded, read-only observations scoped to this runtime."""
     saved = store.setting("config", {})
     configured = bool(saved.get("models"))
-    key = fingerprint({"models": config["models"], "providers": config["providers"], "configured": configured})
+    key = fingerprint({"models": config["models"], "providers": config["providers"],
+                       "configured": configured, "cli_writes": config.get("cli_writes")})
     with _DISCOVERY_LOCK:
         cached = getattr(store, "_discovery", None)
         if not force and cached and cached[0] == key and time.monotonic() < cached[1]:
@@ -158,7 +159,7 @@ def discover(store, config, *, force=False):
                 continue
             name, provider = adapter.binary, spec["id"]
             path = adapter.discover(lambda binary: _cli_path(binary, projects))
-            detail = adapter.diagnose()
+            detail = adapter.diagnose(config)
             enabled = bool(path and detail.get("credential_status") != "missing")
             models = []
             if enabled:
@@ -168,19 +169,15 @@ def discover(store, config, *, force=False):
                     if route.get("provider", "openai") == provider and route["model"] not in catalog:
                         if route["model"] not in models:
                             models.append(route["model"])
-                if adapter.protocol == "claude_code":
-                    models.extend(m["id"] for m in adapter.catalog(spec)["models"]
+                if adapter.protocol in ("claude_code", "pi"):
+                    models.extend(m["id"] for m in adapter.catalog(spec, config=config)["models"]
                                   if m["id"] not in catalog and m["id"] not in models)
             add(name, "cli", spec["name"], bool(path), enabled, "executable" if path else "not_found",
                 "select_model" if enabled else ("configure" if path else "install"),
                 models, provider=provider, path=path, **detail,
-                capabilities={**adapter.capabilities, "routing": enabled, "verified": False},
-                model_source="local_aliases_or_configured" if provider == "claude_code" else "saved_or_configured",
+                capabilities={**detail["engine_capabilities"], "routing": enabled, "verified": False},
+                model_source="local_aliases_or_configured" if provider in ("claude_code", "pi") else "saved_or_configured",
                 status="detected_not_enabled" if path and not enabled else ("detected" if path else "missing"))
-        path = _cli_path("pi", projects)
-        add("pi", "cli", "pi", bool(path), False, "executable" if path else "not_found",
-            "not_enabled" if path else "install", provider=None, path=path,
-            status="detected_not_enabled" if path else "missing")
         with ThreadPoolExecutor(max_workers=3) as pool:
             for spec, models in zip(_LOCAL, pool.map(_local_catalog, _LOCAL)):
                 provider, label, port, _ = spec
@@ -237,11 +234,11 @@ def compile_preset(preset, selection, config, *, catalogs=None):
             raise CenterError("invalid_model")
         protocol = providers[provider].get("protocol", "codex")
         adapter = engine_for(protocol)
-        if key not in adapter.allowed_roles:
+        if key not in adapter.roles(config):
             raise CenterError("write_not_enabled")
         efforts = model_capabilities(model, protocol)["efforts"]
         known = entry.get("efforts")
-        if protocol in ("gemini", "anthropic", "ollama", "claude_code") or provider in ("magpie", "lmstudio"):
+        if protocol in ("gemini", "anthropic", "ollama", "claude_code", "pi") or provider in ("magpie", "lmstudio"):
             efforts = ["default"]
         elif protocol == "opencode" or isinstance(known, list) and known:
             efforts = ["default"] + [e for e in _EFFORTS[1:] if isinstance(known, list) and e in known
@@ -364,7 +361,7 @@ class ModelCenter:
                     # 只在本快照中附加解析结果，不写回目录，避免把推导值固化。
                     model["capabilities"] = self._capability(provider, model)
             builtin = provider["id"] in {p["id"] for p in BUILTINS}
-            items.append({**engine_for(provider.get("protocol", "codex")).diagnose(), **provider, "builtin": builtin, "credential_status": "opencode" if provider["id"] == "opencode" else "login" if provider["id"] == "openai"
+            items.append({**engine_for(provider.get("protocol", "codex")).diagnose(config), **provider, "builtin": builtin, "credential_status": "opencode" if provider["id"] == "opencode" else "login" if provider["id"] == "openai"
                           else self.credentials.status(provider), "catalog": directory,
                           "health": ProviderHealth(self.store).status(config, provider["id"], project or "model-center")})
         task_proofs = {}

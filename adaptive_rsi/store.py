@@ -1652,6 +1652,10 @@ class Store:
                     values = [safe_fields[field] for field in safe_fields]
             db.execute("UPDATE tasks SET state=?,updated=?" + extra + " WHERE id=?",
                        (state, now, *values, row["task"]))
+            if terminal and db.execute("SELECT 1 FROM graph_checkpoints WHERE run=? AND branch='main' LIMIT 1",
+                                       (run,)).fetchone():
+                from .graph_engine import ExecutionGraph
+                ExecutionGraph(self, run, row["project"]).terminal(db, state, result, task_fields)
             if state == "deferred":
                 db.execute("INSERT OR REPLACE INTO task_decisions VALUES (?,?,?)", (row["task"], encode(result), now))
             if terminal and state in ("awaiting_approval", "pr_open", "merged", "completed"):

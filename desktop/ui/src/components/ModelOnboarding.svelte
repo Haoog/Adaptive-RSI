@@ -1,7 +1,7 @@
 <script lang="ts">
   import { api } from '../lib/api'
   import { errorText, type Words } from '../lib/i18n'
-  import { choices, presets, roles, selection, savePayload, type Config, type Discovery,
+  import { readOnlyEngine, choices, presets, roles, selection, savePayload, type Config, type Discovery,
     type Preset, type Preview, type Source, type Route } from '../lib/models'
 
   let { t, discovery, config, onSaved, onRefresh }: {
@@ -39,8 +39,8 @@
   }
   $effect(() => {
     if (!source) {
-      const first = sources.find(s => s.execution_ready && s.provider === config.models.implementation.provider)
-        || sources.find(s => s.execution_ready && s.provider !== 'claude_code')
+      const first = sources.find(s => s.execution_ready && !readOnlyEngine(s) && s.provider === config.models.implementation.provider)
+        || sources.find(s => s.execution_ready && !readOnlyEngine(s))
       if (first) choose(first, first.models.includes(config.models.implementation.model) ? config.models.implementation.model : '')
     }
   })
@@ -154,9 +154,9 @@
         <h2>{t.engine} <span class="number">{sources.length}</span></h2>
         {#each sources as item (item.id)}
           <button class="engine" class:selected={source === item} aria-pressed={source === item}
-            disabled={busy || item.status === 'detected_not_enabled' || item.provider === 'claude_code'} onclick={() => choose(item)}>
+            disabled={busy || item.status === 'detected_not_enabled' || readOnlyEngine(item)} onclick={() => choose(item)}>
             <span class="engine-glyph" aria-hidden="true">{item.kind === 'cli' ? '›_' : item.port ? '⌬' : '◇'}</span>
-            <span><b>{item.label}</b><small>{item.status === 'detected_not_enabled' ? t.disabled : item.provider === 'claude_code' ? t.readOnly : t[item.kind]}</small></span>
+            <span><b>{item.label}</b><small>{item.status === 'detected_not_enabled' ? t.disabled : readOnlyEngine(item) ? t.readOnly : t[item.kind]}</small></span>
             <span class="number">{item.execution_ready ? item.models.length : item.status === 'detected_not_enabled' ? '—' : '＋'}</span>
           </button>
         {/each}

@@ -549,6 +549,9 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
         config = {}
     if not isinstance(config, dict):
         config = {}
+    from .graph_engine import ExecutionGraph
+    graph = ExecutionGraph(runtime.store, run["id"], project["id"], experiment=experiment,
+                           branch=fingerprint(str(directory)) if experiment else "main")
     from .evaluator import checkpoint_reuse_enabled
     checkpoint_reuse = not experiment and checkpoint_reuse_enabled(config)
     from .workflow import change_kind, documentation_only, evidence_contract, supports_test_first
@@ -590,6 +593,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                                                             from_checkpoint=name))
     from .readiness import inspect as readiness
     check = readiness(runtime, project, config, workspace, required=1, run=run["id"])
+    graph.observe("ready", [base, config], check, "ready" if check["ready"] else "insufficient_evidence")
     if not check["ready"]:
         items = check.get("items", [])
         missing_checks = any(item.get("reason") == "checks_missing" for item in items)
@@ -605,6 +609,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                    "failure": {"code": "environment",
                                "action": "check_readiness"}}, True)
         return {"decision": "insufficient_evidence", "reason": "Project readiness checks need attention", "readiness": check}
+    graph.observe("freeze_baseline", base, None, "running")
     from .environment import restore
     checks, identity_checks = check_scope(config, workspace)
     environment, seeds = _prepare_environment(runtime, run, project, config, directory, workspace, identity_checks)
@@ -628,9 +633,11 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                    "stage": "environment_setup", "paths": setup_changes}
         transition("insufficient_evidence", {"reason": reason, "failure": failure}, True)
         return {"decision": "insufficient_evidence", "reason": reason, "failure": failure} if experiment else None
+    graph.observe("freeze_baseline", [base, identity_checks], environment["sha256"])
     from .context import code_map
     from .recovery import signature, cached, save, enforce_cached_review
     from .discovery import evidence_anchors
+    graph.observe("plan", [base, environment["sha256"]], None, "running")
     overlaps = _planning_related_work(runtime.store, project["id"], run["id"], task)
     issue_comments = {"status": "not_issue", "comments": [], "warning": None, "updated_at": None}
     if task["source"] == "issue":
@@ -810,6 +817,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
         from .discovery import value_priority
         rank = value_priority(plan["value"], plan["risk"])
         runtime.store.execute("UPDATE tasks SET priority=? WHERE id=?", (rank, task["id"]))
+    graph.observe("plan", plan_key, plan, plan["decision"])
     transition("planning", {"value": plan.get("value"), "scope": plan.get("scope", []),
                           "plan_reason": plan.get("reason", ""), "plan_decision": plan["decision"]})
     if plan["decision"] != "ready":
@@ -823,6 +831,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
     # 否则运行会以 blocked/execution 收尾且不自动重试。保留原始计划作为证据，
     # 并与相邻分支一样停在 insufficient_evidence。
     reason = None
+    graph.observe("scope_gate", plan_key, None, "running")
     if not plan["scope"] or not plan["acceptance"]:
         reason = ("Rollback task has no recorded files to revert" if task["source"] == "rollback"
                   else "Plan lacks scope or acceptance criteria")
@@ -832,6 +841,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
         except (RuntimeError, ValueError) as exc:
             reason = str(exc)
     if reason:
+        graph.observe("scope_gate", plan_key, reason, "insufficient_evidence")
         (directory / "plan.json").write_text(encode(plan), encoding="utf-8")
         transition("insufficient_evidence", {"reason": reason, "plan_decision": plan["decision"],
                    "failure": {"code": "improvement", "action": "inspect_evidence"}}, True)
@@ -879,12 +889,14 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
     except ValueError as exc:
         transition("insufficient_evidence", {"reason": str(exc), "failure": {"code": "improvement", "action": "inspect_evidence"}}, True)
         return {"decision": "insufficient_evidence", "reason": str(exc)} if experiment else None
+    graph.observe("scope_gate", plan_key, [plan["scope"], contract])
     acceptance = None
     from .batching import requires_independent_acceptance
     independent_acceptance = (requires_independent_acceptance(task) or
                               plan["risk"] == "high" and change_type != "documentation" or
                               change_type == "performance" or test_first_requested and not test_first)
     if independent_acceptance:
+        graph.observe("acceptance_baseline", [base, contract], None, "running")
         from .acceptance import seal, unique_check_names
         acceptance_workspace = snapshot(source, directory / "acceptance-design", base)
         restore(seeds, acceptance_workspace, config)
@@ -989,6 +1001,8 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
             if isinstance(acceptance_baseline, dict) and acceptance_baseline.get("decision") == "insufficient_evidence":
                 raise AcceptanceBaselineUnavailable(_acceptance_baseline_outcome(acceptance_future)) from None
     try:
+        graph.ensure_writable()
+        graph.observe("implement", candidate_key, None, "running")
         if saved_candidate is not None or saved_implementation is not None:
             stage = "validated_candidate" if saved_candidate is not None else "implementation"
             checkpoint = saved_candidate if saved_candidate is not None else saved_implementation
@@ -1040,6 +1054,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
         scrub_tree(workspace)
         files, patch = changes(workspace)
         if not files:
+            graph.observe("implement", candidate_key, patch, "obsolete")
             settle_acceptance()
             if not experiment:
                 transition("obsolete", {"reason": "No code changes produced", "summary": result["summary"]}, True)
@@ -1088,6 +1103,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
             allowed_scope = original_scope if test_first else plan["scope"]
             if not any(_within_scope(path, scope) for scope in allowed_scope):
                 settle_acceptance()
+                graph.observe("implement", candidate_key, patch, "scope_expansion")
                 raise RuntimeError("Change escaped planned scope: " + path)
         (directory / "candidate.patch").write_text(patch + "\n", encoding="utf-8")
         if not experiment:
@@ -1110,14 +1126,19 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                 reason = "Sensitive paths changed; manual review of the exact patch is required before candidate checks"
                 risk = {"paths": sensitive_paths, "patch_hash": patch_hash, "base": base, "approval": approval}
                 failure = {"code": "candidate_static_review", "action": "review_candidate_patch"}
+                graph.observe("implement", candidate_key, patch, "privilege_escalation")
                 transition("blocked", {"reason": reason, "files": files, "candidate_static_review": risk,
                                        "failure": failure}, True)
                 return {"decision": "blocked", "reason": reason, "failure": failure} if experiment else None
+        graph.observe("implement", candidate_key, patch, "reused" if saved_candidate or saved_implementation
+                      else "completed")
         # Reconstruct the sealed patch on a clean checkout before candidate evaluation.
         workspace = snapshot(source, directory / "candidate", base)
         if patch:
             git(workspace, "apply", "--index", str(directory / "candidate.patch"))
         settle_acceptance()
+        graph.observe("acceptance_baseline", [base, acceptance, environment["sha256"]], acceptance_baseline,
+                      "completed" if acceptance_future else "not_required" if not acceptance else "deferred")
         transition("evaluating")
         if experiment:
             # 实验路径不写 runs.state，必须在评估工作开始前显式起算评估相位。
@@ -1127,6 +1148,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
         required_test_ids = contract.get("required_test_ids") if test_first else None
         evaluation_source = _evaluation_source(config, base, checks, patch, environment["sha256"],
                                                acceptance, test_first, change_type, required_test_ids)
+        graph.observe("verify", evaluation_source, None, "running")
         # A resumed candidate replays exactly the saved patch, so a stored
         # verdict for the same tree and check settings replaces the full
         # evaluation run; anything missing, partial or differently sourced
@@ -1172,6 +1194,10 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
             else:
                 evaluation = {**evaluation, "execution_environment": identity}
         save(runtime, run, "evaluation", evaluation, candidate_key)
+    if acceptance and not acceptance_future:
+        graph.observe("acceptance_baseline", [base, acceptance, environment["sha256"]],
+                      evaluation.get("acceptance"), "reused" if saved_evaluation else "completed")
+    graph.observe("verify", evaluation_source, evaluation, evaluation["decision"])
     if evaluation["decision"] != "pass" and not experiment:
         # A completed evaluation that did not pass rejects this exact patch, so
         # the retry must implement again rather than replay it unchanged; only
@@ -1197,6 +1223,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
         review_key = fingerprint({"review_key": review_key, **review_rule_context})
     # 复用历史评审记录时逐项隔离：归一化后仍无法通过评审门禁的记录只作废该项，
     # 随后重新评审；其余阶段照常复用，不再中断整个恢复。
+    graph.observe("review", review_key, None, "running")
     saved_review = None if experiment else cached(
         runtime, run, "review", review_key, accept=_approved_review,
         normalize=lambda value: enforce_cached_review(value, config))
@@ -1222,9 +1249,11 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
     # 那次迁移不重复——它覆盖的是评审调用自身的时间窗，缺了它，已付费的高风险
     # 评审会继续为已作废的候选执行。
     transition("evaluating", {"stage": "review"})
+    graph.observe("review", review_key, review, review["decision"])
     risk_review = None
     if risk_review_required({**plan, "risk": "high"} if sensitive_paths else plan, review, touched, patch) and not skip_paid_review:
         # 复用的高风险评审记录同样逐项隔离；fresh 输出仍走正常 enforce_review 门禁。
+        graph.observe("risk_review", [review_key, fingerprint(patch)], None, "running")
         risk_review = None if experiment else cached(
             runtime, run, "risk_review", review_key, accept=_approved_review,
             normalize=lambda value: enforce_cached_review(value, config))
@@ -1253,6 +1282,8 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
             save(runtime, run, "risk_review", risk_review, review_key)
         if risk_review["decision"] != "pass":
             review = risk_review
+    graph.observe("risk_review", [review_key, fingerprint(patch)], risk_review,
+                  risk_review["decision"] if risk_review else "not_required")
     (directory / "review.json").write_text(encode(review), encoding="utf-8")
     if not experiment:
         save(runtime, run, "review", review, review_key)

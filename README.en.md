@@ -6,6 +6,8 @@ Adaptive RSI is a standalone application that uses AI to continuously inspect, f
 
 Adaptive RSI turns project inspections, user goals, and GitHub Issues into maintenance tasks that must pass value assessment. Changes go through planning, isolated implementation, host checks, and code review before a project's own authorization allows a PR, merge, or delivery. Independent acceptance is reserved for high-risk and performance work.
 
+Claude Code and pi CLI support read-only roles by default. See the [desktop guide](DESKTOP.en.md) for isolated write admission and run checkpoints.
+
 [![Latest release](https://img.shields.io/github/v/release/Haoog/Adaptive-RSI?display_name=tag&label=release)](https://github.com/Haoog/Adaptive-RSI/releases/latest)
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-blue)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)

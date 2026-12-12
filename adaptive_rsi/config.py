@@ -3,7 +3,7 @@ import json
 import re
 from urllib.parse import urlsplit
 
-from .engine_adapters import CLAUDE_TOKEN, ENGINES, engine_for
+from .engine_adapters import CLAUDE_TOKEN, PI_TOKEN, ENGINES, engine_for
 
 
 class WriteNotEnabled(ValueError):
@@ -22,6 +22,8 @@ BUILTIN_PROVIDERS = [
     {"id": "lmstudio", "name": "LM Studio", "protocol": "chat_completions", "base_url": "http://127.0.0.1:1234/v1", "env_key": ""},
     {"id": "claude_code", "name": "Claude Code CLI", "protocol": "claude_code", "base_url": "",
      "env_key": CLAUDE_TOKEN, "credential": "env"},
+    {"id": "pi", "name": "pi CLI", "protocol": "pi", "base_url": "",
+     "env_key": PI_TOKEN, "credential": "env"},
 ]
 
 DEFAULTS = {
@@ -30,6 +32,7 @@ DEFAULTS = {
     "schedule": {"light_minutes": 60, "issues_minutes": 60, "deep_minutes": 60,
                  "weight": 1, "working_hours": [0, 24], "timezone": "Asia/Shanghai"},
     "providers": [],
+    "cli_writes": {"claude_code": False, "pi": False},
     "models": {
         "analysis": {"provider": "openai", "model": "gpt-6.1-sol", "effort": "high", "fallback": None},
         "planning": {"provider": "openai", "model": "gpt-6.1-sol", "effort": "high", "fallback": None},
@@ -193,8 +196,8 @@ def _validate(config, *, _ignore_invalid_health_urls=False):
             raise ValueError("Provider requires a short display name")
         if provider["env_key"] and not re.fullmatch(r"[A-Z_][A-Z0-9_]*", provider["env_key"]):
             raise ValueError("env_key must be an environment variable name, not a secret")
-        if provider["env_key"] == CLAUDE_TOKEN:
-            raise ValueError("Claude Code OAuth credentials are reserved for the CLI")
+        if provider["env_key"] in (CLAUDE_TOKEN, PI_TOKEN):
+            raise ValueError("CLI credentials are reserved for their own CLI")
         adapter = ENGINES.get(provider.get("protocol", "codex"))
         if not adapter or not adapter.configurable:
             raise ValueError("Unsupported model protocol")
@@ -219,10 +222,12 @@ def _validate(config, *, _ignore_invalid_health_urls=False):
             if item is not route and item.get("fallback") is not None:
                 raise ValueError("Nested fallback routes are not supported")
             adapter = engines[item.get("provider", "openai")]
-            if role not in adapter.allowed_roles:
+            if role not in adapter.roles(config):
                 raise WriteNotEnabled("write_not_enabled: " + adapter.protocol + " / " + role)
-            if adapter.protocol == "claude_code" and item.get("effort") != "default":
-                raise ValueError("default_effort_required: claude_code")
+            if adapter.protocol in ("claude_code", "pi") and item.get("effort") != "default":
+                raise ValueError("default_effort_required: " + adapter.protocol)
+            if adapter.protocol == "pi" and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", item["model"]):
+                raise ValueError("pi requires a plain Anthropic model ID")
             if adapter.protocol == "opencode":
                 if "/" not in item["model"]:
                     raise ValueError("OpenCode model requires provider/model")

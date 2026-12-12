@@ -63,7 +63,7 @@ class KnowledgeTest(unittest.TestCase):
         db.close()
         current = Store(state)
         self.addCleanup(current.close)
-        self.assertEqual(current.schema_migrations()[-1]["version"], 16)
+        self.assertEqual(current.schema_migrations()[-1]["version"], 17)
         self.assertEqual(current.one("SELECT id FROM maintenance_rules")["id"], "rule")
         self.assertEqual(current.query("PRAGMA foreign_key_check"), [])
         item = self.add()
