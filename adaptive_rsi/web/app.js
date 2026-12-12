@@ -10,7 +10,7 @@ function localRemove(key){try{localStorage.removeItem(preferenceKey(key));}catch
 let state, projectId = window.RSIDesktop ? '' : localRead('rsi-project') || '', view = 'overview', settingsBaseline, toastTimer;
 const $ = id => document.getElementById(id);
 const evaluationNames={baseline:'修改前的版本',candidate:'原有功能检查',candidate_full:'修改后的完整测试',acceptance_baseline:'修改前的独立检查',acceptance_candidate:'修改后的独立检查'};
-const deliveryNames={waiting:'等待可合并状态',waiting_review:'等待必需评审',waiting_ci:'等待 CI',ci_failed:'线上检查未通过',stale:'基线或待验证改动已变化',feedback_replan:'按评审或 CI 反馈重排',issue_changed:'Issue 已变化，等待同步后重评',merged:'已合并',merge_sha_pending:'已合并，等待合并提交回执',merge_submitted:'已提交合并',closed:'已关闭',unverified_merge:'外部合并包含未经验证的改动',ready:'可合并'};
+const deliveryNames={human_takeover:'外部接手，仅读取 PR 状态',waiting:'等待可合并状态',waiting_review:'等待必需评审',waiting_ci:'等待 CI',ci_failed:'线上检查未通过',stale:'基线或待验证改动已变化',feedback_replan:'按评审或 CI 反馈重排',issue_changed:'Issue 已变化，等待同步后重评',merged:'已合并',merge_sha_pending:'已合并，等待合并提交回执',merge_submitted:'已提交合并',closed:'已关闭',unverified_merge:'外部合并包含未经验证的改动',ready:'可合并'};
 const statusNames = {expired:'候选已过期',releasing:'正在发布',deploying:'正在部署',release_failed:'发布未完成',deploy_failed:'部署未完成',ci_failed:'线上检查未通过',waiting_budget:'等待模型服务恢复用量',assessed:'价值已评估',unverified_merge:'未经验证的外部合并',reverted:'已恢复旧版本',merged:'已合并',pr_closed:'PR 已关闭',verified:'合并后验证通过',regressed:'合并后出现回归',deferred:'已暂缓',rejected:'不采纳',queued:'排队中',planning:'规划中',executing:'实现中',evaluating:'评估中',awaiting_approval:'待交付',pr_open:'PR 已创建',completed:'已完成',obsolete:'已过时',blocked:'已阻塞',failed:'未通过',interrupted:'已中断',cancelled:'已取消',insufficient_evidence:'证据不足',stable:'稳定使用',superseded:'已被替代',ready:'等待启用',pass:'通过',fail:'未通过',rolled_back:'已恢复旧版本'};
 const sourceNames = {goal:'用户目标',inspection:'自主发现',issue:'GitHub Issue',system_light:'轻量检查',system_deep:'深度检查',system_issues:'GitHub 问题同步',system_evolve:'策略改进',system_delivery:'交付跟踪与复查',system_reassess:'暂缓任务复核',system_publish:'批准交付'};
 const reviewNames = {correctness:'正确性',security:'安全性',maintainability:'可维护性',architecture:'架构',tests:'测试',scope:'改动范围',critical:'致命',high:'高',medium:'中',low:'低'};
@@ -1217,6 +1217,8 @@ async function showTask(task,restoreView,queueDraft){if(queueDraft===undefined&&
  if(stillCurrent()&&!$('detail-dialog').open)$('detail-dialog').showModal();}
 }
 const evolutionReasons={
+ "Even winning every holdout family cannot meet the promotion threshold":"即使最终评估集全胜也无法晋升，已保留新鲜样本。",
+ "Promotion requires consistent real-task wins across both splits":"真实任务的一致胜场不足，晋升需要两个集合都有真实任务胜场。",
  "Need independent validation/holdout cases before proposing":"需要先导入独立的验证集和最终评估集任务，才能提出改进方案。",
  "Validation or holdout exposure limit reached; import new cases or raise evolution.max_holdout_uses":"验证集或最终评估集的曝光次数已达上限；请导入新的评估任务，或在项目配置中调高 evolution.max_holdout_uses。",
  "Too few independent, repeated improvements for promotion":"独立用例的重复改进证据不足，暂不能晋升。",
@@ -1239,7 +1241,7 @@ function experimentEvidence(card,c){
    const data=await api('candidate?id='+encodeURIComponent(c.id)+'&project='+encodeURIComponent(c.project));
    if(!detail.isConnected)return;
    const report=data.comparison, cohorts=el('div');
-   for(const row of report.cohorts){const source={real:t('真实任务'),synthetic:t('合成任务')}[row.source]||t('未知'),split={validation:t('验证集'),holdout:t('最终评估集'),development:t('开发集')}[row.split]||t('未知'),size={small:t('短任务'),medium:t('中等任务'),large:t('长任务')}[row.size]||t('未知');cohorts.append(el('p',source+' · '+split+' · '+size+' / '+t('独立用例')+': '+row.families+' / '+t('胜 / 负 / 平')+': '+row.wins+' / '+row.losses+' / '+row.ties));}
+   for(const row of report.cohorts){const source={real:t('真实任务'),synthetic:t('合成任务')}[row.source]||t('未知'),split={validation:t('验证集'),holdout:t('最终评估集'),development:t('开发集')}[row.split]||t('未知'),size={small:t('短任务'),medium:t('中等任务'),large:t('长任务')}[row.size]||t('未知');cohorts.append(el('p',source+' · '+split+' · '+size+' / '+t('独立用例')+': '+row.families+' / '+t('一致胜 / 部分胜 / 负 / 平')+': '+(row.consistent_wins??t('未知'))+' / '+(row.partial_wins??t('未知'))+' / '+row.losses+' / '+row.ties));}
    if(report.incomplete_trials>0)cohorts.append(el('p',t('未计入胜负的配对试验')+' · '+report.incomplete_trials,'muted'));
    cohorts.append(el('p',t('分组结果仅描述已观察样本，不代表对其他任务的收益。')));
    detail.append(cohorts);
@@ -1263,7 +1265,22 @@ function experimentEvidence(card,c){
   }finally{loading=false;}
  });});card.append(detail);
 }
-function renderEvolution(){const summary=$('suite-summary');summary.replaceChildren();if(loadedStateSections.analyticsProject===(projectId||null)){const limit=Number(currentProject()?.config?.evolution?.max_holdout_uses??state.config?.evolution?.max_holdout_uses);for(const [split,title,description]of [['development',t('开发集'),t('用于提出和调整待验证改动')],['validation',t('验证集'),t('配对比较 · 受限复用')],['holdout',t('最终评估集'),t('隐藏任务 · 限制曝光次数')]]){const row=(state.cases||[]).find(c=>c.project===projectId&&c.split===split),count=row?.count||0,uses=row?.uses||0,usage=split!=='development'&&count>0&&Number.isFinite(limit)&&limit>0?t('已用 ')+uses+'/'+(count*limit)+' · ':'',card=el('article',undefined,'suite-card');card.append(el('strong',count),el('span',title),el('small',usage+description));summary.append(card);}}else summary.append(el('p',t('验证统计加载中。'),'muted'));
+function renderEvolution(){
+ const summary=$('suite-summary');summary.replaceChildren();
+ if(loadedStateSections.analyticsProject===(projectId||null)){
+  const limit=Number(currentProject()?.config?.evolution?.max_holdout_uses??state.config?.evolution?.max_holdout_uses);
+  for(const [split,title,description] of [['development',t('开发集'),t('用于提出和调整待验证改动')],['validation',t('验证集'),t('配对比较 · 受限复用')],['holdout',t('最终评估集'),t('晋升只使用未曝光的样本')]]){
+   const row=(state.cases||[]).find(c=>c.project===projectId&&c.split===split),count=row?.count||0;
+   const card=el('article',undefined,'suite-card');
+   card.append(el('strong',count),el('span',title));
+   if(split==='holdout'){
+    const fresh=count===0?0:row.fresh;
+    card.append(el('small',t('可用新鲜样本')+' · '+(Number.isInteger(fresh)?fresh:t('未知'))));
+   }
+   const usage=split!=='development'&&count>0&&Number.isFinite(limit)&&limit>0?t('已用 ')+(row.uses||0)+'/'+(count*limit)+' · ':'';
+   card.append(el('small',usage+description));summary.append(card);
+  }
+ }else summary.append(el('p',t('验证统计加载中。'),'muted'));
  $('experiment-readiness').textContent=t('改进方案需通过独立样本的前后对照验证；调用与 tokens 只记录用量。');
  const list=$('candidates');list.replaceChildren();if(loadedStateSections.candidatesProject!==(projectId||null)){list.append(el('p',t('正在加载改进方案…'),'empty-copy'));return;}const candidates=scoped(state.candidates||[]);if(!candidates.length)list.append(el('p',t('还没有改进方案。积累运行记录后会自动提出，也可以手动发起。'),'empty-copy'));
  for(const c of candidates){const card=el('article',undefined,'panel candidate-card'),top=el('div',undefined,'panel-title'),independent=c.independent_cases??c.trial_count??0,trials=c.trial_count??independent;top.append(el('h2',{strategy:t('执行策略'),meta_strategy:t('规划方法'),adapter:t('项目执行说明')}[c.kind]||c.kind),badge(c.status));card.append(top,el('div',(c.parent?c.parent.slice(0,8):'BASELINE')+' → '+c.id.slice(0,8),'lineage'),el('p',c.content.guidance),el('p',evolutionReason(c.reason),'muted'),el('small',independent+t(' 个独立用例 · 共 ')+trials+t(' 次配对运行 · ')+stamp(c.created),'muted'));

@@ -146,47 +146,70 @@ def feedback_overview(store, project=None):
             "bias": bias, "automatic_threshold_changes": False}
 
 
-def paired_summary(trials):
+def planned_repeats(evidence):
+    plan = evidence.get("preregistered_plan")
+    data = plan.get("data") if isinstance(plan, dict) else None
+    repeats = data.get("repeats") if isinstance(data, dict) else None
+    return repeats if type(repeats) is int and 1 <= repeats <= 1000 else None
+
+
+def paired_summary(trials, repeats=None):
     families = {}
+    unknown = 0
     for trial in trials:
-        if trial.get("case"):
-            families.setdefault(trial["case"], []).append(trial)
-    wins = losses = ties = 0
+        case = trial.get("case")
+        if not isinstance(case, str) or not case:
+            unknown += 1
+            continue
+        family = trial.get("family")
+        families.setdefault(family if isinstance(family, str) and family else case, []).append(trial)
+    wins = losses = ties = partial = real_wins = 0
+    expected = set(range(repeats)) if repeats else None
     no_change = inconclusive = 0
     cohorts = {}
     for family, rows in families.items():
-        complete = [row for row in rows if "stable" in row and "candidate" in row]
-        if not complete:
-            continue
+        complete = [row for row in rows if all(isinstance(row.get(v), dict) for v in ("stable", "candidate"))]
         if any(row[v].get("no_change") for row in complete for v in ("stable", "candidate")):
             # 空补丁与 baseline 是同一棵树，记成 win/loss/tie 都会伪造证据。
             no_change += 1
-            cohorts[family] = {"source": complete[0].get("source"), "split": complete[0].get("split"),
+            cohorts[family] = {"source": rows[0].get("source"), "split": rows[0].get("split"),
                                "outcome": "no_change", "repetitions": len(complete)}
             continue
         lost = any(arm_decision(row["stable"]) == "pass" and arm_decision(row["candidate"]) == "fail" for row in complete)
-        if not lost and any(arm_decision(row[v]) not in CONCLUSIVE_DECISIONS
-                            for row in complete for v in ("stable", "candidate")):
+        incomplete = len(complete) != len(rows) or any(
+            row.get(key) != rows[0].get(key) for row in rows for key in ("case", "split", "source"))
+        if expected is not None:
+            incomplete |= (len(rows) != repeats or any(type(row.get("repetition")) is not int for row in rows)
+                           or {row["repetition"] for row in rows} != expected)
+        if not lost and (incomplete or any(arm_decision(row[v]) not in CONCLUSIVE_DECISIONS
+                                           for row in complete for v in ("stable", "candidate"))):
             # 没跑成的臂没有结论，记成 win/tie 也会伪造证据；单独计数便于报告说明原因。
             # 已确认的回归（另一轮 stable=pass、candidate=fail）先计入 loss：同族有一轮
             # 没跑完不能抹掉已有的负证据，否则 losses 归零会把 estimate 抬成 1.0，
             # 与 split_decision() 先判真实回归的结论自相矛盾。
             inconclusive += 1
-            cohorts[family] = {"source": complete[0].get("source"), "split": complete[0].get("split"),
+            cohorts[family] = {"source": rows[0].get("source"), "split": rows[0].get("split"),
                                "outcome": "inconclusive", "repetitions": len(complete),
                                "arms": sorted({str(variant) + ":" + str(arm_decision(row[variant]) or "unknown")
                                                for row in complete for variant in ("stable", "candidate")})}
             continue
-        won = not lost and any(arm_decision(row["stable"]) == "fail" and arm_decision(row["candidate"]) == "pass" for row in complete)
+        gains = sum(arm_decision(row["stable"]) == "fail" and arm_decision(row["candidate"]) == "pass"
+                    for row in complete)
+        won = not lost and gains == len(rows)
+        mixed = not lost and 0 < gains < len(rows)
         wins += won
+        real_wins += won and rows[0].get("source") == "real"
+        partial += mixed
         losses += lost
-        ties += not won and not lost
-        cohorts[family] = {"source": complete[0].get("source"), "split": complete[0].get("split"),
-                           "outcome": "loss" if lost else "win" if won else "tie", "repetitions": len(complete)}
+        ties += not gains and not lost
+        cohorts[family] = {"source": rows[0].get("source"), "split": rows[0].get("split"),
+                           "outcome": "loss" if lost else "win" if won else "partial_win" if mixed else "tie",
+                           "repetitions": len(complete)}
     n = wins + losses
-    summary = {"wins": wins, "losses": losses, "ties": ties, "no_change": no_change, "inconclusive": inconclusive,
-               "unit": "independent_case_family",
-               "unknown_identity_trials": sum(not trial.get("case") for trial in trials),
+    summary = {"wins": wins, "consistent_wins": wins, "partial_wins": partial,
+               "any_improvement": wins + partial, "real_consistent_wins": real_wins,
+               "losses": losses, "ties": ties, "no_change": no_change, "inconclusive": inconclusive,
+               "unit": "independent_case_family", "unknown_identity_trials": unknown,
                "estimate": wins / n if n else None, "cohorts": cohorts}
     if n:
         z = 1.959963984540054
@@ -229,6 +252,31 @@ def overlay_available(directory):
     except (OSError, TypeError, ValueError):
         # 非路径类型的 overlay 同样属于「配置了却不可用」；调度与封存都不能因此崩溃。
         return False
+
+
+ELIGIBLE_CASE = ("CASE WHEN json_valid(spec) THEN (json_type(spec)='object' "
+                 "AND json_type(spec,'$.task')='text' AND json_type(spec,'$.repository')='text' "
+                 "AND json_type(spec,'$.base')='text' "
+                 "AND (SELECT COUNT(*)=0 OR (COUNT(*)=1 AND MIN(type)='text') "
+                 "FROM json_each(spec) WHERE key='source') "
+                 "AND (json_type(spec,'$.available') IS NULL OR (EXISTS(SELECT 1 FROM json_each(spec,'$.available')) "
+                 "AND json_extract(spec,'$.available') NOT IN (0,''))) "
+                 "AND (json_type(spec,'$.active') IS NULL OR (EXISTS(SELECT 1 FROM json_each(spec,'$.active')) "
+                 "AND json_extract(spec,'$.active') NOT IN (0,'')))) ELSE 0 END")
+
+
+@one_snapshot()
+def case_counts(store):
+    """Count unused live holdout cases independently of cumulative exposure."""
+    rows = store.query("SELECT project,split,count(*) AS count,sum(uses) AS uses FROM cases GROUP BY project,split")
+    fresh = {}
+    for case in store.query("SELECT project,spec FROM cases WHERE split='holdout' AND uses=0 AND " + ELIGIBLE_CASE):
+        if overlay_available(case_spec(case).get("overlay")):
+            fresh[case["project"]] = fresh.get(case["project"], 0) + 1
+    for row in rows:
+        if row["split"] == "holdout":
+            row["fresh"] = fresh.get(row["project"], 0)
+    return rows
 
 
 def file_digest(path):
@@ -560,17 +608,8 @@ class Evolution:
         available/active 缺省视为 True，标量、对象或 "0" 这类非布尔值视为不可用。
         CASE WHEN json_valid 先行，保证 json_type/json_each 永不求值于损坏 JSON；有效对象中的重复顶层 source 键也被刻意排除。
         """
-        condition = ("CASE WHEN json_valid(spec) THEN (json_type(spec)='object' "
-                     "AND json_type(spec,'$.task')='text' AND json_type(spec,'$.repository')='text' "
-                     "AND json_type(spec,'$.base')='text' "
-                     "AND (SELECT COUNT(*)=0 OR (COUNT(*)=1 AND MIN(type)='text') "
-                     "FROM json_each(spec) WHERE key='source') "
-                     "AND (json_type(spec,'$.available') IS NULL OR (EXISTS(SELECT 1 FROM json_each(spec,'$.available')) "
-                     "AND json_extract(spec,'$.available') NOT IN (0,''))) "
-                     "AND (json_type(spec,'$.active') IS NULL OR (EXISTS(SELECT 1 FROM json_each(spec,'$.active')) "
-                     "AND json_extract(spec,'$.active') NOT IN (0,'')))) ELSE 0 END")
         return self.store.query("SELECT * FROM cases WHERE project=? AND uses<? AND split IN ('validation','holdout') "
-                                "AND " + condition + " ORDER BY created,id", (project, limit))
+                                "AND " + ELIGIBLE_CASE + " ORDER BY created,id", (project, limit))
 
     def record_feedback(self, candidate, label, source, run=None, note=""):
         if label not in ("false_positive", "confirmed_regression", "rejected") or not source or not source.startswith("human:"):
@@ -610,8 +649,9 @@ class Evolution:
         groups = {}
         variants = {"baseline", "strategy_only", "skill_only", "combined"}
         for row in rows:
-            if not row.get("input") or row.get("variant") not in variants or type(row.get("pass")) is not bool:
-                return {"state": "insufficient_evidence"}
+            decision = arm_decision(row)
+            if not row.get("input") or row.get("variant") not in variants or decision not in CONCLUSIVE_DECISIONS:
+                return {"state": "insufficient_evidence", "reason": "All four arms require a pass or fail decision"}
             if row.get("no_change"):
                 # 空补丁的变体与 baseline 是同一棵树，任何“胜出”都来自空转而非被测因素。
                 return {"state": "insufficient_evidence", "no_change": True,
@@ -619,7 +659,7 @@ class Evolution:
             group = groups.setdefault(row["input"], {})
             if row["variant"] in group:
                 return {"state": "insufficient_evidence"}
-            group[row["variant"]] = row["pass"]
+            group[row["variant"]] = decision == "pass"
         if not groups or any(set(group) != variants for group in groups.values()):
             return {"state": "insufficient_evidence", "reason": "Four matched configurations required"}
         return {"state": "complete", "samples": len(groups),
@@ -781,10 +821,9 @@ class Evolution:
         skill = self.candidate_skill(candidate, proposal)
         guide = [c for c in current if c["kind"] != proposal["kind"]] + [
             {"kind": proposal["kind"], "content": proposal}]
-        # 四配置的既有技能按实验开始时的基线策略固定，不从各变体的 guide 推导：
-        # baseline/skill_only 用 current，strategy_only/combined 换成 guide，
-        # 只有这样才能保证技能集合只差「是否注入候选技能」。
+        # 技能因素是上线时的整套替换。strategy_only 沿用旧技能，skill_only 与 combined 一致。
         baseline_ids = {c["id"] for c in current if c.get("id")}
+        retained_ids = {c["id"] for c in current if c.get("id") and c["kind"] != proposal["kind"]}
         error, invisible = None, False
         try:
             for trial in wins:
@@ -796,7 +835,7 @@ class Evolution:
                     continue
                 # 候选技能必须在生产检索（runtime.memories → context.related）下可见，
                 # 否则 skill_only 与 baseline 实际相同，四行结果只是在为看不见的技能报数。
-                if not self.skill_retrievable(project["id"], spec.get("task", ""), skill):
+                if not self.skill_retrievable(project["id"], spec.get("task", ""), skill, retained_ids):
                     invisible = True
                     continue
                 if self.runtime.is_cancelled(run):
@@ -808,16 +847,13 @@ class Evolution:
                     raise Cancelled("Evolution cancelled")
                 skill_only = self.run_configuration(run, project, row, spec, "skill_only", trial["repetition"],
                                                     current, directory, candidate, config, branch="ablation",
-                                                    experiment_skills=[skill], baseline_ids=baseline_ids)
-                record["rows"].extend([
-                    {"input": trial["case"], "variant": "baseline", "pass": trial["stable"]["pass"],
-                     "decision": arm_decision(trial["stable"])},
-                    {"input": trial["case"], "variant": "strategy_only", "pass": strategy_only["pass"],
-                     "no_change": strategy_only.get("no_change", False)},
-                    {"input": trial["case"], "variant": "skill_only", "pass": skill_only["pass"],
-                     "no_change": skill_only.get("no_change", False)},
-                    {"input": trial["case"], "variant": "combined", "pass": trial["candidate"]["pass"],
-                     "no_change": trial["candidate"].get("no_change", False)}])
+                                                    experiment_skills=[skill], baseline_ids=retained_ids)
+                for variant, arm in (("baseline", trial["stable"]), ("strategy_only", strategy_only),
+                                     ("skill_only", skill_only), ("combined", trial["candidate"])):
+                    decision = arm_decision(arm)
+                    record["rows"].append({"input": trial["case"], "variant": variant, "decision": decision,
+                                           "pass": decision == "pass" if decision in CONCLUSIVE_DECISIONS else None,
+                                           "no_change": arm.get("no_change", False)})
                 record["trials"].append({"case": trial["case"], "repetition": trial["repetition"],
                                          "strategy_only": strategy_only, "skill_only": skill_only})
         except Cancelled:
@@ -836,16 +872,16 @@ class Evolution:
             record["attribution"] = self.attribution(record["rows"])
             record["state"] = record["attribution"].get("state", "insufficient_evidence")
             if record["state"] != "complete":
-                record["reason"] = (record["attribution"]["reason"] if record["attribution"].get("no_change") else
+                record["reason"] = (record["attribution"]["reason"] if record["rows"] and record["attribution"].get("reason") else
                                     "Four matched configurations are unavailable for the sampled inputs; " +
                                     ("the candidate skill is not visible under production retrieval" if invisible
                                      else "the learned skill may not be retrieved by any sampled task"))
         return record
 
-    def skill_retrievable(self, project, text, skill):
+    def skill_retrievable(self, project, text, skill, active_ids=None):
         """候选技能是否能被生产检索选中（与晋升后真实任务同一条 related() 规则）。"""
         evidence = skill.get("evidence", {})
-        retrieved = self.runtime.memories(project, text, extra=[skill])
+        retrieved = self.runtime.memories(project, text, extra=[skill], active_ids=active_ids)
         return any(item.get("evidence", {}).get("candidate") == evidence.get("candidate") and
                    item.get("evidence", {}).get("ablation") for item in retrieved)
 
@@ -1724,6 +1760,9 @@ class Evolution:
             "cases": cases,
             "policy": {"triage": config["triage"]["policy"],
                        "compatibility": compatibility(config),
+                       "proposer": config["models"].get("evolution"),
+                       "allow_synthetic_promotion": config["evolution"].get("allow_synthetic_promotion", False),
+                       "ablation_cases": config["evolution"].get("ablation_cases", 0),
                        "evolution": {key: config["evolution"][key] for key in
                                      ("min_cases_per_split", "repeats", "max_holdout_uses", "max_cost_ratio")}}})
 
@@ -1743,8 +1782,7 @@ class Evolution:
         """Run one controlled configuration through the normal experimental pipeline.
 
         配对试验与消融试验共用这条路径：同样的案例曝光上限、取消检查、预算记录和
-        overlay 评估，不存在绕开评估器的第二通道。``baseline_ids`` 是实验开始时
-        ``active_strategies`` 的策略 id 集合，用于把四配置的既有技能固定成同一批。
+        overlay 评估。``baseline_ids`` 指定当前变体在检索前保留哪些既有技能。
         """
         trial_dir = directory / branch / (case["id"] + "-" + str(repetition)) / variant
         trial_dir.mkdir(parents=True)
@@ -1785,7 +1823,7 @@ class Evolution:
         decision = (outcome or {}).get("decision")
         # 只保留布尔 pass 会把「用例确实失败」和「这一臂没跑成」压成同一结论；
         # 原样记录 decision，配对判定才能把 insufficient_evidence/error 视为无结论。
-        return {"pass": decision == "pass",
+        return {"pass": decision == "pass" if decision in CONCLUSIVE_DECISIONS else None,
                 "decision": decision if isinstance(decision, str) and decision else "error",
                 "no_change": bool((outcome or {}).get("no_change")),
                 "review": (outcome or {}).get("review", {}), "reason": (outcome or {}).get("reason", "No change"),
@@ -1986,7 +2024,9 @@ class Evolution:
             (project["id"], proposal["kind"], evidence["compatibility"]))["n"] + 1
         plan = {"version": 3, "created": time.time(), "repeats": config["evolution"]["repeats"],
                 "metric": "independent_case_family_paired_pass", "max_cost_ratio": config["evolution"]["max_cost_ratio"],
-                "stop_rules": ["validation_failure", "cancelled", "resource_budget", "complete_planned_trials"],
+                "stop_rules": ["validation_failure", "evolution_holdout_unpromotable", "cancelled",
+                               "resource_budget", "complete_planned_trials"],
+                "allow_synthetic_promotion": policy.get("allow_synthetic_promotion", False),
                 "selection_policy": "traffic_weighted_min_one_per_stratum",
                 "selection_seed": selection_seed, "selection_population": selection_population,
                 "allocation": {split: {"requested": minimum, "population": len(rows),
@@ -2028,9 +2068,9 @@ class Evolution:
                                     "cases": [case["id"] for case in selection["holdout"]],
                                     "fresh": all(case["uses"] == 0 for case in selection["holdout"])}
         self.save(candidate, "evaluating", evidence)
-        # 四配置的既有技能必须来自同一批基线策略：稳定版与候选版 guide 不同，
-        # 若各自推导技能集合，strategy_only 会连带丢掉被替换策略的旧技能。
+        # 即使提案没有触发词，上线也会停用被替换策略的旧技能。
         baseline_ids = {c["id"] for c in current if c.get("id")}
+        retained_ids = {c["id"] for c in current if c.get("id") and c["kind"] != proposal["kind"]}
         candidate_skill = self.candidate_skill(candidate, proposal) if ablation else None
         experiment_skills = [candidate_skill] if candidate_skill else None
         try:
@@ -2051,11 +2091,11 @@ class Evolution:
                             trial[variant] = self.run_configuration(run, project, case, spec, variant, repetition,
                                                                     guide, directory, candidate, config,
                                                                     experiment_skills=experiment_skills if variant == "candidate" else None,
-                                                                    baseline_ids=baseline_ids)
+                                                                    baseline_ids=baseline_ids if variant == "stable" else retained_ids)
                         evidence["trials"].append(trial)
                         self.save(candidate, "evaluating", evidence)
                 if split == "validation":
-                    validation = self.split_decision(evidence["trials"], config)
+                    validation = self.validation_decision(evidence["trials"], config, len(selection["holdout"]))
                     if validation["decision"] != "pass":
                         evidence.update(validation)
                         if "ablation" in evidence:
@@ -2068,7 +2108,7 @@ class Evolution:
                         self.save(candidate, validation["decision"], evidence)
                         self.record_attempt(project["id"], signature, validation["decision"],
                                             candidate, evidence["reason"])
-                        return {"reason": evidence["reason"], "candidate": candidate, "status": evidence["decision"]}
+                        return {**validation, "candidate": candidate, "status": evidence["decision"]}
             evidence.update(self.decide(evidence["trials"], config))
             evidence["plan_verification"] = self.verify_plan(evidence["preregistered_plan"], evidence["trials"])
             if not evidence["plan_verification"]["valid"]:
@@ -2098,7 +2138,7 @@ class Evolution:
             if "sign_test_p" in evidence:
                 evidence["selection_adjusted_p"] = min(1, evidence["sign_test_p"] * evidence["selection_attempts"])
                 evidence["selection_warning"] = "Adaptive reuse and candidate selection limit generalization; adjusted p is a conservative attempt-count diagnostic, not independent replication"
-            evidence["win_rate"] = paired_summary(evidence["trials"])
+            evidence["win_rate"] = paired_summary(evidence["trials"], repeats)
             if "ablation" in evidence:
                 if evidence["decision"] == "pass":
                     # 只有出现组合收益才补齐消融；否则保留 insufficient_evidence，
@@ -2117,7 +2157,9 @@ class Evolution:
                     if self.runtime.is_cancelled(run):
                         raise Cancelled("Evolution cancelled before promotion")
                     live = self.runtime.config(project["id"])
-                    if not live["evolution"]["auto_promote"] or compatibility(live) != evidence["compatibility"]:
+                    if (not live["evolution"]["auto_promote"] or compatibility(live) != evidence["compatibility"]
+                            or (evidence["evidence_level"] != "real" and
+                                live["evolution"].get("allow_synthetic_promotion") is not True)):
                         evidence["reason"] = "Configuration changed; candidate retained for explicit revalidation"
                         self.save(candidate, "ready", evidence)
                         self.record_attempt(project["id"], signature, "ready", candidate, evidence["reason"])
@@ -2137,7 +2179,8 @@ class Evolution:
             else:
                 self.save(candidate, "ready" if state == "pass" else state, evidence)
             self.record_attempt(project["id"], signature, state, candidate, evidence["reason"])
-            return {"reason": evidence["reason"], "candidate": candidate, "status": state}
+            return {"reason": evidence["reason"], "candidate": candidate, "status": state,
+                    "evidence_level": evidence["evidence_level"]}
         except Exception as exc:
             evidence.update(decision="insufficient_evidence", reason=str(exc))
             outcome = "interrupted" if isinstance(exc, Cancelled) else "insufficient_evidence"
@@ -2263,6 +2306,9 @@ class Evolution:
                 sealed = plan.get("data", {}) if isinstance(plan, dict) else {}
                 if isinstance(sealed, dict) and sealed.get("selection_seed") and not selection["valid"]:
                     raise ValueError("Candidate selection cannot be reproduced from the sealed population")
+            if (sealed_evidence.get("evidence_level") in ("synthetic_only", "insufficient_real_evidence")
+                    and config["evolution"].get("allow_synthetic_promotion") is not True):
+                raise ValueError("Promotion requires consistent real-task wins across both splits")
             expected = sealed_evidence.get("compatibility")
             if expected and expected != compatibility(config):
                 raise ValueError("Candidate evidence is incompatible with current configuration")
@@ -2318,29 +2364,48 @@ class Evolution:
         return {"decision": "pass", "reason": "Paired quality improved without observed regressions; usage recorded separately"}
 
     @staticmethod
-    def decide(trials, config):
+    def validation_decision(trials, config, holdout_count):
         result = Evolution.split_decision(trials, config)
         if result["decision"] != "pass":
             return result
+        wins = paired_summary(trials, config["evolution"]["repeats"])["consistent_wins"]
+        p_min = 0.5 ** (wins + holdout_count)
+        if p_min > PROMOTION_SIGN_TEST_ALPHA:
+            return {"decision": "insufficient_evidence", "code": "evolution_holdout_unpromotable",
+                    "reason": "Even winning every holdout family cannot meet the promotion threshold",
+                    "validation_consistent_wins": wins, "holdout_families": holdout_count,
+                    "p_min": p_min, "sign_test_alpha": PROMOTION_SIGN_TEST_ALPHA}
+        return result
+
+    @staticmethod
+    def decide(trials, config):
+        summary = paired_summary(trials, config["evolution"]["repeats"])
+        wins = summary["consistent_wins"]
+        real_wins = summary["real_consistent_wins"]
+        real_splits = {row["split"] for row in summary["cohorts"].values()
+                       if row["outcome"] == "win" and row["source"] == "real"}
+        real_sufficient = (0.5 ** real_wins <= PROMOTION_SIGN_TEST_ALPHA and
+                           real_splits == {"validation", "holdout"})
+        level = ("synthetic_only" if trials and all(t.get("source") == "synthetic" for t in trials)
+                 else "real" if real_sufficient else "insufficient_real_evidence")
+        result = {**Evolution.split_decision(trials, config),
+                  **{key: summary[key] for key in ("consistent_wins", "partial_wins", "any_improvement")},
+                  "consistent_family_wins": wins, "real_consistent_wins": real_wins,
+                  "evidence_level": level, "real_sign_test_p": 0.5 ** real_wins, "sign_test_p": 0.5 ** wins}
+        if result["decision"] != "pass":
+            return result
         if {t["split"] for t in trials} != {"validation", "holdout"}:
-            return {"decision": "insufficient_evidence", "reason": "Both validation and holdout are required"}
-        families = {}
-        for i, trial in enumerate(trials):
-            families.setdefault(trial.get("case", str(i)), []).append(trial)
-        expected = set(range(config["evolution"]["repeats"]))
-        complete = all(len(g) == len(expected) and {t.get("repetition") for t in g} == expected and
-                       len({t["split"] for t in g}) == 1 for g in families.values())
-        enough = all(sum(g[0]["split"] == split for g in families.values()) >= config["evolution"]["min_cases_per_split"]
-                     for split in ["validation", "holdout"])
-        wins = sum(all(arm_decision(t["stable"]) == "fail" and arm_decision(t["candidate"]) == "pass" for t in group)
-                   for group in families.values())
+            return {**result, "decision": "insufficient_evidence", "reason": "Both validation and holdout are required"}
+        complete = not summary["unknown_identity_trials"] and not summary["inconclusive"]
+        enough = all(sum(row["split"] == split for row in summary["cohorts"].values())
+                     >= config["evolution"]["min_cases_per_split"] for split in ("validation", "holdout"))
         # Families, not repeated executions, are the independent units. With no losses,
         # a one-sided exact sign test still needs at least five consistent wins.
-        probability = 0.5 ** wins
+        probability = result["sign_test_p"]
         repeated = config["evolution"]["repeats"] >= PROMOTION_MIN_REPEATS and complete and enough
         if probability > PROMOTION_SIGN_TEST_ALPHA or not repeated:
-            return {"decision": "insufficient_evidence", "reason": "Too few independent, repeated improvements for promotion",
-                    "consistent_family_wins": wins, "sign_test_p": probability}
+            return {**result, "decision": "insufficient_evidence",
+                    "reason": "Too few independent, repeated improvements for promotion"}
         stable_tokens = sum(trial["stable"].get("tokens", 0) for trial in trials)
         candidate_tokens = sum(trial["candidate"].get("tokens", 0) for trial in trials)
         stable_seconds = sum(trial["stable"].get("seconds", 0) for trial in trials)
@@ -2352,7 +2417,7 @@ class Evolution:
         cost_ratio = candidate_tokens / stable_tokens if stable_tokens and cost_known else None
         latency_ratio = candidate_seconds / stable_seconds if stable_seconds else None
         if cost_ratio is not None and cost_ratio > config["evolution"]["max_cost_ratio"]:
-            return {"decision": "insufficient_evidence", "reason": "Candidate exceeds the configured token cost ratio",
+            return {**result, "decision": "insufficient_evidence", "reason": "Candidate exceeds the configured token cost ratio",
                     "cost_ratio": cost_ratio, "latency_ratio": latency_ratio}
         partial_usage = not cost_known and (stable_tokens > 0 or candidate_tokens > 0)
         result = {**result, "cost_ratio": cost_ratio, "latency_ratio": latency_ratio,
@@ -2361,8 +2426,10 @@ class Evolution:
                   "cost_warning": "" if cost_ratio is not None else
                                   "Usage is incomplete, so the candidate-to-stable token cost ratio is unknown and budget compliance cannot be determined" if partial_usage else
                                   "Token cost cannot be compared; quality evidence does not establish lower cost"}
-        return {**result, "consistent_family_wins": wins, "sign_test_p": probability,
-                "reason": "Repeated paired improvement on both splits without observed regressions"}
+        if not real_sufficient and config["evolution"].get("allow_synthetic_promotion") is not True:
+            return {**result, "decision": "insufficient_evidence", "code": level,
+                    "reason": "Promotion requires consistent real-task wins across both splits"}
+        return {**result, "reason": "Repeated paired improvement on both splits without observed regressions"}
 
     def save(self, candidate, status, evidence):
         if not hasattr(self, "_plan_keys"):
@@ -2384,7 +2451,7 @@ class Evolution:
                 evidence["selection_verification"] = self.verify_selection(plan.get("data", {}) if isinstance(plan, dict) else {})
                 if status == "evaluating" and not evidence["plan_verification"]["valid"]:
                     evidence["plan_verification"]["analysis"] = "planned_in_progress"
-            evidence["win_rate"] = paired_summary(trials)
+            evidence["win_rate"] = paired_summary(trials, planned_repeats(evidence))
             self._plan_keys[candidate] = cache_key
         if is_terminal:
             self._plan_keys.pop(candidate, None)

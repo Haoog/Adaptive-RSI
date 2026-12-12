@@ -2331,6 +2331,24 @@ test('evolution suites show exposure, independent cases and translated controlle
   assert.doesNotMatch(exhausted, /Validation or holdout exposure limit reached/);
 });
 
+test('fresh holdout availability comes from individual cases in both languages', () => {
+  const page=browser();
+  const i18n=fs.readFileSync(path.join(__dirname,'../adaptive_rsi/web/i18n.js'),'utf8');
+  vm.runInContext(i18n.slice(0,i18n.indexOf('const staticText =')),page.context);
+  vm.runInContext(`language='zh-CN';projectId='a';view='evolution';loadedStateSections.analyticsProject='a';
+    state={...initialState,config:{evolution:{max_holdout_uses:3}},projects:[],
+      cases:[{project:'a',split:'holdout',count:3,uses:3,fresh:0}]};renderEvolution()`,page.context);
+  const holdout=()=>textOf(page.node('suite-summary').children[2]);
+  assert.match(holdout(),/可用新鲜样本 · 0/);
+  assert.match(holdout(),/已用 3\/9/);
+  vm.runInContext("language='en';renderEvolution()",page.context);
+  assert.match(holdout(),/Fresh cases available · 0/);
+  vm.runInContext("state.cases[0].fresh=2;renderEvolution()",page.context);
+  assert.match(holdout(),/Fresh cases available · 2/);
+  vm.runInContext("delete state.cases[0].fresh;renderEvolution()",page.context);
+  assert.match(holdout(),/Fresh cases available · Unknown/i);
+});
+
 test('experiment evidence drawer renders the promotion review diff and limitations', async () => {
   const page = browser();
   page.context.fetch = async url => {

@@ -188,6 +188,92 @@ PR_FIELDS = ("url,state,headRefOid,headRefName,headRepository,headRepositoryOwne
              "mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,mergeCommit,mergedAt,isDraft,comments,reviews")
 
 
+def pr_versions(outcome, policy, original=None):
+    """Keep B0 and A0 immutable when the system advances its published head."""
+    versions = _dict_field(outcome, "pr_versions")
+    if not versions:
+        initial = original if isinstance(original, dict) and original.get("head") and original.get("base") else policy
+        versions = {"base_sha": initial["base"], "initial_candidate_sha": initial["head"],
+                    "agent_revised_sha": None, "external_head_sha": None, "external_heads": [],
+                    "merge_sha": None, "post_merge_outcome": None}
+        outcome["pr_versions"] = versions
+    if policy["head"] != versions.get("initial_candidate_sha"):
+        versions["agent_revised_sha"] = policy["head"]
+    return versions
+
+
+def _observe_takeover(store, run, outcome, policy, pr, now, sealed_target):
+    """Classify the final head independently of how many open snapshots we saw."""
+    versions = pr_versions(outcome, policy)
+    head = pr.get("headRefOid")
+    external = isinstance(head, str) and bool(head) and head != policy["head"]
+    state = pr.get("state")
+    merged = state == "MERGED"
+    target_matches = sealed_target and pr.get("baseRefName", policy["branch"]) == policy["branch"]
+    if state in ("OPEN", "MERGED", "CLOSED"):
+        outcome["remote_merged"] = merged
+    if merged:
+        oid = _dict_field(pr, "mergeCommit").get("oid")
+        versions["merge_sha"] = oid if isinstance(oid, str) and oid else None
+        outcome.update(merge_target_verified=bool(target_matches),
+                       merged_initial_candidate=bool(target_matches and head == versions.get("initial_candidate_sha")),
+                       merged_verified_candidate=bool(target_matches and head == policy["head"]),
+                       includes_external_changes=external if head else None)
+    if external:
+        observed = head[:64]
+        history = versions.get("external_heads")
+        history = history if isinstance(history, list) else []
+        if not history or history[-1] != observed:
+            versions["external_heads"] = [*history[-31:], observed]
+        versions["external_head_sha"] = observed
+        outcome["human_takeover"] = True
+        outcome["delivery_stale"] = stale_reason(pr, policy)
+    if not outcome.get("human_takeover"):
+        return False
+    # A restored head stays read-only until closure. At merge time only the
+    # actual final head determines whether the verified candidate landed.
+    if merged and head == policy["head"]:
+        return False
+    _clear_ci_inconclusive(outcome)
+    details = delivery_checks(pr)
+    if details:
+        outcome["delivery_checks"] = details
+    else:
+        outcome.pop("delivery_checks", None)
+    outcome.update(delivery_status="human_takeover", close_pending=False)
+    target = run["state"]
+    task_state = None
+    if merged:
+        outcome["merged_by_local"] = False
+        _record_github_merge_time(outcome, pr)
+        if versions["merge_sha"] and head:
+            outcome.update(merged_sha=versions["merge_sha"], merged_at=now, delivery_status="unverified_merge")
+            target, task_state = "unverified_merge", "blocked"
+        else:
+            outcome["delivery_status"] = "merge_sha_pending"
+    elif state == "CLOSED":
+        outcome["delivery_status"] = "closed"
+        target, task_state = "pr_closed", "pr_closed"
+    encoded = encode(outcome)
+    with store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        live = db.execute("SELECT state,result FROM runs WHERE id=?", (run["id"],)).fetchone()
+        if not live or live["state"] != run["state"]:
+            return True
+        if live["result"] != encoded or target != run["state"]:
+            db.execute("UPDATE runs SET state=?,result=? WHERE id=?", (target, encoded, run["id"]))
+        db.execute("DELETE FROM settings WHERE key=?", ("merge-intent:" + run["id"],))
+        if task_state or run["state"] == "superseded":
+            # A prior automatic retry may already have queued the old task.
+            # A newer attempt owns its state and is never rewritten here.
+            db.execute("UPDATE tasks SET state=?,updated=? WHERE id=? AND state IN ('pr_open','queued') "
+                       "AND NOT EXISTS (SELECT 1 FROM runs WHERE task=? AND (started>? OR (started=? AND id>?)))",
+                       (task_state or "blocked", now, run["task"], run["task"],
+                        run["started"], run["started"], run["id"]))
+    store.remote_wait(run["id"], None, now)
+    return True
+
+
 def _record_github_merge_time(outcome, pr):
     value = pr.get("mergedAt")
     if not isinstance(value, str) or not re.fullmatch(
@@ -669,7 +755,7 @@ def _observe_ci_inconclusive(outcome, pr, head, now, details):
 
 def merge_gate(pr, head, base):
     if pr["headRefOid"] != head:
-        return "stale"
+        return "human_takeover" if pr["headRefOid"] else "waiting"
     if pr["baseRefOid"] != base:
         # 目标分支前进不等于候选失败：保留同一 PR，先更新分支再重跑检查。
         return "behind"
@@ -976,6 +1062,9 @@ def update_behind(runtime, project, run, outcome, policy, repo, now, pr, cancell
         newer = store.one("SELECT 1 FROM runs WHERE task=? AND (started>? OR (started=? AND id>?))",
                           (run["task"], run["started"], run["started"], run["id"]))
         fresh = pr_view(repo, outcome["pr"])
+        if (fresh.get("headRefOid") not in (policy["head"], intent["new_policy"]["head"]) and
+                _observe_takeover(store, run, outcome, policy, fresh, now, True)):
+            return "human_takeover"
         if (not live_run or live_run["state"] != "pr_open" or not task or task["state"] != "pr_open" or newer or
                 _json_object(live_run["result"]).get("pr") != outcome["pr"] or
                 not _dict_field(_json_object(live_run["config"]), "delivery").get("auto_merge") or
@@ -1010,9 +1099,13 @@ def update_behind(runtime, project, run, outcome, policy, repo, now, pr, cancell
             return "waiting"
     # Do not assume a successful process exit or an exception reveals remote state.
     fresh = pr_view(repo, outcome["pr"])
-    _, pending = _reconcile_branch_update(store, run, policy, repo, fresh)
+    updated, pending = _reconcile_branch_update(store, run, policy, repo, fresh)
     if pending:
+        if (fresh.get("headRefOid") not in (policy["head"], intent["new_policy"]["head"]) and
+                _observe_takeover(store, run, outcome, policy, fresh, now, True)):
+            return "human_takeover"
         return "waiting"
+    pr_versions(outcome, updated)
     outcome.pop("delivery_update_blocked", None)
     outcome.pop("rebase_attempts", None)
     outcome.pop("rebase_retry_at", None)
@@ -1368,6 +1461,7 @@ def publish(runtime, project, task, run, workspace, config):
             if not isinstance(receipt, dict):
                 receipt = {}
             receipt["pr"] = url
+            pr_versions(receipt, binding)
             state = "superseded" if original["state"] == "superseded" else "pr_open"
             if state == "superseded":
                 receipt.update(replanned=True, close_pending=True)
@@ -1516,8 +1610,10 @@ CLOSE_RETRY_MAX = 3600
 
 # 关闭意图只在未放弃时参与轮询；终态行退出查询，不再触碰远端。
 _CLOSE_PENDING = ("(r.state='superseded' AND json_valid(r.result) "
-                  "AND json_extract(r.result,'$.close_pending')=1 "
-                  "AND coalesce(json_extract(r.result,'$.close_abandoned'),'')='')")
+                  "AND ((json_extract(r.result,'$.close_pending')=1 "
+                  "AND coalesce(json_extract(r.result,'$.close_abandoned'),'')='') "
+                  "OR (json_extract(r.result,'$.human_takeover')=1 AND "
+                  "json_extract(r.result,'$.delivery_status') IN ('human_takeover','merge_sha_pending'))))")
 
 
 def _write_retry_delay(attempts):
@@ -1557,9 +1653,24 @@ def _close_superseded_pr(store, run, outcome, repo, pr, cancelled, now, generati
     """
     # A failed/lost response leaves the intent durable. Always observe remote state
     # before retrying, including manual closes and merges while the worker was down.
+    # Some callers refresh the PR after detaching the task. Recheck that
+    # snapshot as well so a push during the replan cannot trigger a close.
+    policy = store.setting("delivery:" + run["id"])
+    if not isinstance(policy, dict) or not all(policy.get(key) for key in ("head", "branch", "base")):
+        return False
+    if pr.get("headRefOid") and pr["headRefOid"] != policy["head"]:
+        sealed = store.setting("run-baseline:" + run["id"]) == {
+            "repository": repo, "branch": policy["branch"], "sha": policy["base"]}
+        if _observe_takeover(store, {**run, "state": "superseded"}, outcome, policy, pr, now, sealed):
+            return False
     if outcome.get('generation_replan') and (
             not generation_admitted or not generation_admitted(pr)):
         return
+    if pr["state"] == "MERGED" and not outcome.get("remote_merged"):
+        # A new merge may have appeared between the gate and the close read.
+        sealed = outcome.get("generation_replan") or store.setting("run-baseline:" + run["id"]) == {
+            "repository": repo, "branch": policy["branch"], "sha": policy["base"]}
+        _observe_takeover(store, {**run, "state": "superseded"}, outcome, policy, pr, now, sealed)
     if pr["state"] == "OPEN":
         if cancelled():
             return
@@ -1897,6 +2008,9 @@ def _recover_superseded_receipt(runtime, project, run, config, now):
             outcome['delivery_recovery_checked'] = True
             pr = matches[0]
             outcome.update(pr=pr['url'], replanned=True, close_pending=pr['state'] == 'OPEN')
+            original = setting(db, "delivery-candidate:" + run["id"])
+            versions = pr_versions(outcome, {"head": head, "base": published_base}, original)
+            outcome["remote_merged"] = pr["state"] == "MERGED"
             if pr['state'] != 'OPEN':
                 outcome['close_status'] = pr['state'].lower()
             if pr['state'] == 'MERGED':
@@ -1905,7 +2019,10 @@ def _recover_superseded_receipt(runtime, project, run, config, now):
                 previous_status = outcome.get('delivery_status')
                 merge_commit = pr.get('mergeCommit')
                 oid = merge_commit.get('oid') if isinstance(merge_commit, dict) else None
-                outcome.update(delivery_status='merged', merged_at=now, close_pending=False)
+                outcome.update(delivery_status='merged', merged_at=now, close_pending=False, remote_merged=True,
+                               merge_target_verified=True, merged_verified_candidate=True, includes_external_changes=False,
+                               merged_initial_candidate=head == versions["initial_candidate_sha"])
+                versions["merge_sha"] = oid if isinstance(oid, str) and oid else None
                 if isinstance(oid, str) and oid:
                     outcome['merged_sha'] = oid
                     _record_github_merge_time(outcome, pr)
@@ -1977,6 +2094,9 @@ def _finish_merge(runtime, project, run, outcome, config, now, active_run, track
              (lambda: runtime.is_cancelled(active)) if active else None,
              shared=shared)
     from .release import advance
+    from .telemetry import merge_attribution
+    if isinstance(outcome.get("pr_versions"), dict):
+        outcome["pr_versions"]["post_merge_outcome"] = merge_attribution(outcome)["postmerge_state"]
     outcome["automation"] = advance(runtime, project, run, outcome, tracking_cancelled)
     _persist_result(store, run, outcome)
 
@@ -2151,6 +2271,28 @@ def tick(runtime, now=None, project_id=None, active_run=None):
                 pr = pr_view(repo, pr_url)
             if run["state"] in ["pr_open", "superseded"] and pr is None:
                 continue
+            if pr is not None:
+                # First reconcile a journaled push. Feedback, retries and close
+                # intents must never act on an externally updated head.
+                if not outcome.get("pr_versions"):
+                    pr_versions(outcome, policy, store.setting("delivery-candidate:" + run["id"]))
+                update_intent = store.setting("delivery-update:" + run["id"])
+                if run["state"] == "pr_open" and isinstance(update_intent, dict):
+                    policy, pending_update = _reconcile_branch_update(store, run, policy, repo, pr)
+                    if not pending_update:
+                        outcome.pop("delivery_update_blocked", None)
+                    identity = store.setting("run-baseline:" + run["id"])
+                    sealed_target = identity == {"repository": repo, "branch": policy["branch"], "sha": policy["base"]}
+                    if (pending_update and pr.get("state") == "OPEN" and
+                            pr.get("headRefOid") in (policy["head"], _dict_field(update_intent, "new_policy").get("head"))
+                            and not _update_pr_identity(pr, repo, policy["branch"], update_intent.get("head_branch"),
+                                                        policy["head"])):
+                        _clear_ci_inconclusive(outcome)
+                        outcome["delivery_status"] = "waiting"
+                        _persist_result(store, run, outcome)
+                        continue
+                if _observe_takeover(store, run, outcome, policy, pr, now, sealed_target):
+                    continue
             feedback_keys = []
             inline_pending = False
             if run["state"] == "pr_open":
@@ -2206,19 +2348,6 @@ def tick(runtime, now=None, project_id=None, active_run=None):
                                   active_run, tracking_cancelled, tick_baselines)
                 continue
             if run["state"] == "pr_open":
-                update_intent = store.setting("delivery-update:" + run["id"])
-                if isinstance(update_intent, dict):
-                    policy, pending_update = _reconcile_branch_update(store, run, policy, repo, pr)
-                    if not pending_update:
-                        outcome.pop("delivery_update_blocked", None)
-                    if pending_update and pr.get("state") == "OPEN" and not _update_pr_identity(
-                            pr, repo, policy["branch"], update_intent.get("head_branch"), policy["head"]):
-                        _clear_ci_inconclusive(outcome)
-                        outcome["delivery_status"] = "waiting"
-                        _persist_result(store, run, outcome)
-                        continue
-                    identity = store.setting("run-baseline:" + run["id"])
-                    sealed_target = identity == {"repository": repo, "branch": policy["branch"], "sha": policy["base"]}
                 gate = merge_gate(pr, policy["head"], policy["base"])
                 if pr.get("baseRefName", policy["branch"]) != policy["branch"] or (
                         config["delivery"]["base_branch"] and config["delivery"]["base_branch"] != policy["branch"]):
@@ -2308,6 +2437,8 @@ def tick(runtime, now=None, project_id=None, active_run=None):
                                     if not isinstance(result, dict):
                                         result = {}
                                     result["reverted_by"] = run["id"]
+                                    if isinstance(result.get("pr_versions"), dict):
+                                        result["pr_versions"]["post_merge_outcome"] = "reverted"
                                     prior_feedback = result.get("feedback")
                                     if not isinstance(prior_feedback, dict):
                                         prior_feedback = {}
@@ -2353,6 +2484,8 @@ def tick(runtime, now=None, project_id=None, active_run=None):
                     if gate == "behind" and authorized and not tracking_cancelled():
                         # 基线前进：先更新同一 PR 的分支再重跑检查，不再关闭重排整轮。
                         gate = update_behind(runtime, project, run, outcome, policy, repo, now, pr, tracking_cancelled)
+                        if gate == "human_takeover":
+                            continue
                     outcome["delivery_status"] = "waiting" if gate == "behind" else gate
                     intent_key = "merge-intent:" + run["id"]
                     intent = _merge_intent(store.setting(intent_key), policy["head"])
@@ -2484,7 +2617,7 @@ def tick(runtime, now=None, project_id=None, active_run=None):
                 store.remote_wait(run["id"], status if status in ["waiting_ci", "waiting_review", "waiting", "merge_submitted"] else None, now)
                 if not _persist_result(store, run, outcome, ci_attention=ci_attention) and ci_attention:
                     continue
-            if outcome.get("merged_sha"):
+            if run["state"] == "merged" and outcome.get("merged_sha"):
                 _finish_merge(runtime, project, run, outcome, config, now,
                               active_run, tracking_cancelled, tick_baselines)
             _persist_result(store, run, outcome)

@@ -331,7 +331,7 @@ class DeliveryLoopTest(unittest.TestCase):
         good = {"headRefOid": "head", "baseRefOid": "base", "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
                 "reviewDecision": "", "statusCheckRollup": [{"conclusion": "SUCCESS"}]}
         self.assertEqual(merge_gate(good, "head", "base"), "ready")
-        for values, state in [({"headRefOid": "other"}, "stale"), ({"baseRefOid": "other"}, "behind"),
+        for values, state in [({"headRefOid": "other"}, "human_takeover"), ({"baseRefOid": "other"}, "behind"),
                               ({"mergeable": "CONFLICTING"}, "waiting"), ({"reviewDecision": "REVIEW_REQUIRED"}, "waiting_review"),
                               ({"statusCheckRollup": []}, "waiting_ci"),
                               ({"statusCheckRollup": [{"conclusion": "FAILURE"}]}, "ci_failed"),
@@ -1987,6 +1987,13 @@ print('BOUNDARIES_OK')
         self.assertEqual(self.store.one("SELECT state FROM runs WHERE id=?", (run["id"],))["state"], "merged")
         self.assertEqual(self.store.setting("delivery:" + run["id"])["head"], pr["headRefOid"])
         self.assertIsNone(self.store.setting("delivery-update:" + run["id"]))
+        receipt = self.saved_result(run)
+        self.assertEqual(receipt["pr_versions"]["initial_candidate_sha"], old_head)
+        self.assertEqual(receipt["pr_versions"]["agent_revised_sha"], pr["headRefOid"])
+        self.assertIsNone(receipt["pr_versions"]["external_head_sha"])
+        self.assertTrue(receipt["merged_verified_candidate"])
+        self.assertFalse(receipt["merged_initial_candidate"])
+        self.assertFalse(receipt["includes_external_changes"])
 
     def test_closed_pr_is_recorded_when_update_intent_is_pending(self):
         run, workspace, new_base = self.behind_fixture()
@@ -2008,6 +2015,21 @@ print('BOUNDARIES_OK')
             tick(self.runtime, 1100)
         command.assert_not_called()
         self.assertEqual(self.store.one("SELECT state FROM runs WHERE id=?", (run["id"],))["state"], "pr_closed")
+
+    def test_external_push_during_base_refresh_is_read_only_immediately(self):
+        run, workspace, new_base = self.behind_fixture()
+        pr = {**self.pr_row("https://github.com/example/project/pull/1", git(workspace, "rev-parse", "HEAD")),
+              "baseRefOid": new_base, "headRefName": "fix/rsi-candidate",
+              "headRepositoryOwner": {"login": "example"}, "headRepository": {"nameWithOwner": "example/project"}}
+        calls = []
+        with patch("adaptive_rsi.delivery.baseline", return_value=(str(self.repo), new_base, "main")), \
+                patch("adaptive_rsi.delivery.pr_view", side_effect=[pr, dict(pr, headRefOid="external")]), \
+                patch("adaptive_rsi.delivery.github_git", side_effect=self.behind_remote(calls)), \
+                patch("adaptive_rsi.delivery.checked") as command:
+            tick(self.runtime, 1000)
+        self.assertNotIn("push", calls)
+        command.assert_not_called()
+        self.assertEqual(self.saved_result(run)["delivery_status"], "human_takeover")
 
     def test_revoked_authorization_during_fetch_prevents_push(self):
         run, workspace, new_base = self.behind_fixture()
@@ -2092,13 +2114,86 @@ print('BOUNDARIES_OK')
         return [row["message"] for row in self.store.query(
             "SELECT message FROM events WHERE run=? AND kind='delivery_superseded' ORDER BY seq", (run["id"],))]
 
+    def test_external_merge_attribution_is_independent_of_poll_order(self):
+        run = self.stale_run()
+        original = self.store.one("SELECT result FROM runs WHERE id=?", (run["id"],))["result"]
+        pr = {"state": "OPEN", "headRefOid": self.STALE_MOVED_HEAD, "baseRefOid": self.STALE_BASE,
+              "baseRefName": "main", "statusCheckRollup": [{"conclusion": "FAILURE", "name": "test"}],
+              "reviewDecision": "CHANGES_REQUESTED"}
+        merged = {**pr, "state": "MERGED", "mergeCommit": {"oid": "a" * 40}, "mergedAt": "2026-12-07T10:00:00Z"}
+        receipts = []
+        with patch("adaptive_rsi.delivery.checked") as remote, patch("adaptive_rsi.delivery.feedback") as feedback, \
+                patch("adaptive_rsi.release.advance") as release:
+            for index, snapshots in enumerate(([pr, merged], [merged])):
+                self.store.execute("UPDATE runs SET result=?,state='pr_open' WHERE id=?", (original, run['id']))
+                self.store.execute("UPDATE tasks SET state='pr_open' WHERE id=?", (run['task'],))
+                self.store.put_setting("merge-intent:" + run["id"], {"head": self.STALE_HEAD})
+                for offset, snapshot in enumerate(snapshots):
+                    with patch("adaptive_rsi.delivery.pr_view", return_value=snapshot):
+                        tick(self.runtime, 1796638000 + 600 * index + 65 * offset)
+                    saved = self.saved_result(run)
+                    if snapshot["state"] == "OPEN":
+                        self.assertEqual(saved["delivery_status"], "human_takeover")
+                        self.assertFalse(saved["remote_merged"])
+                        self.assertEqual(self.store.one("SELECT state FROM tasks WHERE id=?", (run['task'],))['state'], 'pr_open')
+                self.assertEqual(self.store.one("SELECT state FROM runs WHERE id=?", (run['id'],))['state'], 'unverified_merge')
+                self.assertTrue(saved["remote_merged"])
+                self.assertFalse(saved["merged_verified_candidate"])
+                self.assertTrue(saved["includes_external_changes"])
+                self.assertFalse(saved["merged_by_local"])
+                self.assertEqual(saved["merged_sha"], "a" * 40)
+                self.assertEqual(saved["pr_versions"], {
+                    "base_sha": self.STALE_BASE, "initial_candidate_sha": self.STALE_HEAD, "agent_revised_sha": None,
+                    "external_head_sha": self.STALE_MOVED_HEAD, "external_heads": [self.STALE_MOVED_HEAD],
+                    "merge_sha": "a" * 40, "post_merge_outcome": None})
+                self.assertIsNone(self.store.setting("merge-intent:" + run["id"]))
+                receipts.append({k: v for k, v in saved.items() if k != "merged_at"})
+        self.assertEqual(receipts[0], receipts[1])
+        remote.assert_not_called()
+        feedback.assert_not_called()
+        release.assert_not_called()
+
+    def test_takeover_preserves_multiple_heads_and_stays_read_only_until_closed(self):
+        run = self.tracked_pr()
+        pr = {**self.pr_row("https://github.com/example/project/pull/1", "external1"), "reviewDecision": "APPROVED"}
+        with patch("adaptive_rsi.delivery.checked") as remote, patch("adaptive_rsi.delivery.baseline") as fetch:
+            for i, head in enumerate(("external1", "external2", "external2", "head")):
+                with patch("adaptive_rsi.delivery.pr_view", return_value=dict(pr, headRefOid=head)):
+                    tick(self.runtime, 1000 + 100 * i)
+                self.assertEqual(self.saved_result(run)["delivery_status"], "human_takeover")
+            with patch("adaptive_rsi.delivery.pr_view", return_value=dict(pr, state="CLOSED", headRefOid="external2")):
+                tick(self.runtime, 1500)
+        remote.assert_not_called()
+        fetch.assert_not_called()
+        self.assertEqual(self.saved_result(run)["pr_versions"]["external_heads"], ["external1", "external2"])
+        self.assertEqual(self.store.one("SELECT state FROM tasks WHERE id=?", (run['task'],))['state'], 'pr_closed')
+
+    def test_takeover_during_close_recheck_freezes_replan_and_retries_missing_merge_sha(self):
+        run = self.tracked_pr()
+        self.runtime.configure({"limits": {"retries": 3}}, self.project)
+        first = {"state": "OPEN", "headRefOid": "head", "baseRefOid": "base", "baseRefName": "release"}
+        changed = dict(first, headRefOid="external", baseRefName="main")
+        with patch("adaptive_rsi.delivery.checked") as remote, patch("adaptive_rsi.delivery.pr_view",
+                side_effect=[first, changed, dict(changed, state="MERGED"),
+                             dict(changed, state="MERGED", mergeCommit={"oid": "a" * 40})]):
+            tick(self.runtime, 1000)
+            self.assertEqual(self.saved_result(run)["delivery_status"], "human_takeover")
+            self.assertFalse(self.saved_result(run)["close_pending"])
+            self.assertEqual(self.store.one("SELECT state FROM tasks WHERE id=?", (run['task'],))['state'], 'blocked')
+            tick(self.runtime, 1100)
+            self.assertEqual(self.saved_result(run)["delivery_status"], "merge_sha_pending")
+            tick(self.runtime, 1200)
+            self.assertEqual(self.saved_result(run)["delivery_status"], "unverified_merge")
+            self.assertEqual(self.saved_result(run)["merged_sha"], "a" * 40)
+        remote.assert_not_called()
+
     def test_stale_head_mismatch_records_cause_and_truncated_identities(self):
         run = self.stale_run()
         pr = {"state": "OPEN", "headRefOid": self.STALE_MOVED_HEAD, "baseRefOid": self.STALE_BASE,
               "baseRefName": "main", "statusCheckRollup": [{"conclusion": "SUCCESS"}]}
         self.stale_tick(pr)
         result = self.saved_result(run)
-        self.assertEqual(result["delivery_status"], "stale")
+        self.assertEqual(result["delivery_status"], "human_takeover")
         self.assertEqual(result["delivery_stale"], {
             "cause": "head",
             "expected_head": self.STALE_HEAD[:12], "observed_head": self.STALE_MOVED_HEAD[:12],
@@ -2106,11 +2201,8 @@ print('BOUNDARIES_OK')
             "expected_branch": "main", "observed_branch": "main"})
         # 纯 stale 且无失败检查：旧明细仍要清掉，避免面板显示上一 tick 的结果。
         self.assertNotIn("delivery_checks", result)
-        events = self.superseded_events(run)
-        self.assertEqual(len(events), 1)
-        self.assertIn("cause=head", events[0])
-        self.assertIn("close=close_submitted", events[0])
-        self.assertEqual(self.store.one("SELECT state FROM runs WHERE id=?", (run["id"],))["state"], "superseded")
+        self.assertEqual(self.superseded_events(run), [])
+        self.assertEqual(self.store.one("SELECT state FROM runs WHERE id=?", (run["id"],))["state"], "pr_open")
 
     @unittest.skip("基线前进现在由 #415 更新同一 PR 分支后重跑检查，不再进入 stale/feedback_replan；"
                    "保留该来源的特性见交付 stale 的其他成因测试")

@@ -1288,12 +1288,13 @@ class RuntimeSafetyTest(unittest.TestCase):
         directory.mkdir()
         observed = []
         def execute(*args, **kwargs):
+            # Ties now stop at validation. Supply consistent gains to exercise both
+            # orders across both splits while keeping the real promotion decision.
             observed.append(args[5].name)
-            return {"decision": "pass", "review": {"decision": "pass"}}
-        with patch.object(self.runtime, "execute_candidate", side_effect=execute), \
-                patch.object(Evolution, "split_decision", return_value={"decision": "pass"}), \
-                patch.object(Evolution, "decide", return_value={"decision": "insufficient_evidence", "reason": "test only"}):
+            return {"decision": "pass" if args[5].name == "candidate" else "fail"}
+        with patch.object(self.runtime, "execute_candidate", side_effect=execute):
             result = evolution.propose_and_evaluate(self.runtime.project(self.project), self.repo, directory, run)
+        self.assertEqual((result["status"], result["evidence_level"]), ("insufficient_evidence", "synthetic_only"))
         trials = json.loads(self.store.one("SELECT evidence FROM candidates WHERE id=?", (result["candidate"],))["evidence"])["trials"]
         self.assertEqual([t["order"] for t in trials], [["stable", "candidate"], ["candidate", "stable"]] * 6)
         self.assertEqual(observed, [v for t in trials for v in t["order"]])

@@ -1089,7 +1089,11 @@ class Runtime(Maintenance):
                                 encode(receipt), now))
             if not automatic:
                 publication = db.execute("SELECT state FROM tasks WHERE id=?", (task,)).fetchone()
-                data = {"task": original["task"], "candidate": run_id, "reason": reason,
+                # Only a per-candidate user decision contributes a positive observation.
+                # Commit it with the approval, without changing the sealed run result.
+                from .evolution import Evolution
+                Evolution(self).monitor(original["project"], True, original, db=db)
+                data = {"task": original["task"], "candidate": run_id, "reason": reason, "user_adopted": True,
                         "approval": receipt, "before": {"candidate_state": original["state"]},
                         "after": {"publication_task": task, "publication_state": publication["state"]}}
                 db.execute("INSERT INTO events(project,run,kind,message,data,created) "
@@ -2107,8 +2111,11 @@ class Runtime(Maintenance):
                          outcome.get('summary', ''), encode({'run': run['id'], 'base': run['base']}),
                          run['ended'] + 30 * 86400, run['ended']))
             elif step == 'monitor':
-                # monitor 内部按 run['id'] 在 candidates.evidence.monitor.runs 去重，重放是只读空转。
-                self.monitor_strategy(run['project'], True, run)
+                # Recover an older explicit approval. A pipeline pass or policy grant
+                # alone must never enter the strategy observation window.
+                if self.store.one("SELECT 1 FROM events WHERE project=? AND run=? AND kind='delivery_approved'",
+                                  (run['project'], run['id'])):
+                    self.monitor_strategy(run['project'], True, run)
             else:
                 # maybe_evolve 内部用持久化的 last-evolution: 计数与 evolution-attempt: 签名去重。
                 self.maybe_evolve(run['project'], config)
@@ -2474,42 +2481,35 @@ class Runtime(Maintenance):
             generations[row["id"]] = row["created"]
         return result, generations
 
-    def memories(self, project, text, extra=None):
-        """Retrieve verified skills for active strategies matching text, plus optional extra candidate skills.
+    def memories(self, project, text, extra=None, active_ids=None):
+        """Rank temporary and published skills within the same production budgets."""
+        from .context import related
+        from .evolution import Evolution, SKILL_CONTENT_LIMIT
 
-        Candidate skills in ``extra`` are subjected to the same relevance ranking,
-        per-skill character limit, and context.related() limit and character budget
-        as promoted verified skills.
-        """
+        # A newly published row also occupies one place in the 50-row lookup.
         rows = self.store.query("SELECT * FROM skills WHERE project=? AND status='verified' AND expires>? "
                                 "ORDER BY created DESC LIMIT 50", (project, time.time()))
-        active = {c["id"] for c in self.active_strategies(project)}
-        from .context import related
-        lower = text.lower()
+        active = ({c["id"] for c in self.active_strategies(project)} if active_ids is None else active_ids)
         eligible = []
-        for r in rows:
-            # evidence/triggers 各只解析一次，供过滤与输出复用。
-            evidence = decode_object(r["evidence"])
-            try:
-                triggers = json.loads(r["triggers"])
-            except (ValueError, TypeError):
-                continue
-            if not isinstance(triggers, list) or any(not isinstance(t, str) for t in triggers):
-                continue
-            if evidence.get("candidate") in active and any(t.lower() in lower for t in triggers if t.strip()):
-                eligible.append({"content": r["content"][:2000], "evidence": evidence,
-                                 "created": r["created"], "triggers": triggers})
-        if extra:
-            # 候选技能不额外放宽任何条件：并入同一批 eligible 后，由 related() 决定
-            # 是否命中、排序位置以及 limit/字符上限，与已验证技能走同一条规则。
-            for item in extra:
-                triggers = item.get("triggers", [])
-                if not isinstance(triggers, list):
+        pool = [(item, True) for item in extra or ()] + [(row, False) for row in rows]
+        for row, temporary in pool[:50]:
+            if temporary:
+                evidence = row.get("evidence", {})
+                triggers = row.get("triggers")
+            else:
+                evidence = decode_object(row["evidence"])
+                if evidence.get("candidate") not in active:
                     continue
-                eligible.append({"content": str(item.get("content", ""))[:2000],
-                                 "evidence": item.get("evidence", {}),
-                                 "created": item.get("created", time.time()),
-                                 "triggers": [t for t in triggers if isinstance(t, str) and t.strip()]})
+                try:
+                    triggers = json.loads(row["triggers"])
+                except (ValueError, TypeError):
+                    continue
+            if (not isinstance(triggers, list) or any(not isinstance(t, str) for t in triggers)
+                    or not Evolution.skill_relevant(triggers, text)):
+                continue
+            eligible.append({"content": str(row.get("content", ""))[:SKILL_CONTENT_LIMIT],
+                             "evidence": evidence, "created": row.get("created", time.time()),
+                             "triggers": triggers})
         return related(eligible, text)
 
     def invoke(self, role, text, workspace, run, cancel=None):
@@ -2696,7 +2696,8 @@ class Runtime(Maintenance):
                     # 批准之后、发布之前取消或重试源任务时，授权不再成立。
                     raise Cancelled("Source task is " + (source_task["state"] if source_task else "missing") +
                                     "; publishing stopped")
-                from .delivery import StaleCandidate
+                from .delivery import StaleCandidate, pr_versions
+                from .delivery_approval import setting
                 try:
                     url = self.publish(project, source_task, original, candidate, config)
                 except StaleCandidate as exc:
@@ -2730,6 +2731,9 @@ class Runtime(Maintenance):
                     if not isinstance(outcome, dict):
                         outcome = {}
                     outcome["pr"] = url
+                    policy = setting(db, "delivery:" + original["id"])
+                    if isinstance(policy, dict) and policy.get("head") and policy.get("base"):
+                        pr_versions(outcome, policy)
                     # 已发 PR 的回执必须落盘，但不能把重试后的新任务改回 pr_open。
                     state = "pr_open" if current["state"] in ["awaiting_approval", "pr_open"] else "superseded"
                     if state == "superseded":

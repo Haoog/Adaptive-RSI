@@ -169,6 +169,9 @@ class RuntimePublicationTest(PublicationFixture):
         self.assertEqual(push['head'], record['commit'])
         self.assertEqual(git(self.remote.bare, 'rev-parse', 'refs/heads/' + push['branch']), record['commit'])
         self.assertNotEqual(record['commit'], self.binding['head'])
+        versions = json.loads(self.original()['result'])['pr_versions']
+        self.assertEqual((versions['base_sha'], versions['initial_candidate_sha'], versions['agent_revised_sha']),
+                         (self.base, self.binding['head'], record['commit']))
         self.assertEqual(record['parent'], self.current)
         self.assertEqual(self.original()['state'], 'pr_open')
         self.assertEqual(self.store.one('SELECT state FROM tasks WHERE id=?', (self.task['id'],))['state'], 'pr_open')
@@ -646,7 +649,7 @@ class PublishedGenerationAdvanceTest(PublicationFixture):
         self.tick_local(11000)
         self.assertEqual(self.original()['state'], 'superseded')
 
-    def assert_second_observation_refused(self, mutate):
+    def assert_second_observation_refused(self, mutate, *, takeover=False):
         record = self.advance_published()
         policy = self.store.setting('delivery:' + self.run['id'])
         intent = self.store.setting('delivery-push:' + self.run['id'])
@@ -665,22 +668,28 @@ class PublishedGenerationAdvanceTest(PublicationFixture):
             self.assertEqual(len(observations), 2)
             self.assertEqual(observations[0], record['commit'])
             self.assertEqual(row['state'], 'superseded')
-            self.assertTrue(outcome['close_pending'])
-            self.assertIn('close_blocked_reason', outcome)
+            self.assertEqual(outcome.get('human_takeover', False), takeover)
+            if takeover:
+                self.assertEqual(outcome['delivery_status'], 'human_takeover')
+                self.assertFalse(outcome['close_pending'])
+            else:
+                self.assertTrue(outcome['close_pending'])
+                self.assertIn('close_blocked_reason', outcome)
             self.assertNotIn('close_attempts', outcome)
             self.assertEqual(self.store.one('SELECT state FROM tasks WHERE id=?', (row['task'],))['state'], 'blocked')
             # 退避后仍不能将不明身份当作已结束，也不能重新入队。
             delivery.tick(self.runtime, now=18000, project_id=self.project_id)
             self.assertFalse(any(call.args[0][:3] == ['gh', 'pr', 'close'] for call in command.call_args_list))
-        self.assertTrue(json.loads(self.original()['result'])['close_pending'])
+        self.assertEqual(json.loads(self.original()['result'])['close_pending'], not takeover)
         self.assertEqual(self.record(), record)
         self.assertEqual(self.store.setting('delivery:' + row['id']), policy)
         self.assertEqual(self.store.setting('delivery-push:' + row['id']), intent)
-        self.assertIsNotNone(self.store.one("SELECT 1 FROM events WHERE run=? AND kind='delivery_close_blocked'", (row['id'],)))
+        if not takeover:
+            self.assertIsNotNone(self.store.one("SELECT 1 FROM events WHERE run=? AND kind='delivery_close_blocked'", (row['id'],)))
         self.assertEqual(json.loads(self.remote.api.read_text())['pr']['state'], 'OPEN')
 
     def test_second_observation_changed_head_never_closes_or_requeues(self):
-        self.assert_second_observation_refused(lambda pr: pr.update(headRefOid='f' * 40))
+        self.assert_second_observation_refused(lambda pr: pr.update(headRefOid='f' * 40), takeover=True)
 
     def test_second_observation_all_identity_fields_fail_closed(self):
         self.advance_published()

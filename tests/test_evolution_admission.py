@@ -11,7 +11,7 @@ from adaptive_rsi.store import Store, encode
 
 
 def all_winning_trials(cases_per_split, repeats, usage_known=True):
-    return [{"case": f"{split}-{index}", "split": split, "repetition": repetition,
+    return [{"case": f"{split}-{index}", "source": "real", "split": split, "repetition": repetition,
              "stable": {"pass": False, "tokens": 100, "usage_known": usage_known},
              "candidate": {"pass": True, "tokens": 50, "usage_known": usage_known}}
             for split in ("validation", "holdout") for index in range(cases_per_split)
@@ -61,6 +61,36 @@ class EvolutionAdmissionTest(unittest.TestCase):
                     self.assertEqual(decision["sign_test_p"], best_p)
                 finally:
                     store.close()
+
+    def test_repeated_family_and_mixed_source_cannot_supply_independent_wins(self):
+        trials = all_winning_trials(3, 2)
+        for row in trials[:4]:
+            row['family'] = 'same'
+        self.assertEqual(Evolution.decide(trials, DEFAULTS)['decision'], 'insufficient_evidence')
+        trials = all_winning_trials(3, 2)
+        trials[0]['source'] = 'synthetic'
+        self.assertEqual(Evolution.decide(trials, DEFAULTS)['decision'], 'insufficient_evidence')
+
+    def test_real_wins_must_independently_clear_the_sign_test(self):
+        self.assertIs(DEFAULTS['evolution']['allow_synthetic_promotion'], False)
+        self.assertEqual(DEFAULTS['evolution']['ablation_cases'], 0)
+        with self.assertRaises(ValueError):
+            validate({'evolution': {'allow_synthetic_promotion': 1}})
+        for count in (0, 1, 4, 5, 6):
+            with self.subTest(real_wins=count):
+                trials = all_winning_trials(3, 2)
+                for row in trials[2 * count:]:
+                    row['source'] = 'synthetic'
+                result = Evolution.decide(trials, DEFAULTS)
+                self.assertEqual(result['real_consistent_wins'], count)
+                self.assertEqual(result['decision'], 'pass' if count >= 5 else 'insufficient_evidence')
+                self.assertEqual(result['evidence_level'], 'real' if count >= 5 else
+                                 'insufficient_real_evidence' if count else 'synthetic_only')
+                config = validate({'evolution': {'allow_synthetic_promotion': True}})
+                self.assertEqual(Evolution.decide(trials, config)['decision'], 'pass')
+        for row in trials:
+            del row['source']
+        self.assertEqual(Evolution.decide(trials, DEFAULTS)['decision'], 'insufficient_evidence')
 
     def test_default_all_wins_pass_and_partial_usage_has_no_cost_ratio(self):
         trials = all_winning_trials(3, 2)

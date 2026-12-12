@@ -2530,7 +2530,7 @@ class EvidenceContractTest(unittest.TestCase):
 
     def test_tiny_or_unrepeated_experiments_cannot_promote(self):
         def trials(count, repetitions):
-            return [{"case": str(i), "split": "validation" if i % 2 else "holdout", "repetition": r,
+            return [{"case": str(i), "source": "real", "split": "validation" if i % 2 else "holdout", "repetition": r,
                      "stable": {"pass": False, "tokens": 100, "seconds": 1},
                      "candidate": {"pass": True, "tokens": 100, "seconds": 1}}
                     for i in range(count) for r in range(repetitions)]

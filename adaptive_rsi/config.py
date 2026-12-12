@@ -60,7 +60,8 @@ DEFAULTS = {
     "environment": {"seed_paths": [], "setup": [], "max_seed_mb": 1024},
     "evolution": {"enabled": True, "every_completed": 5, "auto_promote": True,
                   "min_cases_per_split": 3, "repeats": 2, "max_calls": 0,
-                  "max_cost_ratio": 1.25, "max_holdout_uses": 3, "ablation_cases": 1,
+                  "max_cost_ratio": 1.25, "max_holdout_uses": 3, "ablation_cases": 0,
+                  "allow_synthetic_promotion": False,
                   "monitor_tasks": 5, "archive_limit": 50},
 }
 
@@ -383,6 +384,9 @@ def fingerprint(value):
 
 def compatibility(config):
     evidence = {key: config[key] for key in ["models", "providers", "review", "sandbox", "checks", "environment"]}
+    # 提案模型只生成候选，不参与生产执行。检查覆盖范围则直接影响证据。
+    evidence["models"] = {role: model for role, model in config["models"].items() if role != "evolution"}
+    evidence["detected_checks"] = check_detection_enabled(config)
     if config.get("validation", {}).get("controls"):
         evidence["validation"] = config["validation"]
     return fingerprint(evidence)

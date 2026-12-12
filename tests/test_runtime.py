@@ -1876,6 +1876,49 @@ Path(%r).write_text('allowed output')
         self.assertEqual(len(self.store.query("SELECT * FROM skills")), 1)
         self.assertEqual(len(self.store.query("SELECT * FROM events WHERE kind='promotion'")), 1)
 
+    def test_strategy_compatibility_excludes_proposer_but_includes_check_detection(self):
+        config = self.runtime.config(self.project)
+        self.store.execute("INSERT INTO candidates(id,project,kind,status,content,evidence,created) "
+                           "VALUES ('s',?,'strategy','stable','{}',?,?)",
+                           (self.project, encode({'compatibility': compatibility(config)}), time.time()))
+        self.runtime.configure({'models': {'evolution': {'model': 'new-proposer'}}}, self.project)
+        changed = self.runtime.config(self.project)
+        self.assertEqual(compatibility(config), compatibility(changed))
+        self.assertEqual([item['id'] for item in self.runtime.active_strategies(self.project)], ['s'])
+        self.assertNotEqual(Evolution(self.runtime).input_signature(self.project, config),
+                            Evolution(self.runtime).input_signature(self.project, changed))
+        self.runtime.configure({'detected_checks': False}, self.project)
+        self.assertNotEqual(compatibility(config), compatibility(self.runtime.config(self.project)))
+        self.assertEqual(self.runtime.active_strategies(self.project), [])
+
+    def test_pending_and_policy_authorized_candidates_are_not_user_adoptions(self):
+        created = time.time()
+        self.store.execute("INSERT INTO candidates(id,project,kind,status,content,evidence,created) "
+                           "VALUES ('s',?,'strategy','stable','{}','{}',?)", (self.project, created))
+        self.runtime.pause(self.project, False)
+        self.runtime.goal(self.project, 'Adoption')
+        run = self.store.claim(self.project, self.runtime.config(self.project))
+        self.store.execute("UPDATE runs SET strategy=? WHERE id=?",
+                           (encode([{'id': 's', '_candidate_created': created}]), run['id']))
+        self.runtime.queue_postprocess(run)
+        result = {'evaluation': {'decision': 'pass'}, 'review': {'decision': 'pass'}, 'patch_hash': 'fixture'}
+        self.store.transition(run['id'], 'awaiting_approval', result, True)
+        self.runtime.drain_postprocess()
+        def evidence():
+            return json.loads(self.store.one("SELECT evidence FROM candidates WHERE id='s'")['evidence'])
+        saved = json.loads(self.store.one("SELECT result FROM runs WHERE id=?", (run['id'],))['result'])
+        self.assertTrue(saved['pipeline_passed'])
+        self.assertNotIn('user_adopted', saved)
+        self.assertEqual(evidence(), {})
+        self.runtime.deliver(run['id'], automatic=True)
+        self.assertEqual(evidence(), {})
+        self.runtime.deliver(run['id'])
+        self.runtime.deliver(run['id'])
+        self.assertEqual(evidence()['monitor']['passed'], 1)
+        self.assertEqual(evidence()['observation_window']['runs'], [run['id']])
+        approval = self.store.one("SELECT data FROM events WHERE run=? AND kind='delivery_approved'", (run['id'],))
+        self.assertTrue(json.loads(approval['data'])['user_adopted'])
+
     def test_manual_promotion_rejects_incompatible_evidence_without_side_effects(self):
         content = {"guidance": "Check arithmetic boundaries", "triggers": ["add"]}
         previous = self.runtime.config(self.project)
@@ -2102,6 +2145,7 @@ Path(%r).write_text('allowed output')
         self.runtime.agent = GuidedProvider()
         self.runtime.configure({"limits": {"daily_calls": 400, "run_seconds": 1800},
                                 "evolution": {"enabled": True, "min_cases_per_split": 3, "max_calls": 200,
+                                              "allow_synthetic_promotion": True,
                                               "repeats": 2, "max_cost_ratio": 10}}, self.project)
         self.runtime.pause(self.project, False)
         self.runtime.request(self.project, "evolve")
@@ -2865,6 +2909,24 @@ class ServerTest(unittest.TestCase):
              "Content-Type": "application/json"})
         with urllib.request.urlopen(request) as response:
             return json.load(response)
+
+    def test_analytics_counts_fresh_holdout_by_case_and_availability(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = self.runtime.add_project(fixture(Path(directory) / 'repo'))
+            spec = dict(task='fix', repository=directory, base='HEAD')
+            for index, extra in enumerate(({}, {}, {}, {'active': False}, {'available': False},
+                                           {'overlay': directory + '/missing'})):
+                self.runtime.store.execute('INSERT INTO cases VALUES (?,?,?,?,?,?,?)',
+                    (str(index), project, str(index), 'holdout', encode({**spec, **extra}), int(index < 3), index))
+            def count():
+                req = urllib.request.Request(self.server.origin + '/api/state?sections=analytics&project=' + project,
+                                             headers=self.headers())
+                with urllib.request.urlopen(req) as response:
+                    row, = json.load(response)['cases']
+                    return row['uses'], row['fresh']
+            self.assertEqual(count(), (3, 0))
+            self.runtime.store.execute("UPDATE cases SET uses=CASE id WHEN '0' THEN 0 WHEN '1' THEN 2 ELSE uses END")
+            self.assertEqual(count(), (3, 1))
 
     def test_revision_request_id_http_contract(self):
         repo = tempfile.TemporaryDirectory()

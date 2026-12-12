@@ -1498,6 +1498,9 @@ class Store:
                     cursor = db.execute("INSERT INTO phase_times(run,phase,started) VALUES (?,?,?)", (run, phase, now))
                     self._clock_samples[("phase_times", cursor.lastrowid)] = time.monotonic()
             result = {**{key: previous[key] for key in ["value", "scope", "plan_reason", "plan_decision", "failure", "stage"] if key in previous}, **(result or {})}
+            if terminal and state == "awaiting_approval":
+                # This immutable evidence is also part of the approval version.
+                result["pipeline_passed"] = True
             db.execute("UPDATE runs SET state=?,result=?,ended=? WHERE id=?",
                        (state, encode(result or {}), now if terminal else None, run))
             if terminal and state == "failed" and failure_monitor is not None:

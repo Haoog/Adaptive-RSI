@@ -1,7 +1,8 @@
 """Unknown measurements are never turned into zero-cost experimental wins."""
 import unittest
 
-from adaptive_rsi.evolution import Evolution
+from adaptive_rsi.config import DEFAULTS
+from adaptive_rsi.evolution import Evolution, paired_summary
 from adaptive_rsi.experiment_report import comparison
 
 
@@ -12,6 +13,24 @@ def trial(case='one', source='real', size='small', repeat=0):
 
 
 class ExperimentReportTest(unittest.TestCase):
+    def test_partial_improvements_do_not_inflate_promotion_wins(self):
+        trials = []
+        for index in range(6):
+            for repeat in range(2):
+                row = trial(str(index), repeat=repeat)
+                row['split'] = 'validation' if index < 3 else 'holdout'
+                row['candidate']['pass'] = repeat == 0
+                trials.append(row)
+        decision = Evolution.decide(trials, DEFAULTS)
+        self.assertEqual(decision['decision'], 'insufficient_evidence')
+        for summary in (paired_summary(trials), decision):
+            self.assertEqual((summary['consistent_wins'], summary['partial_wins'], summary['any_improvement']),
+                             (0, 6, 6))
+        for group in comparison(trials)['cohorts']:
+            self.assertEqual((group['wins'], group['consistent_wins'], group['partial_wins'],
+                              group['any_improvement'], group['families']), (0, 0, 3, 3, 3))
+        self.assertEqual(comparison(trials[:1], repeats=2)['cohorts'], [])
+
     def test_known_quality_usage_and_latency_report_independent_families(self):
         report = comparison([trial(repeat=index) for index in range(5)])
         self.assertTrue(report['comparable'])

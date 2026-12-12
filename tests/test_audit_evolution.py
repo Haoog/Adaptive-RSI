@@ -208,6 +208,72 @@ class AuditEvolutionTest(unittest.TestCase):
                 self.evolution.propose_and_evaluate(*args)
         self.assertEqual(self.store.query("SELECT * FROM candidates WHERE status='reserved'"), [])
 
+    def test_all_validation_patterns_stop_before_unpromotable_holdout_exposure(self):
+        args = self.setup_proposal()
+        self.config['evolution']['auto_promote'] = False
+        args[3]['config'] = encode(self.config)
+        stopped = 0
+        for mask in range(64):
+            with self.subTest(mask=mask):
+                self.store.execute('UPDATE cases SET uses=0')
+                seen = set()
+                def execute(run, project, case, spec, variant, repetition, guide, directory,
+                            candidate, config, **kwargs):
+                    seen.add(case['split'])
+                    self.store.reserve_case_exposure('p', case['id'], candidate, 3)
+                    index = int(case['id'][-1]) if case['id'][-1].isdigit() else 0
+                    won = case['split'] == 'holdout' or mask & (1 << (index * 2 + repetition))
+                    return {'pass': bool(won and variant == 'candidate')}
+                with patch.object(self.evolution, 'run_configuration', side_effect=execute):
+                    result = self.evolution.propose_and_evaluate(*args, force=True)
+                wins = sum((mask >> (2 * i)) & 3 == 3 for i in range(3))
+                evidence = self.evidence_of(result['candidate'])
+                uses = self.store.one("SELECT sum(uses) AS n FROM cases WHERE split='holdout'")['n']
+                if not mask:
+                    # An all-tie validation was already stopped by split_decision.
+                    self.assertEqual(result['reason'], 'No demonstrated improvement on each evaluated split')
+                    self.assertEqual((uses, seen), (0, {'validation'}))
+                elif wins < 2:
+                    stopped += 1
+                    self.assertEqual(result['code'], 'evolution_holdout_unpromotable')
+                    self.assertEqual(result['status'], 'insufficient_evidence')
+                    self.assertEqual(evidence['p_min'], 0.5 ** (wins + 3))
+                    self.assertEqual((uses, seen), (0, {'validation'}))
+                    self.assertEqual(len(evidence['trials']), 6)
+                else:
+                    self.assertEqual((uses, seen), (3, {'validation', 'holdout'}))
+                    self.assertEqual(result['status'], 'pass')
+        self.assertEqual(stopped, 53)
+
+    def test_synthetic_success_cannot_activate_production_skills_by_default(self):
+        args = self.setup_proposal()
+        self.store.execute("UPDATE cases SET spec=json_set(spec,'$.source','synthetic')")
+        def execute(*args, **kwargs):
+            return {'pass': args[4] == 'candidate'}
+        with patch.object(self.evolution, 'run_configuration', side_effect=execute):
+            result = self.evolution.propose_and_evaluate(*args)
+        evidence = self.evidence_of(result['candidate'])
+        self.assertEqual((result['status'], evidence['evidence_level']), ('insufficient_evidence', 'synthetic_only'))
+        self.assertEqual(evidence['real_consistent_wins'], 0)
+        self.assertEqual(self.store.query("SELECT id FROM candidates WHERE status='stable'"), [])
+        self.assertEqual(self.store.query("SELECT id FROM skills WHERE status='verified'"), [])
+
+    def test_revoked_synthetic_permission_blocks_both_activation_paths(self):
+        args = self.setup_proposal()
+        self.store.execute("INSERT INTO projects(id,name,path,config,paused,created) "
+                           "VALUES ('p','p','/tmp/p','{}',0,0)")
+        self.store.execute("UPDATE cases SET spec=json_set(spec,'$.source','synthetic')")
+        captured = json.loads(args[3]['config'])
+        captured['evolution']['allow_synthetic_promotion'] = True
+        args[3]['config'] = encode(captured)
+        with patch.object(self.evolution, 'run_configuration',
+                          side_effect=lambda *args, **kwargs: {'pass': args[4] == 'candidate'}):
+            result = self.evolution.propose_and_evaluate(*args)
+        self.assertEqual(result['status'], 'ready')
+        with self.assertRaisesRegex(ValueError, 'real-task wins'):
+            self.evolution.promote(result['candidate'])
+        self.assertEqual(self.store.query("SELECT id FROM candidates WHERE status='stable'"), [])
+
     def test_no_fresh_holdout_stops_before_any_paid_call(self):
         args = self.setup_proposal(holdout_uses=1)
         result = self.evolution.propose_and_evaluate(*args)
@@ -442,7 +508,7 @@ class AuditEvolutionTest(unittest.TestCase):
         for family in range(5):
             split = 'validation' if family % 2 else 'holdout'
             for repetition in range(2):
-                trials.append({'case': 'case-' + str(family), 'split': split, 'repetition': repetition,
+                trials.append({'case': 'case-' + str(family), 'source': 'real', 'split': split, 'repetition': repetition,
                                'stable': {'pass': False, 'tokens': 0, 'usage_known': False},
                                'candidate': {'pass': True, 'tokens': 0, 'usage_known': False}})
         result = Evolution.decide(trials, {'evolution': {'repeats': 2, 'min_cases_per_split': 1,
@@ -456,7 +522,7 @@ class AuditEvolutionTest(unittest.TestCase):
         """usage_known=False 但 tokens>0 的变体只覆盖了已知调用：cost_ratio 不得据此
         通过 max_cost_ratio，也不能标记为 cost_state='known'。"""
         def trials_with(stable, candidate):
-            return [{'case': 'case-' + str(family),
+            return [{'case': 'case-' + str(family), 'source': 'real',
                      'split': 'validation' if family % 2 else 'holdout',
                      'repetition': repetition,
                      'stable': dict(stable), 'candidate': dict(candidate)}
@@ -1887,8 +1953,9 @@ class AuditEvolutionTest(unittest.TestCase):
         self.assertTrue(all(item['experiment'] for item in observed))
         candidate_runs = [item for item in observed if item['stage'] == 'paired' and item['variant'] == 'candidate']
         self.assertTrue(all(item['strategy'] and item['skill'] for item in candidate_runs))
-        # 四配置的既有技能集合由同一批基线策略固定，不随各变体 guide 漂移。
-        self.assertEqual({frozenset(item['baseline_ids']) for item in observed}, {frozenset({'stable-kind'})})
+        # 新技能臂与上线一致，替换同类型技能。仅策略臂保留原技能。
+        for item in observed:
+            self.assertEqual(item['baseline_ids'], set() if item['skill'] else {'stable-kind'})
         self.assertEqual(self.store.query('SELECT * FROM skills'), [])
 
     def test_ablation_stays_insufficient_when_no_sampled_input_matches_the_skill(self):
@@ -1950,6 +2017,35 @@ class AuditEvolutionTest(unittest.TestCase):
         candidate_runs = [item for item in observed if item['stage'] == 'paired' and item['variant'] == 'candidate']
         self.assertTrue(all(item['strategy'] and item['skill'] for item in candidate_runs))
 
+    def test_ablation_preserves_all_single_factor_decisions(self):
+        import itertools
+        self.store.execute('INSERT INTO cases VALUES (?,?,?,?,?,?,?)',
+                           ('x', 'p', 'x', 'validation', encode({'task': 'fix postgres'}), 0, 1))
+        self.evolution.runtime = self.runtime_with([])
+        proposal = {'kind': 'strategy', 'guidance': 'fix timeout', 'triggers': ['postgres']}
+        trials = [{'case': 'x', 'split': 'validation', 'repetition': 0,
+                   'stable': {'pass': False}, 'candidate': {'pass': True}}]
+        for unknown in ('error', None):
+            insufficient = 0
+            for decisions in itertools.product(('pass', 'fail', 'insufficient_evidence', unknown), repeat=2):
+                with self.subTest(decisions=decisions):
+                    arms = [{'decision': d, 'pass': d == 'pass'} for d in decisions]
+                    with patch.object(self.evolution, 'run_configuration', side_effect=arms):
+                        result = self.evolution.ablate({'id': 'p'}, self.root, {'id': 'r'},
+                            {'evolution': {'ablation_cases': 1}}, [], proposal, 'cand', trials)
+                    attribution = result['attribution']
+                    if all(d in ('pass', 'fail') for d in decisions):
+                        self.assertEqual(result['state'], 'complete')
+                        self.assertEqual(attribution['interaction_only'], ['x'] if decisions == ('fail', 'fail') else [])
+                    else:
+                        insufficient += 1
+                        self.assertEqual(result['state'], 'insufficient_evidence')
+                        self.assertNotIn('interaction_only', attribution)
+                        # A legacy pass=False field must not override an explicit unknown decision.
+                        rows = [{**row, 'pass': bool(row['pass'])} for row in result['rows']]
+                        self.assertEqual(Evolution.attribution(rows)['state'], 'insufficient_evidence')
+            self.assertEqual(insufficient, 12)
+
     def test_ablation_attribution_distinguishes_strategy_wins_and_interaction_only(self):
         """消融归因在多个采样输入中分别识别 strategy_wins 与 interaction_only，解除 100% 锁定。"""
         spec_1 = {'task': 'secret task 1', 'base': 'HEAD', 'checks': [], 'source': 'real',
@@ -1987,7 +2083,7 @@ class AuditEvolutionTest(unittest.TestCase):
         self.assertEqual(attribution['skill_wins'], [])
 
     def test_four_configurations_differ_only_in_the_tested_factor(self):
-        """baseline/strategy_only 技能相同；skill_only 恰多一个候选技能；combined 只换引导。"""
+        """baseline/strategy_only 沿用原技能，skill_only/combined 一起切换到新技能。"""
         from adaptive_rsi.pipeline import experiment_skill_context
         current = [{'id': 'stable-kind', 'kind': 'strategy', 'content': {'guidance': 'old'}}]
         guide = [{'kind': 'strategy', 'content': {'guidance': 'small improvement', 'triggers': ['secret']}}]
@@ -1999,24 +2095,48 @@ class AuditEvolutionTest(unittest.TestCase):
         runtime = self.runtime_with(current)
         ids = {'stable-kind'}
         def context(selected, injected):
-            retrieved = runtime.memories('p', 'secret task', extra=[skill] if injected else None)
-            return experiment_skill_context(retrieved, selected, baseline_ids=ids,
+            retained = set() if injected else ids
+            retrieved = runtime.memories('p', 'secret task', extra=[skill] if injected else None, active_ids=retained)
+            return experiment_skill_context(retrieved, selected, baseline_ids=retained,
                                             injected={'cand'} if injected else set())
         contexts = {'baseline': context(current, False), 'strategy_only': context(guide, False),
                     'skill_only': context(current, True), 'combined': context(guide, True)}
         self.assertEqual([item['content'] for item in contexts['baseline']], ['old skill'])
         self.assertEqual(contexts['strategy_only'], contexts['baseline'])
         # 技能集合按内容比较：顺序由 related() 的相关度与 created 决定，不在本用例断言范围内。
-        self.assertEqual({item['content'] for item in contexts['skill_only']}, {'old skill', 'small improvement'})
+        self.assertEqual({item['content'] for item in contexts['skill_only']}, {'small improvement'})
         self.assertEqual({item['content'] for item in contexts['combined']},
                          {item['content'] for item in contexts['skill_only']})
-        self.assertEqual(len(contexts['skill_only']), len(contexts['baseline']) + 1)
+        self.assertEqual(len(contexts['skill_only']), len(contexts['baseline']))
         # combined 与 skill_only 的技能相同、引导不同：唯一差异就是策略因素。
         self.assertEqual(contexts['combined'][0]['evidence'], contexts['skill_only'][0]['evidence'])
         self.assertNotEqual(guide, current)
         # 旧行为（按当次 guide 推导技能集合）会让 strategy_only 丢掉基线技能，
         # 于是 strategy_wins 可能只是在测量「删掉旧技能」。
         self.assertEqual(experiment_skill_context(runtime.memories('p', 'secret task'), guide), [])
+
+    def test_pair_retrieval_matches_promoted_triggers_and_replacement_before_ranking(self):
+        proposal = {'kind': 'strategy', 'guidance': 'fix timeout', 'triggers': ['postgres']}
+        old = {'id': 'old', 'kind': 'strategy'}
+        other = {'id': 'other', 'kind': 'adapter'}
+        runtime = self.runtime_with([old, other])
+        for i in range(3):
+            self.store.execute('INSERT INTO skills VALUES (?,?,?,?,?,?,?,?,?)',
+                               ('old-' + str(i), 'p', None, 'verified', encode(['fix']), 'fix postgres timeout',
+                                encode({'candidate': 'old'}), time.time() + 60, i + 2))
+        self.store.execute('INSERT INTO skills VALUES (?,?,?,?,?,?,?,?,?)',
+                           ('other', 'p', None, 'verified', encode(['adapter']), 'adapter',
+                            encode({'candidate': 'other'}), time.time() + 60, 1))
+        skill = Evolution.candidate_skill('new', proposal)
+        texts = ['fix timeout', 'fix POSTGRES timeout', 'fix postgres timeout adapter']
+        def contents(text, **kw):
+            return [item['content'] for item in runtime.memories('p', text, **kw)]
+        experiment = [contents(text, extra=[skill], active_ids={'other'}) for text in texts]
+        self.assertEqual(experiment, [[], ['fix timeout'], ['fix timeout', 'adapter']])
+        self.store.execute('INSERT INTO skills VALUES (?,?,?,?,?,?,?,?,?)',
+                           Evolution.skill_values('p', 'new', proposal, {}, time.time()))
+        runtime.active_strategies = lambda project: [{'id': 'new', 'kind': 'strategy'}, other]
+        self.assertEqual([contents(text) for text in texts], experiment)
 
     def test_candidate_skill_is_ranked_and_bounded_by_production_retrieval(self):
         """候选技能与已验证技能同走 related() 的相关度排序、limit=3 与 5000 字符预算。"""
@@ -3410,7 +3530,8 @@ class AuditEvolutionTest(unittest.TestCase):
             assert row1 is not None
             persisted = json.loads(row1['evidence'])
             self.assertEqual(len(persisted['trials']), 1)
-            self.assertEqual(persisted['win_rate']['wins'], 1)
+            self.assertEqual(persisted['win_rate']['inconclusive'], 1)
+            self.assertEqual(persisted['win_rate']['wins'], 0)
             self.assertEqual(persisted['plan_verification']['observed'], 1)
             self.assertFalse(persisted['plan_verification']['valid'])
 
@@ -3432,7 +3553,9 @@ class AuditEvolutionTest(unittest.TestCase):
             assert row2 is not None
             persisted = json.loads(row2['evidence'])
             self.assertEqual(len(persisted['trials']), 2)
-            self.assertIn('wilson_95', persisted['win_rate'])
+            # An extra repetition outside the revised plan has no consistent win.
+            self.assertEqual(persisted['win_rate']['inconclusive'], 1)
+            self.assertNotIn('wilson_95', persisted['win_rate'])
             # 终态清理缓存
             self.assertNotIn('c', getattr(self.evolution, '_plan_keys', {}))
 

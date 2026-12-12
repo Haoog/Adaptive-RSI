@@ -953,6 +953,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(page(runtime, params.get("project", [""])[0] or None, before))
             elif parsed.path == "/api/candidate":
                 from .experiment_report import comparison
+                from .evolution import planned_repeats
                 from .observation import strategy_policy, strategy_view
                 candidate = store.one("SELECT id,project,status,content,evidence,created,promoted FROM candidates WHERE id=? AND project=?",
                                       (params.get("id", [""])[0], params.get("project", [""])[0]))
@@ -964,7 +965,7 @@ class Handler(BaseHTTPRequestHandler):
                     observation = strategy_policy(candidate, runtime.config(candidate['project']))
                 candidate.update(content=decode_object(candidate["content"]), evidence=evidence,
                                  observation=strategy_view(observation, time.time()),
-                                 comparison=comparison(evidence.get("trials", [])))
+                                 comparison=comparison(evidence.get("trials", []), planned_repeats(evidence)))
                 self.respond(candidate)
             elif parsed.path == "/api/monitoring-feedback":
                 from .evolution import feedback_overview
@@ -1204,12 +1205,14 @@ class Handler(BaseHTTPRequestHandler):
                                                                   if trial.get("case")})
                             candidate["monitor"] = evidence.get("monitor", {})
                             from .experiment_report import comparison
-                            candidate["comparison"] = comparison(trials)
+                            from .evolution import planned_repeats
+                            candidate["comparison"] = comparison(trials, planned_repeats(evidence))
                         data["candidates"] = candidates
                     if include_analytics:
                         from .task_feedback import dashboard_usage
+                        from .evolution import case_counts
                         data.update({
-                            "cases": store.query("SELECT project,split,count(*) AS count,sum(uses) AS uses FROM cases GROUP BY project,split"),
+                            "cases": case_counts(store),
                             "quality": quality_summary(store, selected),
                             **dashboard_usage(store)})
                     if not legacy:

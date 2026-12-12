@@ -17,9 +17,21 @@ def _in_window(at, start, end):
     return type(at) in (int, float) and start <= at < end
 
 
-def _merge_time(state, evidence, started, cutoff):
-    if (state not in ('merged', 'reverted') or evidence.get('delivery_status') != 'merged'
-            or not delivery_sha(evidence)):
+def _merge_time(state, evidence, started, cutoff, *, external=False):
+    if external:
+        eligible = (state in ('merged', 'reverted', 'unverified_merge')
+                    and evidence.get('delivery_status') in ('merged', 'unverified_merge')
+                    and evidence.get('includes_external_changes') is True
+                    and evidence.get('remote_merged') is True and evidence.get('merge_target_verified') is True)
+    else:
+        # Legacy direct receipts predate explicit attribution. A stale head
+        # recorded by the old close path is ambiguous and cannot prove adoption.
+        stale = evidence.get('delivery_stale')
+        ambiguous = isinstance(stale, dict) and stale.get('cause') == 'head'
+        eligible = (state in ('merged', 'reverted') and evidence.get('delivery_status') == 'merged'
+                    and evidence.get('merged_verified_candidate', not ambiguous) is True
+                    and evidence.get('includes_external_changes', False) is False)
+    if not eligible or not delivery_sha(evidence):
         return 'missing_receipt', None, None
     actual = evidence.get('github_merged_at')
     if _in_window(actual, started, math.inf) and actual <= MAX_UNIX_SECONDS:
@@ -69,7 +81,7 @@ def _window_groups(db, start, end, project):
     reverts = []
     for task, task_rows in groupby(rows, key=lambda row: row['task']):
         costs, cost_issues, merge_sources = [], set(), set()
-        rated = helpful = active_at_cutoff = has_run = False
+        rated = helpful = active_at_cutoff = has_run = external_adoption = False
         for run, run_rows in groupby(task_rows, key=lambda row: row['run']):
             records = list(run_rows)
             first = records[0]
@@ -91,8 +103,11 @@ def _window_groups(db, start, end, project):
                     rated = True
                     helpful |= rating == 'helpful'
             # A GitHub merge can precede both the poll and the recorded run end.
-            if first['run_state'] in ('merged', 'reverted'):
+            if first['run_state'] in ('merged', 'reverted', 'unverified_merge'):
                 evidence = decode_evidence(first['result'])
+                if evidence.get('includes_external_changes') is True:
+                    _, _, observed = _merge_time(first['run_state'], evidence, first['started'], end, external=True)
+                    external_adoption |= observed is not None
                 source, earliest, latest = _merge_time(first['run_state'], evidence, first['started'], end)
                 merge_sources.add(source)
                 if latest is not None and first['run_state'] == 'reverted' and isinstance(evidence.get('reverted_by'), str):
@@ -128,6 +143,8 @@ def _window_groups(db, start, end, project):
             bucket['adoption_github_tasks'] += 1
         elif 'local_observation' in merge_sources:
             bucket['adoption_local_observation_tasks'] += 1
+        elif external_adoption:
+            bucket['external_takeover_tasks'] += 1
         elif 'uncertain' in merge_sources:
             bucket['adoption_uncertain_tasks'] += 1
         elif 'after_cutoff' in merge_sources:
@@ -186,7 +203,8 @@ def _group_result(key, bucket):
                       missing_rating_runs=runs - bucket['rated_runs'], rated_tasks=bucket['rated_tasks'],
                       helpful_tasks=bucket['helpful_tasks'], missing_rating_tasks=tasks - bucket['rated_tasks'],
                       ratings={rating: bucket[rating] for rating in sorted(RATINGS)}),
-        adoption=dict(confirmed_tasks=adopted, without_evidence_tasks=tasks - adopted,
+        adoption=dict(confirmed_tasks=adopted, external_takeover_tasks=bucket['external_takeover_tasks'],
+                      without_evidence_tasks=tasks - adopted - bucket['external_takeover_tasks'],
                       github_time_tasks=bucket['adoption_github_tasks'],
                       local_observation_tasks=bucket['adoption_local_observation_tasks'],
                       uncertain_time_tasks=bucket['adoption_uncertain_tasks'],

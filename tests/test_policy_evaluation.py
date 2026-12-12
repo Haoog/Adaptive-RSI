@@ -215,8 +215,8 @@ class PolicyEvaluationTest(unittest.TestCase):
             'helpful_tasks': 1, 'missing_rating_tasks': 5,
             'ratings': {'helpful': 1, 'unnecessary': 1, 'false_positive': 0},
         })
-        self.assertEqual(issue['adoption'], {'confirmed_tasks': 1, 'without_evidence_tasks': 5,
-                                             'github_time_tasks': 0, 'local_observation_tasks': 1,
+        self.assertEqual(issue['adoption'], {'confirmed_tasks': 1, 'external_takeover_tasks': 0,
+                                             'without_evidence_tasks': 5, 'github_time_tasks': 0, 'local_observation_tasks': 1,
                                              'uncertain_time_tasks': 1, 'after_cutoff_receipt_tasks': 0})
         self.assertEqual(issue['rework'], {'confirmed_tasks': 1, 'without_evidence_tasks': 5})
         self.assertEqual(issue['rollback'], {'eligible_adopted_tasks': 1, 'confirmed_tasks': 1,
@@ -258,10 +258,34 @@ class PolicyEvaluationTest(unittest.TestCase):
                             issue = next(group for group in window['groups'] if group['source'] == 'issue')
                             confirmed = int(expected in ('github_time_tasks', 'local_observation_tasks'))
                             self.assertEqual(issue['adoption'], {
-                                'confirmed_tasks': confirmed, 'without_evidence_tasks': issue['tasks'] - confirmed,
+                                'confirmed_tasks': confirmed, 'external_takeover_tasks': 0,
+                                'without_evidence_tasks': issue['tasks'] - confirmed,
                                 **{field: int(field == expected) for _, field in cases},
                             })
                             self.assertEqual(issue['feedback']['finished_runs'], 1)
+            finally:
+                store.close()
+
+    def test_external_adoption_is_separate_from_confirmed_candidate_cost_and_rollback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / 'state')
+            try:
+                with store.connect() as db:
+                    self._seed_task_value(db)
+                    external = dict(remote_merged=True, merged_verified_candidate=False, merge_target_verified=True,
+                                    includes_external_changes=True, merged_sha='b' * 40, merged_at=150,
+                                    delivery_status='unverified_merge')
+                    for changes, count in (({}, 1), ({'github_merged_at': 201}, 0),
+                                           ({'merge_target_verified': False}, 0), ({'merged_sha': ''}, 0)):
+                        with self.subTest(changes=changes):
+                            db.execute("UPDATE runs SET state='unverified_merge',result=? WHERE id='late-merge'",
+                                       (encode({**external, **changes}),))
+                            window, = task_value_report(db, [108, 200], project='p')['windows']
+                            issue = next(g for g in window['groups'] if g['source'] == 'issue')
+                            self.assertEqual(issue['adoption']['confirmed_tasks'], 0)
+                            self.assertEqual(issue['adoption']['external_takeover_tasks'], count)
+                            self.assertEqual(issue['rollback']['eligible_adopted_tasks'], 0)
+                            self.assertIsNone(issue['cost']['usd_per_confirmed_adoption'])
             finally:
                 store.close()
 

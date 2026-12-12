@@ -456,18 +456,7 @@ def _prepare_environment(runtime, run, project, config, directory, workspace, ch
 
 
 def experiment_skill_context(skills, strategies, baseline_ids=None, injected=None):
-    """实验路径的技能集合：把既有技能固定到实验开始时的基线策略集合。
-
-    受控消融比较的是「策略」「技能」两个因素，四配置的既有技能必须完全相同，不能
-    随各变体的 guide 变化；否则 strategy_wins 可能只是在测量「删掉旧技能」。
-
-    候选技能不在这里追加：它已随 ``runtime.memories(..., extra=...)`` 走完同一条
-    生产 ``related()`` 检索、排序与 limit/字符上限，因此本函数只做「收紧」一件事。
-    只有本变体显式注入的候选技能（``injected`` 里的候选 id）可以在基线集合之外保留，
-    不会因为写入端遗留的 evidence 字段而整类放行。
-
-    ``baseline_ids`` 为 None 时按当次 guide 策略过滤，保留旧行为供其它调用点使用。
-    """
+    """Keep only the selected skill arm and its explicitly injected candidate."""
     target_ids = set(baseline_ids) if baseline_ids is not None else {
         g.get("id") for g in strategies if g.get("id")}
     target_ids |= {c for c in (injected or ()) if c}
@@ -498,15 +487,13 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                       experiment_skills=None, baseline_ids=None):
     """One production path for real tasks and paired experiments; experiments never deliver.
 
-    ``experiment_skills`` only exists for controlled ablations: it injects candidate
+    ``experiment_skills`` is used in paired trials and controlled ablations: it injects candidate
     skills that are not promoted yet, so experiment runs can measure them without
     writing verified rows that real tasks would retrieve. They are merged into the
     same production retrieval as verified skills, so ``context.related()`` still
     decides relevance, ordering and the count/character limits.
 
-    ``baseline_ids`` pins the existing skill set to the strategies active when the
-    experiment started, so the four ablation configurations differ only in the
-    factor under test.
+    ``baseline_ids`` selects the existing skills for this arm before retrieval.
     """
     try:
         config = json.loads(run["config"] or "{}")
@@ -626,7 +613,10 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                 if isinstance(item, dict)]
     planning_config, _ = _stage_config(config, "planning")
     extra = experiment_skills if experiment else None
-    skills = runtime.memories(project["id"], task["body"], extra=extra)
+    # Filter superseded skills before ranking so they cannot consume a slot or
+    # the character budget of a skill that production would actually retrieve.
+    skills = runtime.memories(project["id"], task["body"], extra=extra,
+                              active_ids=baseline_ids if experiment else None)
     # Experiments never read the stage cache, and their injected candidate skills
     # are an ablation input rather than a promotion event; keep them out of the key.
     skill_evidence = None if experiment else _skills_cache_evidence(skills)
