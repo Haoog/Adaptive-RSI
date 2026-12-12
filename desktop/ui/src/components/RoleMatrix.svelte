@@ -147,7 +147,7 @@
     </div>
     <div class="role-bank">
       <div class="active-strip" style:transform={'translateY('+index*100+'%)'}></div>
-      <svg class="wiring" viewBox="0 0 84 280" preserveAspectRatio="none" aria-hidden="true">
+      <svg class="wiring" viewBox="0 0 84 280" preserveAspectRatio="xMidYMid meet" aria-hidden="true">
         {#each lines as line,i}
           {#if line}
             <g class:ice={i === 2 && cross} class:lit={index === i}>
