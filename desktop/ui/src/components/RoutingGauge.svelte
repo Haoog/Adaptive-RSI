@@ -9,6 +9,7 @@
   let center = $state<Center>(), usage = $state<Usage>(), picked = $state<Role>()
   let selected = $derived(picked ?? latestRole(summary))
   let problem = $state(''), retry = $state(0)
+  let identifier = $derived(project.id)
   let route = $derived(project.config.models[selected])
   let cross = $derived(crossReview(project.config.models))
   let decision = $derived(decisionFor(summary,selected))
@@ -36,7 +37,7 @@
   $effect(() => {
     revision; retry
     let stale = false
-    const query = '?project=' + encodeURIComponent(project.id)
+    const query = '?project=' + encodeURIComponent(identifier)
     Promise.all([api<Center>('model-center'+query),api<Usage>('usage'+query)]).then(([c,u]) => {
       if (!stale) {center = c; usage = u; problem = ''}
     }).catch(e => {if (!stale) problem = errorText(t,e)})

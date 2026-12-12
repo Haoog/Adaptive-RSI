@@ -1159,9 +1159,9 @@ class Store:
         args = (since, project, limit) if project else (since, limit)
         return [stream_event(row) for row in self.query(sql, args)]
 
-    def tool_history(self, run):
+    def tool_history(self, run, before=2**63 - 1):
         rows = self.query("SELECT seq,run,kind,created,substr(data,1,8192) AS data FROM events "
-                          "WHERE run=? AND kind='native_tool' ORDER BY seq DESC LIMIT 513", (run,))
+                          "WHERE run=? AND kind='native_tool' AND seq<? ORDER BY seq DESC LIMIT 513", (run, before))
         return {"tools": [stream_event(row) for row in reversed(rows[:512])],
                 "tools_truncated": len(rows) > 512}
 
@@ -1171,7 +1171,8 @@ class Store:
                 (project, run, kind, message, encode(data or {}), time.time()))
 
     def add_task(self, project, source, key, title, body="", evidence=None, acceptance=None,
-                 priority=50, overrides=None, request_id=None, request_signature=None, *, observation=None):
+                 priority=50, overrides=None, request_id=None, request_signature=None, *, observation=None,
+                 enable_project=False):
         task = uid()
         now = time.time()
         with self.connect() as db:
@@ -1190,6 +1191,9 @@ class Store:
                        (task, project, source, key, title[:300], body[:30000], encode(evidence or []),
                         encode(acceptance or []), "queued", priority, encode(overrides or {}), now, now))
             row = db.execute("SELECT id FROM tasks WHERE project=? AND fingerprint=?", (project, key)).fetchone()
+            if enable_project and source == "goal" and row["id"] == task:
+                db.execute("UPDATE projects SET paused=0 WHERE id=?", (project,))
+                self.event("resumed", "Project enabled with a new goal", project, db=db)
             if observation is not None:
                 from .maintenance_evidence import record_observation
                 record_observation(db, row["id"], observation, "discovered" if row["id"] == task else "retained")
@@ -1361,13 +1365,15 @@ class Store:
         return ((active == "system_issues" and source not in ("system_issues", "system_publish", "system_delivery")) or
                 (source == "system_issues" and active not in ("system_issues", "system_publish", "system_delivery")))
 
-    def claim(self, project, config):
+    def claim(self, project, config, *, single_goal=None):
         # 候选扫描与状态改写分段：队列被坏任务污染时，单次 claim 若在同一个
         # BEGIN IMMEDIATE 内逐条拉黑全部坏任务，写锁持有时间会随坏任务数线性
         # 增长，期间所有其他写者被 busy-timeout 挡住。改为只读快照扫描 +
         # 每条坏任务一个条件写的短事务：拉黑与事件落库语义不变，但每段写锁
         # 持有有上界，其他连接的写入可以插进分段间隙。
         from .config import merge, validate
+        if single_goal is not None and len(single_goal) != 2:
+            raise ValueError("Invalid single goal")
         with self.connect() as db:
             corrupt_sync = False
             run = None
@@ -1381,7 +1387,7 @@ class Store:
                 # At most one Issue synchronization may overlap one ordinary task;
                 # two code/delivery/inspection workers remain mutually exclusive.
                 source_filter = self.compatible_source_clause([row["source"] for row in active])
-                if not p or p["paused"] or archived or source_filter is None:
+                if not p or bool(p["paused"]) != (single_goal is not None) or archived or source_filter is None:
                     break
                 task = None
                 effective = None
@@ -1396,6 +1402,8 @@ class Store:
                 keys = self.claim_keys(fair)
                 order = ", ".join(keys)
                 base = "SELECT * FROM tasks WHERE project=? AND " + self.ready_clause() + source_filter
+                single_filter = " AND id=? AND updated=? AND source='goal'" if single_goal else ""
+                base += single_filter
                 after = None
                 rescan = False
                 # pending 集合在首次遇到 publish 候选时解析一次，整段扫描复用；
@@ -1403,7 +1411,7 @@ class Store:
                 sync = _LOAD_PROGRESS
                 while task is None:
                     sql = base
-                    args = [project, now]
+                    args = [project, now, *(single_goal or ())]
                     if after is not None:
                         sql += " AND (" + order + ") > (" + ",".join("?" for _ in keys) + ")"
                         args += [now, *after]
@@ -1488,7 +1496,7 @@ class Store:
                 archived = db.execute("SELECT 1 FROM settings WHERE key=?", ("project-archived:" + project,)).fetchone()
                 active = db.execute("SELECT t.source FROM runs r JOIN tasks t ON t.id=r.task "
                                     "WHERE r.project=? AND r.ended IS NULL", (project,)).fetchall()
-                if (not p or p["paused"] or archived or
+                if (not p or bool(p["paused"]) != (single_goal is not None) or archived or
                         not self.compatible_source([row["source"] for row in active], task["source"])):
                     db.rollback()
                     continue
@@ -1502,8 +1510,8 @@ class Store:
                             db.rollback()
                             continue
                 claimed = db.execute("UPDATE tasks SET state='planning',attempts=attempts+1,updated=? "
-                                     "WHERE id=? AND project=? AND " + self.ready_clause(),
-                                     (now, task["id"], project, now))
+                                     "WHERE id=? AND project=? AND " + self.ready_clause() + single_filter,
+                                     (now, task["id"], project, now, *(single_goal or ())))
                 if not claimed.rowcount:
                     db.rollback()
                     continue

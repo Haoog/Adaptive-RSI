@@ -53,12 +53,12 @@ export async function api<T>(path: string, body?: object): Promise<T> {
     const problem = text.startsWith('{') ? JSON.parse(text) : {}
     throw new RequestError(status, problem.catalog_error || problem.reason_code || (problem.error_code === 'validation_error' && problem.error) || problem.error_code || problem.error || String(status))
   }
-  return path.startsWith('patch?') ? text as T : JSON.parse(text)
+  return path.startsWith('patch?') && !path.includes('&offset=') ? text as T : JSON.parse(text)
 }
 
 export type Frame = {
   event: 'snapshot' | 'update' | 'resync',
-  data: { runtime_epoch: string, project: string, latest_seq?: number, seq?: number, created?: number }
+  data: { runtime_epoch: string, project: string, kind?: string, run?: string, stage?: string, status?: string, latest_seq?: number, seq?: number, created?: number }
 }
 export type FeedStatus = 'connecting' | 'live' | 'polling'
 type Cursor = { epoch?: string, seq?: number }
@@ -165,4 +165,34 @@ export async function syncTray(running: number, takeover: number, latest: string
 }
 export function nativeLanguage(language: string) {
   if (native()) void invoke('set_native_language', { language }).catch(() => {})
+}
+
+export type RuntimeInfo = {kind?:string, mode?:string, connected?:boolean, scope?:string,
+  name?:string, connection_generation?:number}
+export function localPathsAllowed(info:RuntimeInfo) {
+  if (info.connected === false || info.scope?.startsWith('ssh:') || info.mode === 'remote' || info.mode === 'ssh') return false
+  return (info.kind ?? info.mode) === 'local' || (!info.kind && info.mode === 'browser')
+}
+export async function runtimeInfo():Promise<RuntimeInfo> {
+  if (!native()) return {mode:'browser'}
+  const info = await invoke<RuntimeInfo>('runtime_info')
+  if (info.connected) generation ??= info.connection_generation
+  return info
+}
+export async function switchRuntime(mode:string, input:string) {
+  const args = {url:mode === 'local' ? null : input.trim(), sshTunnel:mode === 'ssh'}
+  if (!native() || !await invoke<boolean>('validate_connection_target',args)) throw Error('invalid_connection')
+  await invoke('connect',args)
+  // Drop old drafts, connection generation, requests and SSE cursors together.
+  location.reload()
+}
+export type DesktopUpdate = {version:string,check_error?:boolean,percent:number,opened:boolean,downloading:boolean,error:string}
+export const checkUpdate = (force=true) => invoke<DesktopUpdate|null>('check_desktop_update',{force})
+export const downloadUpdate = () => invoke('download_desktop_update')
+export const openLogs = () => invoke('open_runtime_log_directory')
+export function openPR(url:string) {
+  const parsed = new URL(url)
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) throw Error('invalid_url')
+  if (native()) return invoke('open_url',{url})
+  window.open(url,'_blank','noopener,noreferrer')
 }

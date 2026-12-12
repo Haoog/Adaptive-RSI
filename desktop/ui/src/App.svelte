@@ -9,10 +9,15 @@
   import CommandPalette from './components/CommandPalette.svelte'
   import QuickSwitch from './components/QuickSwitch.svelte'
   import InboxPanel from './components/InboxPanel.svelte'
+  import TaskQueueBar from './components/TaskQueueBar.svelte'
+  import TaskDetail from './components/TaskDetail.svelte'
+  import DiffReview from './components/DiffReview.svelte'
+  import { coalesce, inboxTarget, runPath, type Task } from './lib/workflows'
+  import { native, localPathsAllowed, runtimeInfo, switchRuntime, checkUpdate, openLogs, downloadUpdate, type RuntimeInfo, type DesktopUpdate } from './lib/api'
   import Icon from './components/Icon.svelte'
   import { api, consolePath, follow, nativeLanguage, syncTray, RequestError, type FeedStatus } from './lib/api'
   import { languages, errorText, type Language } from './lib/i18n'
-  import { presets, type Discovery, type Workspace } from './lib/models'
+  import { presets, type Discovery, type Gateway, type Workspace } from './lib/models'
   import { stages, type Command, type Stage, type Summary, type Priority } from './lib/stages'
   import type { Run } from './lib/tape'
 
@@ -20,6 +25,7 @@
   let light = $state(localStorage.getItem('vernier.theme') === 'light')
   let t = $derived(languages[language])
   let workspace = $state<Workspace>(), discovery = $state<Discovery>(), summary = $state<Summary>()
+  let initialGateway = $state<Gateway>()
   let onboarding = $state(true), drawer = $state(false), problem = $state(''), online = $state(false)
   let project = $state(''), stage = $state<Stage>('tape'), node = $state('')
   let selected = $derived(workspace?.projects.find(p => p.id === project))
@@ -29,12 +35,25 @@
   let live = $derived(online && !!selected && !onboarding && status === 'live')
   let runs = $derived(workspace?.runs.filter(r => r.project === project) ?? [])
   let windowLength = $derived(runs.slice(0,24).reduce((max,r) => Math.max(max,(r.ended ?? r.started)-r.started), 1))
-  let current = $derived(runs.find(r => r.id === pinned) || runs.find(r => r.ended == null) || runs[0])
+  let info = $state<RuntimeInfo>({}), reviewId = $state(''), taskId = $state(''), focusTask = $state('')
+  let outside = $state<Workspace['runs'][number]>(), tapeRevision = $state(0), stageRevision = $state(0)
+  let current = $derived(focusTask ? runs.find(r => r.task === focusTask) :
+    runs.find(r => r.id === pinned) || (pinned && outside?.id === pinned ? outside : undefined)
+    || runs.find(r => r.ended == null) || runs[0])
+  let currentId = $derived(current?.id)
   let count = $derived(summary?.priority_counts ? Object.values(summary.priority_counts).reduce((sum,n) => sum+n,0)
     : summary?.priorities.length)
   let menu: CommandPalette, quick = $state<QuickSwitch>()!, inbox = $state<InboxPanel>()!
   let requestRefresh = $state<() => void>(() => {})
-  let version = 0
+  let version = 0, navigation = 0
+  let instance: HTMLDialogElement
+  let target = $state('local'), address = $state(''), switching = $state(false), connectionError = $state('')
+  let notice = $state(''), update = $state<DesktopUpdate|null>(null), checking = $state(false)
+  let closingApp = $state(false)
+  let updateTimer: ReturnType<typeof setTimeout> | undefined
+  let connection = $derived(info.mode === 'browser' ? t.browser : !info.connected ? t.offline :
+    localPathsAllowed(info) ? t.local : info.scope?.startsWith('ssh:') ? t.ssh : t.remote)
+  const macDesktop = native() && /Mac/.test(navigator.platform)
   const title = (row: Workspace['runs'][number]) => row.task_title || workspace?.tasks.find(task => task.id === row.task)?.title || row.id
   const readState = (id: string) => api<Workspace>('state?sections=core&limit=100&project=' + encodeURIComponent(id))
   function show(next: Stage, focus = '') {
@@ -44,6 +63,9 @@
   }
   function openProject(id: string) {
     if (project !== id) {
+      navigation++
+      focusTask = reviewId = taskId = ''
+      outside = undefined
       summary = run = undefined
       pinned = node = summaryError = detailError = ''
       status = 'connecting'
@@ -52,14 +74,96 @@
     project = id
     show(stage)
   }
+  function selectRun(id:string) {
+    navigation++
+    focusTask = ''
+    pinned = id
+    show('tape')
+  }
+  function submitted(id:string) {
+    selectRun('')
+    focusTask = id
+    notice = t.goalSaved
+  }
+  async function inspectTask(id:string, review=false, fallbackTitle='') {
+    const ticket = ++navigation, owner = project
+    try {
+      const history = await api<{runs:Workspace['runs']}>('task-runs?'+new URLSearchParams({project:owner,task:id,limit:'1'}))
+      if (navigation !== ticket || owner !== project) return
+      const row = history.runs[0]
+      if (!row) { taskId = id; return }
+      outside = {...row,task_title:fallbackTitle}
+      selectRun(row.id)
+      if (review || row.state === 'awaiting_approval') reviewId = row.id
+    } catch (e) { if (ticket === navigation) notice = errorText(t,e) }
+  }
+  function selectTask(task:Task) {
+    if (task.state === 'queued' || !task.run) {navigation++; taskId = task.id; return}
+    void inspectTask(task.id,['awaiting_approval','pr_open','blocked'].includes(task.state),task.title)
+  }
   function pick(item: Priority) {
-    if (item.kind === 'pending_learning') show('lineage','draft:'+item.id)
-    else if (item.kind === 'needs_reverify') show('lineage','knowledge:'+item.id)
-    else {
-      const target = runs.find(row => item.kind === 'human_takeover' ? row.id === item.id : row.task === item.id)
-      if (target) {pinned = target.id; show('tape')}
-      else location.assign(consolePath())
-    }
+    const target = inboxTarget(item)
+    if (target.stage === 'lineage') {
+      navigation++
+      show('lineage',target.node)
+    } else if (target.run) {
+      selectRun(target.run)
+      reviewId = target.run
+    } else if (target.task) void inspectTask(target.task,target.review || item.kind === 'blocked',item.title)
+  }
+  async function connectInstance() {
+    if (switching) return
+    switching = true
+    connectionError = ''
+    try { await switchRuntime(target,address) }
+    catch {connectionError = t.instanceError; switching = false}
+    finally {address = ''}
+  }
+  async function check(force=true) {
+    if (checking) return
+    clearTimeout(updateTimer)
+    checking = true
+    if (force) notice = t.checkingUpdate
+    try {
+      const response = await checkUpdate(force)
+      if (closingApp) return
+      update = response
+      notice = !update ? t.noUpdate : update.check_error || update.error ? t.updateError :
+        update.opened ? t.updateOpened : t.updateReady+' · '+update.version
+      if (update?.downloading) updateTimer = setTimeout(() => void check(false),1000)
+    } catch {notice = t.updateError; update = null}
+    finally { checking = false }
+  }
+  async function download() {
+    if (checking) return
+    checking = true
+    try {await downloadUpdate()}
+    catch {notice = t.updateError; return}
+    finally {checking = false}
+    await check(false)
+  }
+  function command(event:Event) {
+    const name = (event as CustomEvent).detail?.command
+    if (name === 'check-update') void check()
+    if (name === 'export-diagnostics') void openLogs().then(() => notice = t.logsOpened).catch(e => notice = errorText(t,e))
+  }
+  async function notification(event:Event) {
+    const data = (event as CustomEvent).detail
+    if (!data?.project) return
+    if (!workspace?.projects.some(p => p.id === data.project)) await load()
+    if (!workspace?.projects.some(p => p.id === data.project)) return
+    reviewId = taskId = ''
+    openProject(data.project)
+    await tick()
+    if (data.kind && data.id) pick(data)
+    else if (data.run) {
+      const value = await api<Run>(runPath(data.run))
+      if (value.project !== project || project !== data.project) return
+      outside = value
+      selectRun(value.id)
+      if (value.state === 'awaiting_approval') reviewId = value.id
+    } else if (data.task) await inspectTask(data.task)
+    else inbox?.open()
   }
   const actions = $derived.by(() => {
     const list: Command[] = []
@@ -121,18 +225,34 @@
       if (!initial) throw e
     }
   }
-  onMount(() => { void load(true) })
+  onMount(() => {
+    const start = runtimeInfo().then(value => {info = value; return load(true)})
+      .catch(e => { problem = errorText(t,e) })
+    if (!native()) return
+    const notify = (event:Event) => void start.then(() => notification(event)).catch(e => notice = errorText(t,e))
+    const closing = () => {closingApp = true; clearTimeout(updateTimer); update = null; notice = t.shutdown}
+    window.addEventListener('rsi-native-command', command)
+    window.addEventListener('rsi-notification-open', notify)
+    window.addEventListener('rsi-app-shutdown', closing)
+    return () => {
+      window.removeEventListener('rsi-native-command', command)
+      window.removeEventListener('rsi-notification-open', notify)
+      window.removeEventListener('rsi-app-shutdown', closing)
+      clearTimeout(updateTimer)
+    }
+  })
   $effect(() => {
     const id = project, legacy = discovery?.legacy
     if (onboarding || !id) return
-    let stopped = false, pending = false, fetching = false
+    let stopped = false, pending = 0, fetching = false
     let timer: ReturnType<typeof setTimeout> | undefined
-    async function refresh() {
+    async function refresh(level=3) {
       if (stopped) return
-      if (fetching) { pending = true; return }
+      if (level === 1) { tapeRevision++; return }
+      if (fetching) { pending = Math.max(level,pending); return }
       fetching = true
       try {
-        const [data, observed] = await Promise.all([readState(id), legacy ? undefined :
+        const [data, observed] = await Promise.all([readState(id), legacy || level < 3 ? undefined :
           api<Summary>('observatory/summary?project=' + encodeURIComponent(id)).catch(e => {
             if (!stopped) summaryError = errorText(t,e)
             return undefined
@@ -140,9 +260,13 @@
         if (stopped) return
         workspace = data
         if (data.selected_project !== id) { openProject(data.selected_project || ''); return }
-        summary = observed
-        if (observed) summaryError = ''
+        if (level === 3) {
+          summary = observed
+          if (observed) summaryError = ''
+          stageRevision++
+        }
         revision++
+        tapeRevision++
         online = true
         problem = ''
       } catch (e) {
@@ -154,29 +278,36 @@
         }
       } finally {
         fetching = false
-        if (pending && !stopped) { pending = false; schedule() }
+        if (pending && !stopped) { const next = pending; pending = 0; void refresh(next) }
       }
     }
-    function schedule() {
-      if (fetching) { pending = true; return }
-      if (!stopped && !timer) timer = setTimeout(() => { timer = undefined; void refresh() }, 200)
-    }
+    const batch = coalesce(level => { if (!stopped) void refresh(level) })
     requestRefresh = () => { clearTimeout(timer); timer = undefined; void refresh() }
-    const close = follow(id,schedule,(next,missing) => {status = next; gap = missing})
+    const close = follow(id,batch.push,(next,missing) => {status = next; gap = missing})
     void refresh()
-    return () => { stopped = true; clearTimeout(timer); close() }
+    return () => { stopped = true; batch.stop(); clearTimeout(timer); close() }
   })
   $effect(() => {
-    const id = current?.id
-    revision
+    const id = currentId, owner = project
     if (!id || stage !== 'tape' || onboarding) return
-    let stale = false
-    api<Run>('run?tools=1&id=' + encodeURIComponent(id)).then(value => {
-      if (stale || value.id !== id) return
-      value.observed_at ??= Date.now() / 1000
-      run = value
-      detailError = ''
-    }).catch(e => {if (!stale) detailError = errorText(t,e)})
+    let stale = false, pending = false, fetching = false
+    detailError = ''
+    async function detail(identifier:string) {
+      if (fetching) {pending = true; return}
+      fetching = true
+      try {
+        const value = await api<Run>(runPath(identifier))
+        if (stale || value.id !== identifier || value.project !== owner) return
+        value.observed_at ??= Date.now() / 1000
+        run = value
+        detailError = ''
+      } catch(e) {if (!stale) detailError = errorText(t,e)}
+      finally {
+        fetching = false
+        if (!stale && pending) {pending = false; void detail(identifier)}
+      }
+    }
+    $effect(() => {tapeRevision; void detail(id)})
     return () => {stale = true}
   })
   $effect(() => {
@@ -187,16 +318,17 @@
   })
 </script>
 <svelte:window onkeydown={shortcut}/>
-<header>
-  <div class="brand">
+<header data-tauri-drag-region class:mac={macDesktop}>
+  <div class="brand" data-tauri-drag-region>
     <svg width="27" height="26" viewBox="0 0 27 26" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
       <path d="M2 5V19M7 5V12M12 5V16M17 5V12M22 5V19"/>
       <path stroke="var(--orange)" d="M7 22H24M12 19V25"/>
     </svg>
     <b>{t.brand}</b>
   </div>
-  <div class="connection"><i class:online={live && !selected?.paused} class:paused={live && selected?.paused}></i>{t.runtime} · {online ? t.online : t.offline}
-    {#if project && !onboarding}<span class:verified={live}>⌁ {online ? t[status] : t.offline}</span>{/if}</div>
+  <button class="connection quiet" disabled={!native()} aria-label={t.instance} title={info.name || connection}
+    onclick={() => {connectionError = ''; target = localPathsAllowed(info) ? 'local' : info.scope?.startsWith('ssh:') ? 'ssh' : 'remote'; instance.showModal()}}><i class:online={live && !selected?.paused} class:paused={live && selected?.paused}></i>{connection}{native() ? ' ⌄' : ''}
+    {#if project && !onboarding}<span class:verified={live}>⌁ {online ? t[status] : t.offline}</span>{/if}</button>
   {#if workspace && !onboarding}
     <button class="switch" disabled={discovery?.legacy} aria-label={t.models} title={t.models} onclick={() => quick.open()}>
       <Icon name="model" size={16}/><b>{active?.model || t.models}</b>⌄
@@ -210,6 +342,30 @@
     <button class="theme" aria-label={light ? t.dark : t.light} onclick={() => light = !light}><Icon name={light ? 'moon' : 'sun'}/></button>
   </div>
 </header>
+<dialog bind:this={instance} aria-label={t.instance} onclose={() => address = ''} oncancel={e => {if (switching) e.preventDefault()}}>
+  <form onsubmit={e => {e.preventDefault(); void connectInstance()}}>
+    <h2>{t.instance}</h2>
+    <p>{connection} · {info.name || ''}</p>
+    <select bind:value={target} aria-label={t.instance} disabled={switching} onchange={() => address = ''}>
+      <option value="local">{t.local}</option><option value="remote">{t.remote}</option><option value="ssh">{t.ssh}</option>
+    </select>
+    {#if target !== 'local'}
+      <label>{t.instanceURL}<input required type="password" autocomplete="off" bind:value={address}
+        placeholder={target === 'ssh' ? 'http://127.0.0.1:…/?token=…' : 'https://…/?token=…'}/></label>
+    {/if}
+    {#if connectionError}<p role="alert">{connectionError}</p>{/if}
+    <div class="actions"><button type="button" disabled={switching} onclick={() => instance.close()}>{t.cancel}</button>
+      <button class="primary" disabled={switching}>{switching ? t.wait : t.change}</button></div>
+  </form>
+</dialog>
+{#if notice}
+  <div class="runtime-notice" role="status">{notice}
+    {#if update?.version && !update.opened && !update.check_error && (notice.startsWith(t.updateReady) || notice === t.updateError)}
+      <button disabled={checking || update.downloading} onclick={download}>{t.download} {update.downloading ? update.percent+'%' : ''}</button>
+    {/if}
+    <button class="quiet" aria-label={t.close} onclick={() => notice = ''}>×</button>
+  </div>
+{/if}
 {#if discovery?.legacy || problem}
   <div class="notice" role="alert">{problem || t.legacy} <a href={consolePath()}>{t.console} ↗</a>
     {#if problem}<button onclick={() => location.reload()}>{t.reload}</button>{/if}</div>
@@ -217,10 +373,10 @@
 {#if !workspace || !discovery}
   {#if !problem}<p class="loading">{t.loading}</p>{/if}
 {:else}
-  <QuickSwitch bind:this={quick} {t} {discovery} {workspace} {project} onChange={() => load()} setup={() => onboarding = true}/>
+  <QuickSwitch bind:this={quick} {t} {discovery} {workspace} {project} onChange={() => load()} setup={item => { initialGateway = item; onboarding = true }}/>
   {#if onboarding}
     <main>
-      <ModelOnboarding {t} {discovery} config={workspace.config} revision={workspace.global_config_revision} onSaved={async () => {await load(); openProject(project || workspace?.selected_project || '')}} onRefresh={() => load()}/>
+      <ModelOnboarding {t} initial={initialGateway} {discovery} config={workspace.config} revision={workspace.global_config_revision} onSaved={async () => {await load(); openProject(project || workspace?.selected_project || '')}} onRefresh={() => load()}/>
       <a class="setup-console" href={consolePath()}>{t.console} ↗</a>
     </main>
   {:else}
@@ -253,7 +409,7 @@
       <main>
       {#key project}
         {#if !project}
-          {#if !discovery.legacy}<ProjectDropzone {t} onAdded={openProject}/>{/if}
+          {#if !discovery.legacy}<ProjectDropzone {t} local={localPathsAllowed(info)} onAdded={openProject}/>{/if}
         {:else}
           <div class="project-title">
             <h1>{t[stage]}</h1><span class="slash">/</span><b title={selected?.path}>{selected?.name || t.loading}</b>
@@ -264,19 +420,30 @@
           </div>
           {#if summaryError}<p role="alert">{summaryError} <button onclick={requestRefresh}>{t.retry}</button></p>{/if}
           {#if selected}
-            <InboxPanel bind:this={inbox} {t} project={selected} items={summary?.priorities} {count} onChange={requestRefresh} onPick={pick}/>
+            <InboxPanel bind:this={inbox} {t} project={selected} items={summary?.priorities} {count} onChange={requestRefresh} onPick={pick} onGoal={submitted}/>
+            {#if !discovery.legacy}
+              <TaskQueueBar {t} {project} {revision} configRevision={workspace.config_revision+'-'+workspace.global_config_revision}
+                active={!!current} paused={!!selected.paused} {live} focus={focusTask} onModel={() => quick.open()} onGoal={() => inbox.open('goal')} onTask={selectTask}/>
+            {/if}
+            {#if taskId}
+              {#key taskId}<TaskDetail {t} id={taskId} {project} onClose={() => taskId = ''} onChange={requestRefresh}/>{/key}
+            {/if}
+            {#if reviewId}
+              {#key reviewId}<DiffReview {t} id={reviewId} {project} paused={selected.paused} onClose={() => reviewId = ''} onChange={requestRefresh}/>{/key}
+            {/if}
             {#key stage}
             <div class="stage-surface">
             {#if stage === 'tape'}
               {#if detailError}<p role="alert">{detailError} <button onclick={requestRefresh}>{t.retry}</button></p>{/if}
               {#key current?.id}
-                <ExecutionTape {t} run={run?.id === current?.id ? run : undefined} status={online ? status : 'polling'} signal={live && !selected.paused} title={current ? title(current) : ''} {gap} onNext={() => inbox.open()}/>
+                <ExecutionTape {t} run={run?.id === current?.id ? run : undefined} status={online ? status : 'polling'} signal={live && (!selected.paused || current?.ended === null)} title={current ? title(current) : ''} {gap} onNext={() => inbox.open()}
+                  onReview={id => reviewId = id} onDraft={id => show('lineage','draft:'+id)}/>
               {/key}
-              <div class="heading"><h3>{t.recent}</h3>{#if pinned}<button class="quiet" onclick={() => pinned = ''}>{t.liveRun} ↗</button>{/if}</div>
+              <div class="heading"><h3>{t.recent}</h3>{#if pinned || focusTask}<button class="quiet" onclick={() => selectRun('')}>{t.liveRun} ↗</button>{/if}</div>
               <div class="recent">
                 {#each runs.slice(0,24) as row}
                   {@const length = row.ended != null ? Math.max(0,row.ended-row.started) : undefined}
-                  <button aria-pressed={current?.id === row.id} onclick={() => pinned = row.id} title={title(row)}>
+                  <button aria-pressed={current?.id === row.id} onclick={() => selectRun(row.id)} title={title(row)}>
                     <b>{title(row)}</b><i class:warning={row.state === 'failed'} class:live={row.ended == null}
                       style:width={length === undefined ? '100%' : 100*length/windowLength+'%'}></i>
                     <small>{t[row.state as keyof typeof t] || row.state} · {length == null ? t.running : length.toFixed(1)+' s'}</small>
@@ -284,11 +451,11 @@
                 {:else}<small>{t.noRun}</small>{/each}
               </div>
             {:else if stage === 'lineage'}
-              <LineageFilm {t} {project} {revision} brief={summary?.sleep_consolidation} initial={node} onChange={requestRefresh}/>
+              <LineageFilm {t} {project} revision={stageRevision} brief={summary?.sleep_consolidation} initial={node} onChange={requestRefresh}/>
             {:else if stage === 'repo'}
-              <RepoSection {t} {project} {revision}/>
+              <RepoSection {t} {project} revision={stageRevision}/>
             {:else}
-              <RoutingGauge {t} project={selected} {discovery} {revision} {summary}
+              <RoutingGauge {t} project={selected} {discovery} revision={stageRevision} {summary}
                 switchTo={(role,provider,model) => quick.open(undefined,role,provider,model)}/>
             {/if}
             </div>

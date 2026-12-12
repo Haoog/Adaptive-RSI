@@ -7,7 +7,7 @@ export const roleKeys = ['planning', 'implementation', 'review', 'analysis', 'ev
 export type Role = typeof roleKeys[number]
 export type Priority = {
   id: string, title: string, task?: string,
-  kind: 'awaiting_approval' | 'policy_ready' | 'human_takeover' | 'blocked' | 'needs_reverify' | 'pending_learning'
+  kind: 'candidate' | 'awaiting_approval' | 'policy_ready' | 'human_takeover' | 'blocked' | 'needs_reverify' | 'pending_learning'
 }
 type RouteScore = {provider: string, model: string, quality_lower_bound: number | null, expected_cost_usd: number | null}
 export type Decision = {

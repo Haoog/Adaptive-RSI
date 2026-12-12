@@ -1,25 +1,26 @@
 <script lang="ts">
-  import { tick } from 'svelte'
+  import { tick, onMount } from 'svelte'
   import { api } from '../lib/api'
   import { errorText, type Words } from '../lib/i18n'
-  import { choices, type Config, type Discovery, type Source, type PickRoute, type Routes } from '../lib/models'
+  import { choices, gateways, type Gateway, type Config, type Discovery, type Source, type PickRoute, type Routes } from '../lib/models'
+  import EngineCards from './EngineCards.svelte'
   import RoleMatrix from './RoleMatrix.svelte'
 
-  let { t, discovery, config, revision, onSaved, onRefresh }: {
-    t: Words, discovery: Discovery, config: Config, revision: number,
+  let { t, discovery, config, revision, onSaved, onRefresh, initial }: {
+    t: Words, discovery: Discovery, config: Config, revision: number, initial?: Gateway,
     onSaved: () => Promise<void>, onRefresh: () => Promise<void>
   } = $props()
   let sources = $derived(choices(discovery, config))
   let busy = $state(false), problem = $state(''), generation = $state(0)
   let editor = $state<RoleMatrix>()!
   let pick = $state<PickRoute>(), draft = $state<Routes>()
-  async function refresh() {
+  async function refresh(changed = false) {
     busy = true
     try {
       const current = editor.capture()
       await onRefresh()
       await tick()
-      draft = current.custom && revision === current.revision ? current.routes : undefined
+      draft = current.custom && revision === current.revision + Number(changed) ? current.routes : undefined
       problem = ''
       pick = undefined
       generation++
@@ -29,9 +30,22 @@
   let dialog: HTMLDialogElement
   let name = $state(''), base_url = $state(''), protocol = $state('chat_completions')
   let mode = $state('session'), key = $state(''), env_key = $state(''), customModel = $state('')
-  let providerError = $state('')
+  let providerError = $state(''), syncAll = $state(true)
 
+  function preset(item:Gateway) {
+    name = item.name || t.gateway
+    env_key = item.env
+    base_url = item.base_url
+    protocol = item.protocol
+    customModel = item.name === 'Magpie' ? discovery.items.find(row => row.id === 'magpie')?.models[0] || item.model : item.model
+    mode = !item.env ? 'none' : discovery.items.some(row => row.id === item.env && row.present) ? 'env' : 'session'
+    key = providerError = ''
+    dialog.showModal()
+  }
+  onMount(() => {if (initial) preset(initial)})
   function addProvider(item?: Source) {
+    const known = gateways.find(g => g.env && g.env === item?.id)
+    if (known) return preset(known)
     name = item?.kind === 'env' ? item.id.replace('_API_KEY', '') : item?.label || ''
     env_key = item?.kind === 'env' ? item.id : ''
     mode = env_key ? 'env' : item?.port ? 'none' : 'session'
@@ -58,6 +72,11 @@
       const changed = revision !== current.revision + 1
       draft = !changed && current.routes.implementation?.provider ? current.routes : undefined
       pick = changed ? undefined : {role:draft ? current.active : 'implementation', provider:id, model:customModel.trim()}
+      if (syncAll && !changed) {
+        draft = Object.fromEntries(['planning','implementation','review','analysis','evolution'].map(role =>
+          [role,{provider:id,model:customModel.trim(),effort:'default',fallback:null}]))
+        pick = undefined
+      }
       problem = changed ? t.conflict : ''
       generation++
       dialog.close()
@@ -72,8 +91,9 @@
 <section class="onboarding">
   <div class="heading">
     <div><h1>{t.connect}</h1><p>{t.intro}</p></div>
-    <button class="quiet" disabled={busy} onclick={refresh}>↻ &nbsp;{t.refresh}</button>
+    <button class="quiet" disabled={busy} onclick={() => refresh()}>↻ &nbsp;{t.refresh}</button>
   </div>
+  <EngineCards {t} {discovery} {revision} bind:busy {refresh} provider={preset}/>
   <div class="instrument routing-panel">
     {#key generation}
       <RoleMatrix bind:this={editor} {t} {discovery} {config} {revision} {pick} {draft} {onSaved} bind:busy
@@ -84,9 +104,9 @@
   {#if !sources.some(item => item.execution_ready)}<p>{t.empty} · {t.emptyHint}</p>{/if}
   <div class="source-tools">
     <small>{t.configScope} · {t.found} {sources.length}</small>
-    {#each sources.filter(item => !item.execution_ready) as item (item.id)}
-      <button disabled={busy || item.status === 'detected_not_enabled'} onclick={() => addProvider(item)}>
-        {item.label} · {item.status === 'detected_not_enabled' ? t.disabled : t.configure}
+    {#each sources.filter(item => !item.execution_ready && item.kind !== 'cli') as item (item.id)}
+      <button disabled={busy} onclick={() => addProvider(item)}>
+        {item.label} · {t.configure}
       </button>
     {/each}
     <button class="quiet" disabled={busy} onclick={() => addProvider()}>{t.add}</button>
@@ -113,6 +133,7 @@
       <label>{t.environment}<input required pattern="[A-Z_][A-Z0-9_]*" bind:value={env_key} /></label>
     {/if}
     <label>{t.manual}<input required maxlength="256" bind:value={customModel} /></label>
+    <label class="permission"><input type="checkbox" bind:checked={syncAll}/>{t.fillAll}</label>
     {#if providerError}<p role="alert">{providerError}</p>{/if}
     <div class="actions"><button type="button" onclick={() => dialog.close()}>{t.cancel}</button>
       <button class="primary" disabled={busy}>{t.save}</button></div>

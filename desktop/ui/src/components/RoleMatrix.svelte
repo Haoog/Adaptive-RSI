@@ -2,7 +2,7 @@
   import { onMount } from 'svelte'
   import { api } from '../lib/api'
   import { errorText, type Words } from '../lib/i18n'
-  import { choices, crossReview, editRoute, initialRoutes, matrixSelection, matrixWrite, modelRoute, presets,
+  import { choices, crossReview, fillMatrix, editRoute, initialRoutes, matrixSelection, matrixWrite, modelRoute, presets,
     roles, selection, validRoute, wires, type Config, type Discovery, type PickRoute, type Preset,
     type Preview, type Route, type Routes, type Source } from '../lib/models'
   import { locked, roleKeys, type Center, type Role } from '../lib/stages'
@@ -93,6 +93,16 @@
     focus(key, fallback && !!value)
     routes = editRoute(routes,key,value,fallback)
     custom = true
+    refresh()
+  }
+  function syncAll() {
+    const matrix = source && target && fillMatrix(source,target.model)
+    if (!matrix) return
+    routes = matrix
+    fills++
+    custom = true
+    expanded = undefined
+    focusBackup = false
     refresh()
   }
   function openFallback(key: Role) {
@@ -216,6 +226,7 @@
     {#if problem}<p role="alert">{problem} <button class="quiet" onclick={() => refresh()}>{t.retryPreview}</button></p>{/if}
     <div class="actions matrix-actions">
       <small>{t.probeTarget} · {t[roles[index]]}{focusBackup ? ' · '+t.fallback : ''}</small>
+      <button disabled={!source || !target || !fillMatrix(source,target.model)} onclick={syncAll}>{t.fillAll}</button>
       <button disabled={pending || !target || needsSave || !validRoute(target,active,sources)} onclick={() => apply(true)}>{t.probe}</button>
       <button class="primary" disabled={pending || !preview} onclick={() => apply(false)}>{busy ? t.wait : t.apply}</button>
     </div>

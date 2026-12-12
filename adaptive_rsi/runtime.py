@@ -267,6 +267,9 @@ class Runtime(Maintenance):
         self._automation_locks = {}
         self._automation_locks_guard = threading.Lock()
         self.dispatch_lock = threading.RLock()
+        # Explicit, process-local grants. Never resume a paused project from a
+        # restored backup, a repeated HTTP receipt, or a previous app session.
+        self._single_goals = {}
         # 后处理专用锁：只串行后处理本身，不参与暂停/保存配置/调度领取。旧实现把整批
         # 后处理放在 dispatch_lock 里，一条 gh pr create 就能冻结这些入口数十秒。
         self._postprocess_lock = threading.RLock()
@@ -695,6 +698,7 @@ class Runtime(Maintenance):
                                (project,))
                 self.store.event("paused" if paused else "resumed", "Project paused" if paused else "Project enabled",
                                  project, db=db)
+            self._single_goals.pop(project, None)
         self.wake.set()
 
     def release_status(self, project, run):
@@ -721,7 +725,9 @@ class Runtime(Maintenance):
         from .release import authorize_workflow
         return authorize_workflow(self, project, kind, workflow)
 
-    def goal(self, project, text, overrides=None, request_id=None):
+    def goal(self, project, text, overrides=None, request_id=None, *, run_once=None):
+        if run_once is not None and type(run_once) is not bool:
+            raise ValueError("run_once must be a boolean")
         self.require_active_project(project)
         if not isinstance(text, str) or not text.strip() or len(text) > 30000:
             raise ValueError("Goal must contain 1..30000 characters")
@@ -730,9 +736,22 @@ class Runtime(Maintenance):
         validate(merge(self.config(project), overrides or {}))
         if request_id is not None and (not isinstance(request_id, str) or not 1 <= len(request_id) <= 100):
             raise ValueError("Invalid submission ID")
-        task = self.store.add_task(project, "goal", uid(), text.strip().splitlines()[0], text,
-                                   [{"source": "user"}], priority=100, overrides=overrides,
-                                   request_id=request_id, request_signature=fingerprint({"text": text, "overrides": overrides or {}}))
+        signature = {"text": text, "overrides": overrides or {}}
+        if run_once is not None:
+            signature["run_once"] = run_once
+        with self.dispatch_lock:
+            key = uid()
+            task = self.store.add_task(project, "goal", key, text.strip().splitlines()[0], text,
+                                       [{"source": "user"}], priority=100, overrides=overrides,
+                                       request_id=request_id, request_signature=fingerprint(signature),
+                                       enable_project=run_once is False)
+            if run_once:
+                # The random fingerprint belongs only to a newly inserted task.
+                row = self.store.one("SELECT updated FROM tasks WHERE id=? AND fingerprint=? "
+                                     "AND EXISTS (SELECT 1 FROM projects WHERE id=? AND paused=1)",
+                                     (task, key, project))
+                if row:
+                    self._single_goals.setdefault(project, {})[task] = row["updated"]
         self.wake.set()
         return task
 
@@ -1776,6 +1795,35 @@ class Runtime(Maintenance):
                     start, end = config["schedule"]["working_hours"]
                     if within_hours(hour, config["schedule"]["working_hours"]):
                         refreshed.append((current, config))
+            # Do not pass paused projects through schedule(), budget recovery
+            # or periodic inspection. Only the selected goal may be claimed.
+            for identifier, grants in list(self._single_goals.items()):
+                with self.scheduler_scope("dispatch_project", identifier):
+                    current = self.project(identifier)
+                    if not current["paused"]:
+                        self._single_goals.pop(identifier)
+                        continue
+                    # Revisions, cancellation and archival revoke pending grants.
+                    # One blocked goal must not delay an independent second one.
+                    rows = self.store.query(
+                        "SELECT tasks.id,tasks.updated,(" + self.store.ready_clause() + ") AS ready "
+                        "FROM json_each(?) grants JOIN tasks ON tasks.id=grants.value "
+                        "WHERE tasks.project=? AND source='goal' AND state='queued' AND NOT EXISTS "
+                        "(SELECT 1 FROM settings WHERE key='project-archived:'||tasks.project) "
+                        "ORDER BY tasks.created,tasks.id", (time.time(), encode(list(grants)), identifier))
+                    rows = [row for row in rows if grants.get(row["id"]) == row["updated"]]
+                    if not rows:
+                        self._single_goals.pop(identifier)
+                        continue
+                    self._single_goals[identifier] = {row["id"]: row["updated"] for row in rows}
+                    target = next((row for row in rows if row["ready"]), None)
+                    if not target:
+                        continue
+                    current["_single_goal"] = (target["id"], target["updated"])
+                    config = self.config(identifier)
+                    hour = datetime.datetime.now(ZoneInfo(config["schedule"]["timezone"])).hour
+                    if within_hours(hour, config["schedule"]["working_hours"]):
+                        refreshed.append((current, config))
             self._dispatch(refreshed)
 
     def _dispatch(self, eligible):
@@ -1791,8 +1839,13 @@ class Runtime(Maintenance):
                 source_filter = self.store.compatible_source_clause([row["source"] for row in active_runs])
                 if source_filter is None:
                     continue
+                target = project.get("_single_goal")
+                if project["paused"] and not target:
+                    continue
+                selection = " AND id=? AND updated=? AND source='goal'" if target else ""
                 task = self.store.one("SELECT min(created) AS oldest FROM tasks WHERE project=? AND " +
-                                      self.store.ready_clause() + source_filter, (project["id"], now))
+                                      self.store.ready_clause() + source_filter + selection,
+                                      (project["id"], now, *(target or ())))
                 if task and task["oldest"] is not None:
                     ready.append((project, config))
                     counts[project["id"]] = self.store.one(
@@ -1858,7 +1911,14 @@ class Runtime(Maintenance):
                         return
                     if self.updates.is_busy():
                         return
-                    run = self.store.claim(project["id"], config)
+                    if project["paused"]:
+                        target = project["_single_goal"]
+                        run = self.store.claim(project["id"], config, single_goal=target)
+                        if run:
+                            del self._single_goals[project["id"]][target[0]]
+                            run["_single_goal"] = True
+                    else:
+                        run = self.store.claim(project["id"], config)
                     if not run:
                         # ready_clause 认可的候选不一定都领得到：issue-sync 快照 pending 的
                         # 发布任务会被跳过，损坏的 evidence/overrides 候选会被拉黑。这里只把
@@ -2407,7 +2467,8 @@ class Runtime(Maintenance):
                              "WHERE i.run=r.id AND i.status='takeover') AS stop_requested "
                              "FROM runs r JOIN tasks t ON r.task=t.id "
                              "JOIN projects p ON p.id=r.project WHERE r.id=?", (run["id"],))
-        return self.stop.is_set() or not row or row["paused"] or row["stop_requested"] or row["state"] == "cancelled"
+        return (self.stop.is_set() or not row or (row["paused"] and not run.get("_single_goal"))
+                or row["stop_requested"] or row["state"] == "cancelled")
 
     def _deadline_expired(self, run):
         """Judge the stage clock and record the timeout stage under the per-run lock.
@@ -2777,7 +2838,8 @@ class Runtime(Maintenance):
             self.store.execute("UPDATE runs SET base=? WHERE id=?", (base, run["id"]))
             self.store.put_setting("run-baseline:" + run["id"], {"repository": config["github"]["repository"],
                                    "branch": base_branch, "sha": base})
-            self.reassess_deferred(project["id"], config, base, source=source)
+            if not run.get("_single_goal"):
+                self.reassess_deferred(project["id"], config, base, source=source)
             if task["source"] == "system_reassess":
                 self.store.transition(run["id"], "completed", {"reason": "Deferred tasks compared against current execution baseline"}, True)
                 return

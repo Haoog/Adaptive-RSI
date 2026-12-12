@@ -5,11 +5,11 @@ export type Preset = typeof presets[number]
 export const roles = ['planner', 'implementer', 'reviewer', 'analyzer', 'evolution'] as const
 export type Route = { provider: string, model: string, effort: string, fallback?: Route | null }
 export type Provider = { id: string, name: string, protocol?: string, base_url: string }
-export type Config = { models: Record<string, Route>, providers: Provider[] }
+export type Config = { cli_writes?: Record<string,boolean>, models: Record<string, Route>, providers: Provider[] }
 export type Source = {
   id: string, kind: 'cli' | 'loopback' | 'env' | 'saved', label: string, provider?: string,
   catalog?: Engine['catalog'], capabilities?: { allowed_roles?: string[] }, protocol?: string, write_status?: string,
-  status: string, present: boolean, execution_ready: boolean, models: string[], path?: string, port?: number
+  credential_source?:string, credential_status?:string, status: string, present: boolean, execution_ready: boolean, models: string[], path?: string, port?: number
 }
 export type Discovery = { items: Source[], configured: boolean, legacy?: boolean }
 export type Preview = {
@@ -152,4 +152,20 @@ export function matrixWrite(preview: Preview, revision: number, project = '') {
   if (!project) return {path:'config', body:savePayload(preview)}
   if (preview.values.providers) throw Error('registerFirst')
   return {path:'model-center/routes', body:{project, models:preview.values.models, revision}}
+}
+
+export const gateways = [
+  {name:'OpenAI', base_url:'https://api.openai.com/v1', protocol:'responses', model:'gpt-5', env:'OPENAI_API_KEY'},
+  {name:'Anthropic', base_url:'https://api.anthropic.com/v1', protocol:'anthropic', model:'claude-sonnet-4-6', env:'ANTHROPIC_API_KEY'},
+  {name:'Gemini', base_url:'https://generativelanguage.googleapis.com/v1beta', protocol:'gemini', model:'gemini-2.5-flash', env:'GEMINI_API_KEY'},
+  {name:'DeepSeek', base_url:'https://api.deepseek.com', protocol:'chat_completions', model:'deepseek-chat', env:'DEEPSEEK_API_KEY'},
+  {name:'OpenRouter', base_url:'https://openrouter.ai/api/v1', protocol:'chat_completions', model:'openai/gpt-5', env:'OPENROUTER_API_KEY'},
+  {name:'Magpie', base_url:'http://127.0.0.1:3425/v1', protocol:'chat_completions', model:'gpt-6.3-astra', env:''},
+  {name:'', base_url:'', protocol:'chat_completions', model:'', env:'MODEL_API_KEY'}
+]
+export type Gateway = typeof gateways[number]
+
+export function fillMatrix(source:Source, model:string) {
+  if (!selection(source,model) || roleKeys.some(role => locked(source,role))) return null
+  return Object.fromEntries(roleKeys.map(role => [role,modelRoute(source,model.trim())]))
 }

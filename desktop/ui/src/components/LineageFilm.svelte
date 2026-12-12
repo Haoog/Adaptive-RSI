@@ -5,6 +5,21 @@
     type Graph, type Summary, type Learning, type Edits, type Vertex } from '../lib/stages'
   let { t, project, revision, initial, onChange, brief }: {t: Words, project: string, revision: number,
     initial: string, brief?: Summary['sleep_consolidation'], onChange: () => void} = $props()
+  type Candidate = {id:string,project:string,status:string,content:unknown,comparison:unknown,evidence:unknown}
+  let candidate = $state<Candidate>()
+  let confirmPolicy = $state(false)
+  $effect(() => {
+    const id = selected.startsWith('candidate:') ? selected.slice(10) : ''
+    candidate = undefined
+    confirmPolicy = false
+    retry
+    if (!id) return
+    let stale = false
+    api<Candidate>('candidate?project='+encodeURIComponent(project)+'&id='+encodeURIComponent(id))
+      .then(value => { if (!stale && value.id === id && value.project === project) candidate = value })
+      .catch(e => { if (!stale) problem = errorText(t,e) })
+    return () => { stale = true }
+  })
   let data = $state<{graph:Graph, learning:Learning}>()
   let selected = $state(''), loadError = $state(''), problem = $state(''), saved = $state(false)
   let editing = $state(false), busy = $state(false), reason = $state(''), retry = $state(0)
@@ -54,6 +69,24 @@
 <section class="instrument film" class:inspecting={!!vertex}>
   <div class="heading"><h2>{t.filmHint}</h2><small>{t.chain}</small></div>
   {#if loadError}<p role="alert">{loadError} <button onclick={() => retry++}>{t.retry}</button></p>{/if}
+  {#if selected.startsWith('candidate:')}
+    <section class="policy-focus" aria-label={t.policy_ready}>
+      <div class="heading"><b>{t.policy_ready} · {selected.slice(10)}</b><button disabled={busy} onclick={() => select('')}>{t.close}</button></div>
+      {#if candidate}
+        <pre>{JSON.stringify(candidate.content,null,2)}</pre>
+        <details><summary>{t.evidence} · {candidate.status}</summary><pre>{JSON.stringify(candidate.comparison,null,2)}</pre><pre>{JSON.stringify(candidate.evidence,null,2)}</pre></details>
+        {#if candidate.status === 'ready' && !saved}
+          <p>{t.policyWarning}</p>
+          {#if confirmPolicy}
+            <button disabled={busy} onclick={() => confirmPolicy = false}>{t.cancel}</button>
+            <button class="primary" disabled={busy} onclick={() => write(() => api('evolution/promote',{candidate:candidate!.id}))}>{t.confirmAction}</button>
+          {:else}<button disabled={busy} onclick={() => confirmPolicy = true}>{t.promotePolicy}</button>{/if}
+        {/if}
+      {:else if !problem}<p>{t.loading}</p>{/if}
+      {#if saved}<p class="verified">{t.actionSaved}</p>{/if}
+      {#if problem}<p role="alert">{problem} <button onclick={() => retry++}>{t.retry}</button></p>{/if}
+    </section>
+  {/if}
   {#if layout && data}
     <div class="mark-key">
       {#each marks as mark}<span><i class={mark}></i>{t[mark]} <b>{data.graph.summary[mark]}</b></span>{/each}

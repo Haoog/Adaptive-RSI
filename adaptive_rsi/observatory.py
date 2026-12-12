@@ -69,7 +69,7 @@ def _track(store, project):
             "review": evidence.get("review", {}).get("decision"), "delivery": evidence.get("delivery_status")}
 
 
-def _priorities(store, project):
+def _priorities(store, project, offset=0):
     items, counts = [], {}
     for kind, sql in (
         ("awaiting_approval", "SELECT id,title,updated FROM tasks WHERE project=? AND state='awaiting_approval'"),
@@ -83,7 +83,7 @@ def _priorities(store, project):
         ("pending_learning", "SELECT id,rule AS title,updated FROM learning_candidates WHERE project=? AND status='pending'"),
     ):
         rows = store.query("SELECT *,count(*) OVER () AS total FROM (" + sql +
-                           ") ORDER BY updated DESC,id LIMIT 25", (project,))
+                           ") ORDER BY updated DESC,id LIMIT 25 OFFSET ?", (project, offset))
         counts[kind] = rows[0]["total"] if rows else 0
         for row in rows:
             row.pop("total")

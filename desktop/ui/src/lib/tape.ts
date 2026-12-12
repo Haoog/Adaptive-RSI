@@ -1,13 +1,25 @@
 export const tracks = ['planning', 'implementation', 'acceptance', 'review', 'delivery'] as const
-type Tool = { invocation?: string, seq: number, stage?: string, tool: string, created: number,
+export type Tool = { invocation?: string, seq: number, stage?: string, tool: string, created: number,
   duration_ms?: number, status?: string }
+export type Failure = {summary?:string,failure_kind?:string,detail?:string,code?:string,stage?:string,fingerprint?:string,frames?:unknown[]}
+type Checks = Record<string,{name?:string,passed?:boolean,error?:string,exit_code?:number,argv?:string[],stderr?:string}[]>
+export type Checkpoint = {run:string,seq:number,branch:string,node:string,created:number,status:string,
+  input_digest:string,output_ref:string,parent_ids:number[],attempt:number}
 export type Run = {
-  id: string, state: string, started: number, ended: number | null, observed_at: number,
+  id: string, task:string, project:string, state: string, started: number, ended: number | null, observed_at: number,
+  task_status?: {state:string, source:string},
   phases: {phase: string, started: number, ended: number | null, duration?: number | null}[],
-  stages: {stage: string, decision?: string, created: number}[],
+  stages: {stage: string, decision?: string, created: number, summary?:string, reason?:string, failure?:Failure}[],
   tools?: Tool[], tools_truncated?: boolean,
-  result: { evaluation?: {checks?: Record<string, {name?: string, passed?: boolean, error?: string}[]>},
-    reason?: string, failure?: { detail?: string, code?: string }, stage?: string }
+  calls?: {role:string,provider:string,model:string,protocol?:string,fallback?:boolean,state:string,created:number,effort:string,seconds:number}[],
+  graph_checkpoints?:Checkpoint[], graph_truncated?:boolean,
+  learning_trace?:{discovered:number,events:Record<string,number>,drafts:{id:string,status:string,knowledge_id?:string}[]},
+  delivery_record?:{revision?:string, state?:string, receipt?:{pr?:string, remote_merged?:boolean}},
+  delivery_policy?:{auto_merge?:boolean,mode:string},
+  result: { evaluation?: {checks?:Checks,failures?:Failure[]}, checks?:Checks, failures?:Failure[], files?:string[], patch_hash?:string, pr?:string, human_takeover?:boolean,
+    merged_sha?:string, remote_merged?:boolean, summary?:string, changed_files?:string[],
+    review?:{findings?:{severity:string,path:string,line:number,title:string,reason:string,suggestion?:string}[]},
+    reason?: string, failure?: Failure, stage?: string }
 }
 export type Segment = { key: string, track: number, label: string, start: number, end?: number,
   status: string, tool?: boolean, incomplete?: boolean, duration?: number }

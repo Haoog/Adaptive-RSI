@@ -527,3 +527,90 @@ button:active:not(:disabled,.playhead,.vertex,.segment,.shade) { transform: scal
   .quick .heading { gap: 5px }
   .quick .heading select { max-width: 48% }
 }
+
+/* One native title row. Buttons remain independent pointer targets. */
+header { white-space: nowrap; flex-wrap: nowrap; gap: 12px }
+header.mac { padding-left: 82px }
+header .brand { flex: none }
+header .brand > * { pointer-events: none }
+header .switch { min-width: 48px }
+header .controls { flex: none }
+header .connection:disabled { opacity: 1 }
+.runtime-notice, .toolbar, .learning-trace { display: flex; flex-wrap: wrap; align-items: center; gap: 8px }
+.runtime-notice { padding: 6px 20px; justify-content: center; background: var(--surface); color: var(--verified) }
+.runtime-notice button, .toolbar button, .cockpit button, .engines button { padding: 5px 10px; font-size: 13px }
+.toolbar { margin-block: 10px }
+.toolbar input { flex: 1 1 180px }
+.engines { margin-block: 12px }
+.engine-cards { display: grid; grid-template-columns: repeat(auto-fit,minmax(94px,1fr)); gap: 5px }
+.engine-cards button { display: flex; flex-direction: column; justify-content: space-between; text-align: left; padding: 9px; background: var(--sunken) }
+.engine-cards b { font-weight: 550 }
+.engine-cards small { font-size: 11px; color: var(--verified) }
+.engine-cards button[aria-expanded=true], .task[aria-pressed=true], .file-tree [aria-pressed=true],
+.run-log button[aria-pressed=true] { border-color: var(--orange); background: color-mix(in srgb,var(--orange) 8%,var(--surface)) }
+.cli-detail, .policy-focus { background: var(--sunken); margin-block: 10px; border-left: 3px solid var(--orange); padding: 12px 18px; overflow-wrap: anywhere }
+label.permission, .mode label { display: flex; align-items: center; gap: 7px; color: var(--text); font-size: 13px; cursor: pointer }
+input[type=checkbox], input[type=radio] { width: auto; margin: 0; accent-color: var(--orange) }
+.mode { border: 0; padding: 0; margin: 12px 0 }
+.mode legend { font-size: 12px; color: var(--muted) }
+.workspace .instrument.cockpit { margin: 0 0 14px; padding: 8px 14px }
+.workspace .cockpit > .heading:first-child { margin-bottom: 0 }
+.cockpit .heading > button:first-child { padding-left: 0; font-weight: 600 }
+.cockpit .heading > small { margin-right: auto }
+.cockpit details, .run-log, .run-log details, .diff-review details { padding: 8px 0; font-size: 13px; overflow-wrap: anywhere }
+.steps { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(6,1fr); margin: 10px 0; gap: 6px }
+.steps li { display: flex; align-items: center; gap: 6px; border-top: 2px solid var(--edge); padding-top: 5px; font-size: 12px }
+.steps li.done { border-color: var(--verified) }
+.steps li span { color: var(--muted); font: 11px var(--mono) }
+.steps li.done span { color: var(--verified) }
+.steps button { padding: 0; text-align: left; font-size: inherit; color: var(--accent-text) }
+.task-list, .tool-list { overflow-y: auto; max-height: 240px }
+.task-list .task { display: grid; grid-template-columns: minmax(0,1.7fr) 1fr 1.2fr; align-items: center; width: 100%; text-align: left; gap: 10px; margin-block: 3px; background: var(--sunken); overflow-wrap: anywhere }
+.task small:last-child { text-align: right }
+.learning-trace { padding: 12px 0; margin-top: 10px; border-top: 1px solid var(--edge); color: var(--muted); font-size: 12px }
+.learning-trace b { color: var(--text); margin-right: 6px }
+.learning-trace span { font-variant-numeric: tabular-nums }
+.learning-trace button { padding: 2px 6px; color: var(--verified) }
+.run-log .learning-trace { margin-top: 0; border: none }
+.tape .heading { flex-wrap: wrap }
+.tape .heading > :first-child { flex: 1 1 180px }
+.tape .heading > button { font-size: 13px }
+dialog.diff-review { width: calc(100vw - 36px); height: calc(100dvh - 36px); max-width: none; max-height: none; padding: 12px 22px 24px; overflow: auto }
+.diff-review > .heading { background: var(--surface); flex-wrap: wrap; position: sticky; z-index: 1; top: -12px; padding-block: 5px }
+.diff-review > .heading .toolbar { margin: 0 }
+.diff-grid { display: grid; grid-template-columns: minmax(166px,22%) minmax(0,1fr); overflow: hidden; border: 1px solid var(--edge); border-radius: 8px; margin-top: 8px }
+.file-tree, .patch { height: clamp(220px,42dvh,600px); overflow: auto; background: var(--sunken) }
+.file-tree { border-right: 1px solid var(--edge); padding: 12px; overflow-wrap: anywhere; font-size: 13px }
+.file-tree button { display: block; text-align: left; width: 100%; padding: 5px 10px; margin: 5px 0; overflow-wrap: anywhere }
+.file-tree > small { margin-top: 10px }
+.patch b { display: block; position: sticky; top: 0; left: 0; background: var(--sunken); padding: 7px 10px; font: 12px var(--mono); color: var(--muted); overflow-wrap: anywhere }
+.diff-row { display: grid; grid-template-columns: 4.5em 4.5em minmax(0,1fr); font: 12px/1.6 var(--mono); min-width: 100%; width: max-content }
+.diff-row span { border-right: 1px solid var(--edge); color: var(--muted); text-align: right; padding-right: 6px; user-select: none }
+.diff-row code { padding-inline: 10px 24px; white-space: pre; tab-size: 4 }
+.diff-row.meta { color: var(--verified); background: color-mix(in srgb,var(--ice) 6%,transparent) }
+.diff-row.add { background: color-mix(in srgb,#29ba78 16%,transparent) }
+.diff-row.del { background: color-mix(in srgb,var(--coral) 16%,transparent) }
+.diff-row.add span, .diff-row.del span { color: var(--text) }
+.comparison, .delivery-layers { display: grid; gap: 12px; grid-template-columns: repeat(2,minmax(0,1fr)); overflow-wrap: anywhere }
+.comparison pre { max-height: 280px; overflow: auto }
+.delivery-layers { grid-template-columns: repeat(3,minmax(0,1fr)); margin-block: 15px }
+.delivery-layers > div { padding: 10px 12px; border: 1px solid var(--edge); border-radius: 7px; background: var(--sunken) }
+.delivery-layers small { margin-bottom: 5px }
+@media (max-width: 930px) {
+  header { gap: 7px; padding-right: 9px }
+  header .connection span { display: none }
+  header button { padding-inline: 6px }
+  .steps { grid-template-columns: repeat(3,1fr) }
+  .engine-cards { grid-template-columns: repeat(5,minmax(0,1fr)) }
+}
+@media (max-width: 740px) {
+  .comparison, .delivery-layers, .diff-grid { grid-template-columns: 1fr }
+  .file-tree { height: auto; max-height: 130px }
+  dialog.diff-review { padding: 10px; width: 98vw }
+  .diff-review > .heading { position: static }
+  .engine-cards { grid-template-columns: repeat(3,minmax(0,1fr)) }
+  .cockpit .heading { flex-wrap: wrap; gap: 5px }
+  .steps { grid-template-columns: repeat(2,1fr) }
+  .task-list .task { grid-template-columns: 1fr 1fr }
+  .task-list .task span { grid-column: 1/-1 }
+}

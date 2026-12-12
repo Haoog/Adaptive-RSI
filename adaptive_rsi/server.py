@@ -74,6 +74,9 @@ GET /api/diagnostics
 POST /api/diagnostics/export
 GET /api/diagnostics/preview
 GET /api/diff-files
+GET /api/desktop/queue
+GET /api/observatory/inbox
+GET /api/run-tools
 GET /api/events
 GET /api/events/stream
 POST /api/evolution/promote
@@ -283,7 +286,7 @@ _POST_FIELD_TYPES = {
     "/api/release-abandon": {"project": str, "run": str, "kind": str, "reason": str, "target": str},
     "/api/release-authorize": {"project": str, "kind": str, "workflow": str},
     "/api/maintenance-review": {"project": str, "start": str, "token": str, "rules": list, "schedule": bool},
-    "/api/goal": {"project": str, "text": str, "request_id": str},
+    "/api/goal": {"project": str, "text": str, "request_id": str, "run_once": bool},
     "/api/task/revise": {"task": str, "supplement": str, "reason": str, "request_id": str},
     "/api/task/value-feedback": {"project": str, "task": str, "run": str, "rating": str, "note": str},
     "/api/tasks/batch": {"project": str, "tasks": list, "action": str, "request_id": str},
@@ -1357,9 +1360,38 @@ class Handler(BaseHTTPRequestHandler):
                     if not legacy:
                         data["sections"] = ["core", *sorted(requested - {"core"})]
                     self.respond(data)
+            elif parsed.path in ("/api/desktop/queue", "/api/observatory/inbox"):
+                from .desktop_workflows import task_queue
+                from .observatory import _priorities
+                project = params.get("project", [""])[0]
+                raw_offset = params.get("offset", ["0"])[0]
+                if not re.fullmatch("[0-9]{1,9}", raw_offset):
+                    raise RequestError("Invalid offset")
+                if parsed.path == "/api/desktop/queue":
+                    self.respond(task_queue(runtime, project, int(raw_offset)))
+                else:
+                    with store.snapshot():
+                        runtime.project(project)
+                        items, _ = _priorities(store, project, int(raw_offset))
+                    self.respond({"project": project, "priorities": items})
+            elif parsed.path == "/api/run-tools":
+                identifier = params.get("id", [""])[0]
+                before = params.get("before", [""])[0]
+                if not re.fullmatch("[0-9]{1,18}", before) or not store.one(
+                        "SELECT 1 FROM runs WHERE id=? AND project=?", (identifier, params.get("project", [""])[0])):
+                    raise RequestError("Invalid tool pagination")
+                self.respond(store.tool_history(identifier, int(before)))
             elif parsed.path == "/api/readiness":
                 from .readiness import inspect
-                self.respond(inspect(runtime, runtime.project(params.get("project", [""])[0])))
+                project = runtime.project(params.get("project", [""])[0])
+                report = inspect(runtime, project)
+                if params.get("desktop") == ["1"]:
+                    from .gitops import git
+                    try:
+                        report["repository"] = bool(git(project["path"], "rev-parse", "--verify", "HEAD", local_only=True))
+                    except (OSError, ValueError, RuntimeError):
+                        report["repository"] = False
+                self.respond(report)
             elif parsed.path == "/api/auth/status":
                 self.respond(runtime.auth_sessions.snapshot())
             elif parsed.path == "/api/auth/providers":
@@ -1456,8 +1488,14 @@ class Handler(BaseHTTPRequestHandler):
                 run["phases"] = store.query("SELECT " + phase_fields + " FROM phase_times WHERE run=? ORDER BY id", (run["id"],))
                 from .task_feedback import summary as task_evidence_summary
                 run["evidence_summary"] = task_evidence_summary(store, run["id"])
-                for stage in run["stages"]:
-                    stage["decision"] = decode_object(stage.pop("data")).get("decision")
+                if params.get("desktop") == ["1"]:
+                    from .desktop_workflows import run_evidence, stage_summary
+                    run.update(run_evidence(store, run, config))
+                    for stage in run["stages"]:
+                        stage_summary(stage)
+                else:
+                    for stage in run["stages"]:
+                        stage["decision"] = decode_object(stage.pop("data")).get("decision")
                 self.respond(run)
             elif parsed.path == "/api/patch":
                 from .storage_tools import read_patch_preview, run_artifact_path
@@ -1471,6 +1509,10 @@ class Handler(BaseHTTPRequestHandler):
                     path = run_artifact_path(store, run, "candidate.patch")
                     if not path.is_file() or path.is_symlink():
                         raise ValueError("Missing patch")
+                    if "offset" in params:
+                        from .storage_tools import patch_chunk
+                        self.respond(patch_chunk(path, params["offset"][0]))
+                        return
                     payload = read_patch_preview(path)
                 except (ValueError, OSError, RuntimeError):
                     raise RequestError("Run has no artifacts in this state directory") from None
@@ -1488,7 +1530,7 @@ class Handler(BaseHTTPRequestHandler):
                 path = run_artifact_path(store, run, "candidate.patch")
                 if not path.is_file() or path.is_symlink():
                     raise RequestError("Run has no artifacts in this state directory")
-                files, current = [], None
+                files, current, hunk = [], None, False
                 from .gitops import diff_path
                 payload = read_patch_preview(path)
                 if payload is None:
@@ -1497,13 +1539,16 @@ class Handler(BaseHTTPRequestHandler):
                     if line.startswith("diff --git "):
                         current = {"path": None, "line": number, "additions": 0, "deletions": 0}
                         files.append(current)
-                    if current and line.startswith(("+++ ", "--- ")):
+                        hunk = False
+                    if current and line.startswith("@@"):
+                        hunk = True
+                    if current and not hunk and line.startswith(("+++ ", "--- ")):
                         path_value = line[4:]
                         if path_value != "/dev/null":
                             current["path"] = diff_path(path_value)
-                    elif current and line.startswith("+") and not line.startswith("+++"):
+                    elif current and hunk and line.startswith("+"):
                         current["additions"] += 1
-                    elif current and line.startswith("-") and not line.startswith("---"):
+                    elif current and hunk and line.startswith("-"):
                         current["deletions"] += 1
                 self.respond([{**item, "path": item["path"] or "unknown"} for item in files])
             elif parsed.path == "/desktop" or parsed.path.startswith("/desktop/"):
@@ -1821,7 +1866,9 @@ class Handler(BaseHTTPRequestHandler):
                 elif path == "/api/release-authorize":
                     result = runtime.authorize_workflow(body.get("project"), body.get("kind"), body.get("workflow"))
                 elif path == "/api/goal":
-                    result = {"id": runtime.goal(body["project"], body["text"], body.get("overrides"), body.get("request_id"))}
+                    options = {"run_once": body["run_once"]} if "run_once" in body else {}
+                    result = {"id": runtime.goal(body["project"], body["text"], body.get("overrides"),
+                                                 body.get("request_id"), **options)}
                 elif path == "/api/task/revise":
                     revision_args = (body["task"], body["supplement"], body.get("reason"))
                     if "request_id" in body:

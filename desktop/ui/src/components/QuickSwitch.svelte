@@ -1,11 +1,12 @@
 <script lang="ts">
   import type { Words } from '../lib/i18n'
-  import { type Discovery, type PickRoute, type Preset, type Workspace } from '../lib/models'
+  import { type Gateway, type Discovery, type PickRoute, type Preset, type Workspace } from '../lib/models'
   import type { Role } from '../lib/stages'
+  import EngineCards from './EngineCards.svelte'
   import RoleMatrix from './RoleMatrix.svelte'
 
   let { t, discovery, workspace, project, onChange, setup }: { t: Words, discovery: Discovery,
-    workspace: Workspace, project: string, onChange: () => Promise<void>, setup: () => void } = $props()
+    workspace: Workspace, project: string, onChange: () => Promise<void>, setup: (gateway?:Gateway) => void } = $props()
   let dialog: HTMLDialogElement
   let shown = $state(false), busy = $state(false), scope = $state('')
   let initial = $state<Preset>(), pick = $state<PickRoute>()
@@ -26,6 +27,12 @@
     pick = initial = undefined
     scope = next
   }
+  let generation = $state(0)
+  async function rediscover() {
+    await onChange()
+    snapshot = workspace
+    generation++
+  }
   async function saved() {
     await onChange()
     dialog.close()
@@ -43,7 +50,9 @@
     <button class="quiet" disabled={busy} aria-label={t.close} onclick={() => dialog.close()}>×</button>
   </div>
   {#if shown && snapshot}
-    {#key scope}
+    <EngineCards {t} {discovery} revision={snapshot.global_config_revision} bind:busy refresh={rediscover}
+      provider={item => {dialog.close(); setup(item)}}/>
+    {#key scope+generation}
       {#if scope && (!selected || snapshot.selected_project !== scope)}
         <p role="alert">{t.runtimeChanged}</p>
       {:else}

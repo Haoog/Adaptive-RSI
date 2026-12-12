@@ -694,6 +694,19 @@ def unavailable_feedback(previous):
 PATCH_PREVIEW_LIMIT = 2 * 1024 * 1024
 
 
+def patch_chunk(path, offset):
+    """Explicit downloads use bounded binary chunks, separate from text previews."""
+    import base64
+    if not offset.isdecimal() or len(offset) > 12:
+        raise ValueError("Invalid patch offset")
+    with _regular_reader(path) as stream:
+        info = os.fstat(stream.fileno())
+        stream.seek(int(offset))
+        chunk = stream.read(512 * 1024)
+        return {"size": info.st_size, "version": str(info.st_mtime_ns),
+                "data": base64.b64encode(chunk).decode("ascii")}
+
+
 def read_patch_preview(path):
     """Read a patch for the console; return None when it exceeds the preview limit."""
     with _regular_reader(path) as stream:
