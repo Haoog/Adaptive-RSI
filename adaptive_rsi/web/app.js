@@ -806,7 +806,14 @@ function readNavigationRoute(){
 }
 if(!window.RSIDesktop)readNavigationRoute();
 typeof window.addEventListener==='function'&&window.addEventListener('hashchange',()=>{
- if(!state)return;const route=new URLSearchParams(String(location.hash||'').replace(/^#/,'')),requested=route.get('view'),project=route.get('project')||history.state?.rsi_home_project||navigationHomeProject;
+ if(!state){
+  const route=new URLSearchParams(String(location.hash||'').replace(/^#/,'')),requested=route.get('view'),project=route.get('project')||history.state?.rsi_home_project||navigationHomeProject,scope=route.get('scope');
+  if(project){projectId=project;localWrite('rsi-project',projectId);}
+  if(['global','project'].includes(scope)){$('config-scope').value=scope;scopeChosen=true;}
+  if(navigationViews.includes(parentView(requested)))view=parentView(requested);else if(!requested)view='overview';
+  return;
+ }
+ const route=new URLSearchParams(String(location.hash||'').replace(/^#/,'')),requested=route.get('view'),project=route.get('project')||history.state?.rsi_home_project||navigationHomeProject;
  const scope=route.get('scope'),projectChanged=!!(project&&state.projects.some(item=>item.id===project)&&project!==projectId),scopeChanged=['global','project'].includes(scope)&&scope!==$('config-scope').value;
  // Preserve the outgoing form before applying the complete historical destination.
  stashSettings();if(projectChanged)stashGoalDraft();closeTaskDetail(false);
@@ -1661,7 +1668,7 @@ $('project-form').addEventListener('submit',event=>{event.preventDefault();safe(
    }
   }
   if(github?importCurrent()&&!retryUrls.length:current()){
-   stashSettings();closeTaskDetail();projectId=addedProject;localWrite('rsi-project',projectId);writeNavigation(view);settingsBaseline=null;dialog.close();$('project-form').reset();$('project-source').dispatchEvent(new Event('change'));$('import-status').textContent='';
+   stashSettings();closeTaskDetail();projectId=addedProject;localWrite('rsi-project',projectId);if([...$('project-select').options].some(o=>o.value===projectId))$('project-select').value=projectId;writeNavigation(view);settingsBaseline=null;dialog.close();$('project-form').reset();$('project-source').dispatchEvent(new Event('change'));$('import-status').textContent='';
    const restoreMessage=restored?t('项目已恢复并保持暂停：')+(restored.name||t('未命名项目')):'';
    toast(restoreMessage||(existingProject?t('该路径已接入')+t('：')+(existingProject.name||t('未命名项目'))+' · '+t(existingProject.paused?'已暂停':'运行中')+' · '+t('未修改名称或启用状态'):t('项目已接入')));
    if(restored){
