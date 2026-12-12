@@ -739,8 +739,8 @@ async function checkQueueEditor(page, evidence) {
     await page.emulateMedia({colorScheme:'dark'});
     await page.waitForFunction(()=>{
       const picker=document.querySelector('.mc-route-picker');
-      const surface=getComputedStyle(document.documentElement).getPropertyValue('--surface').trim();
-      return picker&&surface==='#1d2227'&&getComputedStyle(picker).backgroundColor==='rgb(29, 34, 39)';
+      const surface=getComputedStyle(document.documentElement).getPropertyValue('--surface').trim().toLowerCase();
+      return picker&&surface==='#171f1d'&&getComputedStyle(picker).backgroundColor==='rgb(23, 31, 29)';
     });
     await page.locator('[data-mc-tab="providers"]').click();
     await page.locator('#mc-add-provider').click();
