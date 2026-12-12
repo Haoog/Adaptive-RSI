@@ -14,8 +14,9 @@ const credentials = [
   {APPLE_API_KEY: 'fixture-key', APPLE_API_ISSUER: 'fixture-issuer', APPLE_API_KEY_PATH: 'fixture-path'},
 ];
 
-test('unsigned builds override only the version', () => {
-  assert.deepEqual(generate(), {version: '1.2.3'});
+test('unsigned builds default to the desktop UI with an explicit classic fallback', () => {
+  assert.deepEqual(generate(), {version: '1.2.3', build: {frontendDist: '../ui/dist'}});
+  assert.equal(generate({RSI_DESKTOP_UI: 'classic'}).build.frontendDist, '../../adaptive_rsi/web');
 });
 
 test('a public key requires a private key', () => {
@@ -24,7 +25,7 @@ test('a public key requires a private key', () => {
 
 test('signed builds generate update artifacts and embed the public key', () => {
   assert.deepEqual(generate(signing), {
-    version: '1.2.3', bundle: {createUpdaterArtifacts: true}, plugins: {updater: {pubkey: publicKey}},
+    version: '1.2.3', build: {frontendDist: '../ui/dist'}, bundle: {createUpdaterArtifacts: true}, plugins: {updater: {pubkey: publicKey}},
   });
 });
 
@@ -63,7 +64,7 @@ for (const credential of credentials) {
   });
 }
 
-test('Vernier is an explicit bundled frontend and preserves updater signing', () => {
+test('Legacy build identifier still selects the desktop UI and preserves updater signing', () => {
   const config = generate({...signing, RSI_DESKTOP_UI: 'vernier'});
   assert.deepEqual(config.build, {frontendDist: '../ui/dist'});
   assert.equal(config.plugins.updater.pubkey, publicKey);

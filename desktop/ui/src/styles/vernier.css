@@ -72,7 +72,6 @@ input::placeholder { color: var(--muted) }
 .tag { display: inline-flex; font-size: 12px; color: var(--muted); background: var(--sunken); border: 1px solid var(--edge); border-radius: 4px; padding: 3px 8px }
 header { height: 48px; padding: 0 20px; background: var(--sunken); border-bottom: 1px solid var(--edge); user-select: none }
 .brand { gap: 9px; font-size: 16px }
-.brand span { font-size: 13px; color: var(--muted); padding-left: 10px; border-left: 1px solid var(--edge) }
 .controls { margin-left: auto; gap: 2px }
 header button { padding: 4px 10px; color: var(--muted); font-size: 13px }
 .theme { font-size: 20px }
@@ -213,10 +212,6 @@ dialog input, dialog select { margin-top: 4px; color: var(--text) }
 dl { display: grid; grid-template-columns: auto 1fr; gap: 9px; font-size: 13px }
 dd { text-align: right }
 pre { background: var(--sunken); font-size: 12px; padding: 10px; border-radius: 6px }
-@media (max-width: 830px) {
-
-  .brand span { display: none }
-}
 @media (max-width: 620px) {
   header { padding: 0 9px; gap: 3px }
   .controls button, header button { padding: 4px 6px }
@@ -409,7 +404,6 @@ i.proven { background: var(--orange); border-color: var(--sunken); outline: 1px 
   .workspace nav.drawer { position: fixed; left: 0; width: 218px; background: var(--surface) }
   .shade { display: block; position: fixed; inset: 48px 0 0; z-index: 3; border: none; background: #07080a80 }
   header { gap: 10px; padding-inline: 14px }
-  .brand span { display: none }
   .connection { gap: 6px }
   .project-title { margin-bottom: 12px }
   .tape { --label: 112px }

@@ -1,6 +1,11 @@
 'use strict';
 // 界面文案独立于任务内容；切换语言不会改写用户数据和运行证据。
 const english = {
+  "确定性护栏 · 实际拦截": "Guardrails · enforced stops",
+  "预计本次路线费用": "Expected route cost",
+  "本次路线费用未知": "Route cost unknown",
+  "主路线不可用，已切换到预设备用路线": "Primary unavailable. Using the configured fallback.",
+  "供应商运行环境不可用": "Provider runtime unavailable",
   "五角色模型分工": "Five model roles",
   "分析与自进化优先本地、低价或轻量模型。": "Prefer local, lower-cost or lightweight models for discovery and evolution.",
   "核心角色优先最高推理档位，交叉评审优先不同模型家族。": "Maximize core effort and prefer another model family for review.",

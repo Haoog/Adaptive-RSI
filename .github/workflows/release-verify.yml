@@ -150,6 +150,7 @@ jobs:
         run: |
           rustup default 1.99.1
           npm ci --prefix desktop
+          npm ci --ignore-scripts --prefix desktop/ui
       - name: 构建、验证并收集桌面安装包
         env:
           RSI_UPDATER_PUBLIC_KEY: ${{ vars.RSI_UPDATER_PUBLIC_KEY }}

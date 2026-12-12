@@ -266,6 +266,10 @@ class ExecutionGraph:
             db.execute("""UPDATE graph_interrupts SET status=?,resolution_json=?,resolved_by=?,resolved_at=?
                           WHERE id=? AND status='pending'""",
                        (status, json.dumps(resolution), resolved_by, time.time(), identifier))
+            if not self.experiment and resolution in {"reject", "takeover", "supplement", "retry"}:
+                from .adaptive_routing import observe_terminal
+                label = {"reject": "rejected", "takeover": "takeover"}.get(resolution, "rework")
+                observe_terminal(self.store, self.project, self.run, label, source="human_action", db=db)
             if resolution in {"supplement", "retry"}:
                 restart = "implement" if row["reason"] == "budget_exceeded" else row["node"]
                 state = self._state(db)

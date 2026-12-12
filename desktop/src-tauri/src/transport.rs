@@ -88,6 +88,7 @@ impl Control {
         }
     }
 
+    #[cfg(test)]
     pub fn active(&self) -> usize {
         self.requests.lock().unwrap().entries.values().filter(|(_, active, _)| *active).count()
     }

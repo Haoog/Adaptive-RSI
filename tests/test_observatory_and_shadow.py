@@ -327,7 +327,7 @@ class ObservatoryTest(Project):
         self.assertEqual(self.request("learning")["project_knowledge"][0]["status"], "revoked")
         self.assertTrue(any(n.get("evidence", {}).get("reason") == "expired" for n in self.request("lineage")["nodes"]))
 
-    def test_replay_receipt_required_and_prevention_needs_review(self):
+    def test_replay_receipt_required_and_manual_review_alone_is_not_a_production_stop(self):
         source, asset = self.guard()
         route = "guardrails/promote"
         enforce = self.payload(asset, tier="enforce", replay_digest="e" * 64)
@@ -346,9 +346,10 @@ class ObservatoryTest(Project):
         self.assertEqual(self.request("summary")["maintenance"]["prevented_regressions"], 0)
         hit = self.store.one("SELECT seq FROM knowledge_events WHERE kind='guardrail_hit'")["seq"]
         engine.adjudicate(self.project, hit, confirmed=True, receipt="checked")
-        self.assertEqual(self.request("summary")["maintenance"]["prevented_regressions"], 1)
+        self.assertEqual(self.request("summary")["maintenance"]["prevented_regressions"], 0)
         graph = self.request("lineage")
-        self.assertTrue(any(n["kind"] == "prevented_regression" and n["state"] == "proven" for n in graph["nodes"]))
+        self.assertTrue(any(n["kind"] == "guardrail_reviewed" for n in graph["nodes"]))
+        self.assertFalse(any(n["kind"] == "prevented_regression" for n in graph["nodes"]))
         self.request("knowledge/revoke", self.payload(source, reason="retire"))
         self.assertEqual(self.request("learning")["guardrail_assets"][0]["status"], "retired")
 

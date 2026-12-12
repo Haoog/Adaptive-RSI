@@ -32,7 +32,7 @@ The connection dialog shows address validation and connection progress. The addr
 
 Real call records are grouped by task, including failures and retries. Filter by project, dates, model/task search, and inspect details. Background checks and connection tests are identified separately. Missing usage is unknown, not zero; missing historical input/output/cache fields cannot be reconstructed. Model time is summed call duration, not task wall time. Daily buckets and date ranges follow the browser timezone. Estimates prefer frozen input, output and cache prices, falling back to blended pricing when components are incomplete. Unpriced calls are disclosed; estimates do not represent bills or impose quotas.
 
-## Vernier desktop preview
+## Adaptive RSI desktop
 
 Build the preview from the repository root. [Start the runtime from source](README.en.md#run-from-source) and open its authenticated link. Visit `/desktop/` in the same browser using the same host and port. The original console remains at `/`.
 
@@ -41,7 +41,7 @@ npm ci --ignore-scripts --prefix desktop/ui
 npm run --prefix desktop/ui build
 ```
 
-For a native preview, use the tools in the next section. Install dependencies in both `desktop` and `desktop/ui`, then run `RSI_DESKTOP_UI=vernier npm run --prefix desktop dev`. Replace `dev` with `build` to bundle it. Omitting the variable bundles the original console.
+Native builds include the new desktop and advanced console by default. After installing the dependencies below, use `RSI_DESKTOP_UI=classic npm run --prefix desktop build` to bundle the original console alone.
 
 1. Choose an implementation model, then select a preset to fill the five rows. Balanced and Deep flagship prefer another model family or engine for independent review. Fast saver favors local, lower-cost or lightweight models for discovery and self-evolution. You can save a single model for all five roles. Discovery checks executable paths, three fixed loopback catalogs and the presence of environment variables. Catalog entries and CLI aliases do not verify account access.
 2. Use the title bar model picker to edit global defaults or the current project. In each row, choose an engine, select or type a model ID, set effort and optionally expand the fallback. Edits show **Customized**. Applying a preset again refills all rows and clears fallbacks. Select a primary or fallback route, check the target below and use **Verify connection (may incur charges)** to test that route. **Use configuration** saves all five rows against the original revision without inference. Other scopes and delivery permissions stay intact. Press ⌘K or Ctrl+K to search projects, views, presets or actions. Use arrows and Enter to select, and Esc to close.
@@ -63,6 +63,7 @@ Official releases include a macOS ARM64 installer named `adaptive-rsi-version-ma
 ```sh
 # Requires Node.js, Rust, uv and platform-specific Tauri build dependencies
 npm ci --prefix desktop
+npm ci --ignore-scripts --prefix desktop/ui
 npm run --prefix desktop build
 # Development
 npm run --prefix desktop dev

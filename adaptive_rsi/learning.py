@@ -419,24 +419,69 @@ class Guardrails:
             event(db, project, row["knowledge_id"], "tier_changed",
                   {"asset": identifier, "tier": tier, "confirmed_by": reviewer, "source": source})
 
-    def check(self, project, identifier, branch, sample, *, run_id=None, task_id=None):
+    def verify_candidate(self, project, branch, run_id, task_id, base, patch_hash, evaluation, strategies, skills):
+        from .evaluator import guardrail_arms
+        from .graph_engine import _takeover
+        from .pipeline import experiment_skill_context
+
+        assets = self.store.query("SELECT g.id,g.kind FROM guardrail_assets g JOIN project_knowledge k "
+                                  "ON k.id=g.knowledge_id AND k.project=g.project WHERE g.project=? "
+                                  "AND g.status='active' AND k.status='confirmed' AND k.branch=? ORDER BY g.id",
+                                  (project, branch))
+        if not assets:
+            return evaluation
+        with self.store.connect() as db:
+            takeover = _takeover(db, run_id)
+
+        def activations(items):
+            return [item.get("evidence", {}).get("candidate") for item in items]
+        samples = {"conclusive_arms": guardrail_arms(evaluation),
+                   "activation_parity": {"experiment": activations(experiment_skill_context(skills, strategies)),
+                                         "production": activations(skills)},
+                   "human_takeover": {"human_takeover": takeover, "action": "deliver"}}
+        results = []
+        for asset in assets:
+            sample = {**samples[asset["kind"]], "commit_sha": base, "patch_hash": patch_hash}
+            result = self.check(project, asset["id"], branch, sample, run_id=run_id, task_id=task_id,
+                                production=True)
+            results.append({"asset": asset["id"], "kind": asset["kind"], **result})
+        evaluation = {**evaluation, "guardrails": results}
+        if any(result["blocked"] for result in results):
+            evaluation.update(decision="fail", reason="An enforced project guardrail blocked this candidate",
+                              failure={"code": "guardrail", "action": "inspect_evidence"})
+        return evaluation
+
+    def check(self, project, identifier, branch, sample, *, run_id=None, task_id=None, production=False):
         row = self._asset(project, identifier)
         if branch != row["branch"]:
             raise ValueError("Wrong branch")
         hit = violation(row["kind"], sample)
         blocked = hit and row["tier"] == "enforce"
+        if blocked:
+            evidence = decode_object(row["evidence_json"])
+            replay = evidence.get("replay") or {}
+            if (not row["confirmed_by"] or row["confirmed_by"] == evidence.get("proposed_by") or
+                    replay.get("spec") != fingerprint(row["spec_json"]) or not replay.get("digest")):
+                raise ValueError("Enforcement lacks independent replay approval")
         result = {"blocked": blocked}
         if hit:
             proof = {"asset": identifier, "tier": row["tier"], "sample": sample}
-            if row["tier"] != "observe":
+            if production:
+                proof.update(stage="verification", source="production", kind=row["kind"], branch=branch,
+                             spec_hash=fingerprint(row["spec_json"]), confirmed_by=row["confirmed_by"],
+                             replay_digest=decode_object(row["evidence_json"]).get("replay", {}).get("digest"))
+            if production or row["tier"] != "observe":
                 result["evidence"] = proof
             with self.store.connect() as db:
                 db.execute("BEGIN IMMEDIATE")
                 if not db.execute("SELECT 1 FROM guardrail_assets WHERE id=? AND status='active' AND updated=?",
                                   (identifier, row["updated"])).fetchone():
                     raise ValueError("Guardrail changed during evaluation")
-                event(db, project, row["knowledge_id"], "guardrail_hit", proof, run_id=run_id, task_id=task_id,
-                      commit_sha=sample.get("commit_sha"))
+                hit_seq = event(db, project, row["knowledge_id"], "guardrail_hit", proof, run_id=run_id,
+                                task_id=task_id, commit_sha=sample.get("commit_sha"))
+                if production and blocked and run_id:
+                    event(db, project, row["knowledge_id"], "prevented_regression", {**proof, "hit_seq": hit_seq},
+                          run_id=run_id, task_id=task_id, commit_sha=sample.get("commit_sha"))
         return result
 
     def adjudicate(self, project, hit_seq, *, confirmed, receipt):
@@ -454,7 +499,8 @@ class Guardrails:
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT 1 FROM knowledge_events WHERE project=? AND knowledge_id=? AND "
-                          "kind IN ('guardrail_reviewed','prevented_regression') AND "
+                          "(kind='guardrail_reviewed' OR (kind='prevented_regression' AND "
+                          "coalesce(json_extract(evidence_json,'$.source'),'') <> 'production')) AND "
                           "json_extract(evidence_json,'$.hit_seq')=?", (project, hit["knowledge_id"], hit_seq)).fetchone():
                 raise ValueError("Observation was already reviewed")
             prevented = confirmed and proof["tier"] == "enforce"
@@ -462,6 +508,6 @@ class Guardrails:
                        "updated=? WHERE id=? AND project=?", (confirmed, not confirmed, time.time(), asset, project))
             if prevented:
                 db.execute("UPDATE project_knowledge SET proven_count=proven_count+1 WHERE id=?", (hit["knowledge_id"],))
-            event(db, project, hit["knowledge_id"], "prevented_regression" if prevented else "guardrail_reviewed",
+            event(db, project, hit["knowledge_id"], "guardrail_reviewed",
                   {"asset": asset, "hit_seq": hit_seq, "confirmed": confirmed, "reviewer": reviewer["id"]},
                   task_id=hit["task_id"], run_id=hit["run_id"], commit_sha=hit["commit_sha"])

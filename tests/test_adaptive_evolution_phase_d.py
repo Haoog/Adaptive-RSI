@@ -124,7 +124,9 @@ class ReflectionTest(Project):
 
 def policy(key, project="p", **values):
     metrics = dict(quality=.9, cost=1, latency=20, quietness=.95, samples=10, price_coverage=1)
-    return PolicyVersion(key, project, "reflection", {"stage": "review"}, ("goal",), "v1", {**metrics, **values})
+    metrics.update(values)
+    metrics.setdefault("intervals", {k: [metrics[k], metrics[k]] for k in ("quality", "cost", "latency", "quietness")})
+    return PolicyVersion(key, project, "reflection", {"stage": "review"}, ("goal",), "v1", metrics)
 
 
 class FrontierTest(Project):
@@ -158,7 +160,8 @@ class FrontierTest(Project):
         self.assertEqual(set(overlap.values()), {"pending_evidence"})
 
     def test_archive_keeps_one_rule_only_on_the_same_frozen_assignments(self):
-        trials = [dict(family=str(i), passed=True, baseline_passed=False, latency=3,
+        trials = [dict(family=str(i), task_id=str(i), version=1, base_sha=self.sha, checks_hash="checks",
+                            repetition=0, passed=True, baseline_passed=False, latency=3,
                        calls=[{"tokens": 10, "cost_usd": 1}], invalid_interruptions=0) for i in range(6)]
         candidate = {"stage": "implementation", "action": "request_evidence"}
         engine = Evolution(self.runtime)
@@ -200,7 +203,8 @@ class FrontierTest(Project):
         fact = self.fact()
         self.store.execute("INSERT INTO knowledge_events(project,knowledge_id,kind,evidence_json,created) "
                            "VALUES (?,?,'prevented_regression','{}',1)", (self.project, fact))
-        self.assertEqual(ledgers(self.store, self.project)["guardrails"]["prevented"], 1)
+        # A legacy unbound observation cannot prove a production stop.
+        self.assertEqual(ledgers(self.store, self.project)["guardrails"]["prevented"], 0)
 
 
 def route(model, cost=1, **kwargs):
@@ -214,6 +218,13 @@ def history(model):
 
 
 class RoutingTest(Project):
+    def setUp(self):
+        super().setUp()
+        for target in ("adaptive_rsi.cli_worker.worker_available", "adaptive_rsi.agent.CodexAgent.available"):
+            patched = patch(target, return_value=True)
+            patched.start()
+            self.addCleanup(patched.stop)
+
     def choose(self, routes, observations=(), **kw):
         return decide_route(self.project, "r", "implementation", "low", "goal", routes, observations, **kw)
 
@@ -288,9 +299,11 @@ class RoutingTest(Project):
         config = merge(DEFAULTS, {"models": {"planning": {"fallback": route_config("backup")}}})
         self.store.event("model_transport", "settlement", self.project, "live", {"request_outcome": "unknown"})
         for reason in ("settlement_unknown", "workspace_written"):
+            role = "planning" if reason == "settlement_unknown" else "implementation"
+            config["models"][role]["fallback"] = route_config("backup")
             with patch.object(agent, "_invoke", side_effect=ModelFailure("unavailable", "model_missing")) as invoke:
                 with self.assertRaises(ModelFailure):
-                    agent.invoke("planning", "prompt", self.repo, self.project, "live", config)
+                    agent.invoke(role, "prompt", self.repo, self.project, "live", config)
                 invoke.assert_called_once()
             self.assertEqual(self.store.one("SELECT reason FROM routing_decisions ORDER BY rowid DESC")["reason"], reason)
             if reason == "settlement_unknown":
@@ -307,8 +320,10 @@ class RoutingTest(Project):
             self.run_row(task, run, "completed", {})
             decision = decide_route(self.project, run, "planning", "unknown", "goal", [route("backup")])
             decision.record(self.store)
+            self.store.execute("UPDATE runs SET ended=ended+1 WHERE id=?", (run,))
             self.store.execute("INSERT INTO calls(id,project,run,state,tokens,usage_known,unit_price,model) "
                                "VALUES (?,?,?,'completed',1000,1,1,'backup')", (run, self.project, run))
+            self.store.put_setting("routing-execution:" + decision.id, {"call_ids": [run]})
             record_outcome(self.store, self.project, decision.id, won=True, invalid_interruptions=0, reviewer="human:a")
         self.run_row(self.task(), "active", "planning", {}, ended=False)
         agent = CodexAgent(self.store)
@@ -418,7 +433,8 @@ class ObservatoryTest(Project):
         self.assertIsNone(view("summary")["sleep_consolidation"])
         cases = [TraceCase("family", self.sha, "review", {"passed": False}, ("event/1",))]
         diagnose_traces(self.store, self.project, cases)
-        assignments = [dict(family=str(i), passed=True, baseline_passed=False, latency=5,
+        assignments = [dict(family=str(i), task_id=str(i), version=1, base_sha=self.sha, checks_hash="checks",
+                            repetition=0, passed=True, baseline_passed=False, latency=5,
                             calls=[{"tokens": 5, "cost_usd": 1}], invalid_interruptions=0) for i in range(6)]
         for key, parent in (("a", None), ("b", "a")):
             Evolution(self.runtime).archive_policy(self.project, key, "reflection", {"private": "do-not-project"},

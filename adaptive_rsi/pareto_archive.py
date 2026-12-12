@@ -1,8 +1,9 @@
 """Project-scoped policy archive. Evaluation, promotion and rollback are separate operations."""
-from collections import Counter, defaultdict
+from collections import defaultdict
 from dataclasses import dataclass
 import json
 import math
+import random
 import time
 
 from .config import fingerprint
@@ -39,10 +40,48 @@ def _percentile(values, p):
     return sorted(values)[math.ceil(len(values) * p) - 1] if values and all(map(_number, values)) else None
 
 
+def _assignment(row):
+    # Keep duplicates and repetitions. Neither model outputs nor row order identify a sample.
+    return {"family": row["family"], "task_id": row.get("task_id", row.get("case", row.get("id"))),
+            "version": row.get("version", row.get("task_version")),
+            "requirement": row.get("requirement_hash", row.get("task_hash")),
+            "base": row.get("base_sha", row.get("base")),
+            "checks": row.get("checks_hash", row.get("regression_hash", row.get("checks_digest", row.get("checks")))),
+            "judge": row.get("hidden_judge_hash"), "repetition": row.get("repetition", row.get("repeat")),
+            "split": row.get("split"), "source": row.get("source"), "frozen_case": row.get("frozen_case")}
+
+
+def _family_intervals(families, observations):
+    """Resample entire families to preserve within-task dependence and the p95 estimand."""
+    if len(families) < 5:
+        return {}
+    blocks = [observations[key] for key in sorted(families)]
+    if any(not all(_number(v) for v in row) for block in blocks for row in block):
+        return {}
+    draws = defaultdict(list)
+    rng = random.Random(0)
+    for _ in range(1000):
+        sample = rng.choices(blocks, k=len(blocks))
+        cost, latency, interruptions = zip(*(row for block in sample for row in block))
+        draws["cost"].append(sum(cost) / len(cost))
+        draws["latency"].append(_percentile(latency, .95))
+        draws["quietness"].append(1 / (1 + 100 * sum(interruptions) / len(interruptions)))
+    n = len(blocks)
+    p = sum(all(a is True for a, _ in pairs) for pairs in families.values()) / n
+    z = 1.959963984540054
+    center = (p + z*z/(2*n)) / (1 + z*z/n)
+    half = z * math.sqrt(p*(1-p)/n + z*z/(4*n*n)) / (1 + z*z/n)
+    intervals = {"quality": [max(0, min(p, center-half)), min(1, max(p, center+half))]}
+    for name, values in draws.items():
+        intervals[name] = [_percentile(values, .025), _percentile(values, .975)]
+    return intervals
+
+
 def policy_metrics(assignments):
     """One row per assigned task. calls includes every attempt, retry and child call."""
     rows = list(assignments)
     families = defaultdict(list)
+    observations = defaultdict(list)
     costs, tokens, latency, interruptions = [], [], [], []
     veto = set()
     for row in rows:
@@ -56,6 +95,7 @@ def policy_metrics(assignments):
             values.append(sum(items) if items and all(map(_number, items)) else None)
         latency.append(row.get("latency"))
         interruptions.append(row.get("invalid_interruptions"))
+        observations[row["family"]].append((costs[-1], latency[-1], interruptions[-1]))
         veto.update(key for key in VETO if row.get(key))
     wins = losses = passed = unknown = 0
     for pairs in families.values():
@@ -65,7 +105,14 @@ def policy_metrics(assignments):
         unknown += any(type(a) is not bool or type(b) is not bool for a, b in pairs)
     n, count = len(families), len(rows)
     rate = 100 * sum(interruptions) / count if count and all(map(_number, interruptions)) else None
-    return {"assignment_digest": fingerprint(Counter(r["family"] for r in rows)),
+    identities = [_assignment(row) for row in rows]
+    keys = sorted(map(encode, identities))
+    complete = bool(rows) and len(set(keys)) == count and all(
+        item["task_id"] and (item["version"] is not None or item["requirement"]) and item["base"] and item["checks"]
+        and type(item["repetition"]) is int and item["repetition"] >= 0 for item in identities)
+    return {"assignment_digest": fingerprint(keys),
+            "gates_passed": all(row.get("gates_passed", True) for row in rows),
+            "assignment_complete": complete, "intervals": _family_intervals(families, observations) if complete else {},
             "samples": n, "assigned": count, "quality": passed / n if n else None,
             "consistent_wins": wins, "losses": losses, "inconclusive_rate": unknown / n if n else None,
             "delayed_regressions": sum(r.get("delayed_regression") is True for r in rows),
@@ -82,7 +129,9 @@ def _bounds(metrics, name):
     intervals = metrics.get("intervals", {})
     if not isinstance(intervals, dict):
         return None
-    interval = intervals.get(name, (point, point))
+    interval = intervals.get(name)
+    if isinstance(interval, dict):
+        interval = (interval.get("low"), interval.get("high"))
     if not isinstance(interval, (list, tuple)) or len(interval) != 2 or not _number(point):
         return None
     low, high = interval
@@ -108,30 +157,27 @@ def evaluate_frontier(policies, epsilon=0.01, *, min_samples=5):
             continue
         bounds = {k: _bounds(m, k) for k in DIRECTIONS}
         status[policy.id] = "pending_evidence"
-        if (not all(policy.cohort) or type(m.get("samples")) is not int or m["samples"] < min_samples
+        if (not all(policy.cohort) or m.get("assignment_complete") is False or m.get("gates_passed") is False
+                or type(m.get("samples")) is not int or m["samples"] < min_samples
                 or not _number(m.get("price_coverage")) or m["price_coverage"] != 1
                 or m.get("inconclusive_rate", 0) or not all(bounds.values())):
             continue
         groups[policy.cohort, m.get("assignment_digest")][policy.id] = bounds
     for cohort in groups.values():
         for key, current in cohort.items():
-            uncertain = False
             for other, rival in cohort.items():
                 if other == key:
                     continue
-                worst = {k: rival[k][0] - current[k][1] for k in DIRECTIONS}
-                best = {k: rival[k][1] - current[k][0] for k in DIRECTIONS}
-                if all(worst[k] >= -eps[k] for k in DIRECTIONS) and any(worst[k] > eps[k] for k in DIRECTIONS):
+                if (all(rival[k][0] >= current[k][1] for k in DIRECTIONS) and
+                        any(rival[k][0] > current[k][1] + eps[k] for k in DIRECTIONS)):
                     status[key] = "dominated"
                     break
-                if all(best[k] >= -eps[k] for k in DIRECTIONS) and any(best[k] > eps[k] for k in DIRECTIONS):
-                    uncertain = True
             else:
-                status[key] = "pending_evidence" if uncertain else "frontier"
+                status[key] = "frontier"
     return status
 
 
-def select_parents(policies, statuses, stable, limit=3):
+def select_parents(policies, statuses, stable, limit=3, *, epsilon=.01):
     """Seed with the stable policy, then cover sparse regions and distinct approaches."""
     by_id = {p.id: p for p in policies}
     root = by_id[stable]
@@ -139,7 +185,17 @@ def select_parents(policies, statuses, stable, limit=3):
         raise ValueError("Invalid stable parent")
     chosen = [root]
     pool = [p for p in by_id.values() if p.cohort == root.cohort and p.id != stable
-            and statuses.get(p.id) == "frontier"]
+            and statuses.get(p.id) == "frontier"
+            and p.metrics.get("assignment_digest") == root.metrics.get("assignment_digest")]
+    # Simplicity breaks near ties during selection only. It cannot manufacture dominance.
+    tolerances = {k: epsilon.get(k, 0) if isinstance(epsilon, dict) else epsilon for k in DIRECTIONS}
+    pool.sort(key=lambda p: (len(encode(p.diff)), p.id))
+    representatives = []
+    for p in pool:
+        if not any(all(abs(p.metrics[k] - q.metrics[k]) <= tolerances[k] for k in DIRECTIONS)
+                   for q in representatives):
+            representatives.append(p)
+    pool = representatives
 
     def score(p):
         distances = [sum(abs(p.metrics[k] - q.metrics[k]) / max(1, p.metrics[k], q.metrics[k])
@@ -225,7 +281,7 @@ def _rollback(db, project, identifier, hard_regression):
 
 
 def ledgers(store, project):
-    """Text votes, real paired families and adjudicated enforcement have different denominators."""
+    """Text votes, real paired families and production stops have different denominators."""
     shadow = {"win": 0, "loss": 0, "tie": 0, "pending": 0}
     for row in store.stream("SELECT verdict_json FROM shadow_observations WHERE project=?", (project,)):
         outcome = decode_object(row["verdict_json"]).get("outcome")
@@ -238,6 +294,7 @@ def ledgers(store, project):
             if isinstance(cohort, dict) and cohort.get("source") == "real":
                 outcome = cohort.get("outcome")
                 evolution[outcome if outcome in ("win", "loss", "tie") else "inconclusive"] += 1
-    guards = store.one("SELECT count(*) AS prevented FROM knowledge_events WHERE project=? "
-                       "AND kind='prevented_regression'", (project,))
+    from .knowledge import PRODUCTION_STOP
+    guards = store.one("SELECT count(*) AS prevented FROM knowledge_events WHERE project=? AND " + PRODUCTION_STOP,
+                       (project,))
     return {"shadow": shadow, "evolution": evolution, "guardrails": guards}

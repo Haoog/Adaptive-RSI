@@ -66,7 +66,7 @@ Cancellation previews affected downstream tasks and defaults to cancelling only 
 
 Download the desktop installer for your platform from the [latest official GitHub release](https://github.com/Haoog/Adaptive-RSI/releases/latest) and open the app. See the [desktop guide](DESKTOP.en.md) for supported systems and installation instructions. You can also [run from source](#run-from-source) and follow the same console steps.
 
-The [Vernier desktop preview](DESKTOP.en.md#vernier-desktop-preview) offers read-only model discovery, independent routing for five roles, paused Git project registration and a live execution tape. Start with a preset, then choose the model, effort and fallback for each role. Build it from source and open `/desktop/` on the same authenticated service.
+The [Adaptive RSI desktop](DESKTOP.en.md#adaptive-rsi-desktop) offers read-only model discovery, independent routing for five roles, paused Git project registration and a live execution tape. Start with a preset, then choose the model, effort and fallback for each role. Build it from source and open `/desktop/` on the same authenticated service.
 
 ### Run your first candidate
 
@@ -164,9 +164,9 @@ Use the [offline scheduling and cost evaluation](docs/policy-evaluation.en.md) t
 
 On the workspace, select a verification branch in the live pipeline to compare baseline failures with candidate passes. Needs your attention links to approvals, PR takeovers, blocked work and learning drafts. In Recent learning, confirm, edit or dismiss drafts, revoke knowledge with a reason, or review replay evidence to promote a guardrail one tier at a time. Open Inspector for policy compatibility, fresh holdout cases and the latest shadow comparison.
 
-In the sidebar, Project map keeps modules and files in place as you switch between Git activity, confirmed defects, confirmed knowledge and deterministic guardrails. Evolution lineage traces source commits through reuse to human-verified benefits. Select a node for its evidence and press Esc to return. Maintenance value shows attribution, rework, noise reduction and assets retained across models. Missing pricing appears as unknown.
+In the sidebar, Project map keeps modules and files in place as you switch between Git activity, confirmed defects, confirmed knowledge and deterministic guardrails. Evolution lineage traces source commits through reuse to production stops. Select a node for its evidence and press Esc to return. Maintenance value shows attribution, rework, noise reduction and assets retained across models. Missing pricing appears as unknown.
 
-After signing in, GET `summary`, `lineage`, `repo-map` or `learning` under `/api/observatory/` with one `?project=<id>`. The summary compares tasks created in the two most recent seven-day windows. It distinguishes direct merges, human-modified merges, open takeovers, rejections, reversions and unknown outcomes. First pass requires evidence of passing evaluation and review. Cost per adoption is `null` when pricing is incomplete. The map uses the last 50 local commits and reports reasons for unavailable layers. A `proven` lineage event requires a human-verified intervention.
+After signing in, GET `summary`, `lineage`, `repo-map` or `learning` under `/api/observatory/` with one `?project=<id>`. The summary compares tasks created in the two most recent seven-day windows. It distinguishes direct merges, human-modified merges, open takeovers, rejections, reversions and unknown outcomes. First pass requires evidence of passing evaluation and review. Cost per adoption is `null` when pricing is incomplete. The map uses the last 50 local commits and reports reasons for unavailable layers. A `proven` lineage event records an actual production stop by an independently approved guardrail. Follow-up reviews are recorded separately.
 
 POST under the same prefix with the session cookie, matching Origin, `X-RSI-CSRF` and JSON. Every request includes `project`, target `id` and the fixed `source="human:console"`. The console has one reviewer identity.
 
@@ -187,11 +187,11 @@ Choose a fresh output directory each time. Simulated reports validate the workfl
 
 D₀/B stays offline in either mode. Supply a host check `kind`, `variants_unseen=true`, `regression` and `variants`. Both sets require nonempty `mistakes`, `correct` and `exceptions` arrays. Each observation includes the shared `patch`, boolean `b_blocked` and fields for its check. The data owner must verify that variants were unused during rule authoring. The script checks for overlapping patches and observations.
 
-### Policy evidence in Vernier
+### Desktop policy evidence
 
-Lineage film shows policy parents and ε-Pareto status. Dashed gray lines mark retired, dominated or rejected branches. Text preferences, paired real-task outcomes and human-confirmed guardrail stops have separate ledgers. Trace diagnoses include the earliest divergence, a simple rule and a verification plan. Idle maintenance processes new events and reports new drafts, diagnoses and disputes.
+Lineage film shows policy parents and ε-Pareto status. Dashed gray lines mark retired, dominated or rejected branches. Text preferences, paired real-task outcomes and production guardrail stops have separate ledgers. Trace diagnoses include the earliest divergence, a simple rule and a verification plan. Idle maintenance processes new events and reports new drafts, diagnoses and disputes.
 
-Routing gauge shows recent assignments by role, suggestions, quality lower bounds, expected total costs and route exclusions. Presets remain in effect by default. Automatic routing requires independent human authorization. Missing prices remain unknown. Authenticated clients can read `pareto_policies`, `trace_diagnoses` and `ledgers` from `lineage`, and `routing_decisions` and `sleep_consolidation` from `summary`. See [Reliability](RELIABILITY.en.md#policy-archive-and-idle-consolidation).
+Routing gauge shows recent assignments by role, suggestions, quality lower bounds, expected route costs and route exclusions. A configured, eligible backup can handle missing primary credentials. Cost-based automatic selection requires independent human authorization. Missing prices remain unknown. Authenticated clients can read `pareto_policies`, `trace_diagnoses` and `ledgers` from `lineage`, and `routing_decisions` and `sleep_consolidation` from `summary`. See [Reliability](RELIABILITY.en.md#policy-archive-and-idle-consolidation).
 
 ## Development
 

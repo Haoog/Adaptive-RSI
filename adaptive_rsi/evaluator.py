@@ -330,6 +330,21 @@ def affected_checks(changed, checks, graph):
     return [check for check in checks if check["name"] in needed] or list(checks)
 
 
+def guardrail_arms(evaluation):
+    """Derive paired evidence from host check rows, never a model-reported result."""
+    checks = evaluation.get("checks") or {}
+
+    def decision(rows):
+        if not rows or any(not isinstance(row, dict) or type(row.get("passed")) is not bool
+                           or row.get("error") or row.get("empty_tests") for row in rows):
+            return "insufficient_evidence"
+        return "pass" if all(row["passed"] for row in rows) else "fail"
+
+    return {"decisions": [decision(checks.get(stage)) for stage in ("baseline", "candidate")],
+            "state": evaluation["decision"], "harness_hash": evaluation.get("harness_hash"),
+            "checks_digest": fingerprint(checks)}
+
+
 def check_identity(row):
     """Normalized identity tuple (name, argv, cwd) for a check spec or result row."""
     if not isinstance(row, dict):
@@ -1698,6 +1713,20 @@ class Evaluator:
                     "execution_environment": execution_identity}
         self._cache_put(cache_scope, key, outcome["rows"])
         return {**outcome, "execution_environment": execution_identity}
+
+    def evaluate_frozen(self, baseline, candidate, checks, directory, config, cancel, *, overlay=None):
+        """Build a separate judge tree. Candidate tests and manifests never define the paired metric."""
+        tree = copy_source(candidate, Path(directory) / "judge-input", state=self.store.root)
+        freeze_harness(baseline, tree, checks, state=self.store.root)
+        for parent, dirs, files in os.walk(tree, followlinks=False):
+            for name in files:
+                target = Path(parent) / name
+                path = target.relative_to(tree)
+                if (test_path(path) or _test_data_path(path)) and not (Path(baseline) / path).exists():
+                    target.unlink()
+        seeds = Path(directory).parent / "dependencies"
+        return self.evaluate(baseline, tree, checks, directory, {**config, "detected_checks": False}, cancel,
+                             overlay=overlay, seeds=seeds if seeds.is_dir() else None, changed_files=[])
 
     def evaluate(self, baseline, candidate, checks, directory, config, cancel=None, overlay=None, seeds=None,
                  acceptance=None, acceptance_baseline=None, cache_scope=None, cache_base=None,

@@ -293,7 +293,9 @@ class DesktopBuildScriptTest(unittest.TestCase):
             script.parent.mkdir(parents=True)
             shutil.copyfile(library / "desktop/scripts/build.mjs", script)
             shutil.copyfile(library / "desktop/scripts/build-config.mjs", script.with_name("build-config.mjs"))
-            (root / "adaptive_rsi").mkdir()
+            (root / "adaptive_rsi/web").mkdir(parents=True)
+            (root / "desktop/ui/dist").mkdir(parents=True)
+            (root / "adaptive_rsi/web/index.html").write_text("classic")
             (root / "adaptive_rsi/__init__.py").write_text('__version__ = "1.2.3"\n')
             runner = root / "record.mjs"
             runner.write_text('''
@@ -319,8 +321,9 @@ await import('./desktop/scripts/build.mjs');
     def test_windows_uses_uv_and_node_without_shell_shims(self):
         result, children, config = self.run_build("win32", {})
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(config, {"version": "1.2.3"})
-        engine, icons, bundle = children
+        self.assertEqual(config, {"build": {"frontendDist": "../ui/dist"}, "version": "1.2.3"})
+        ui, engine, icons, bundle = children
+        self.assertTrue(ui["args"][0].endswith(str(Path("vite/bin/vite.js"))))
         self.assertEqual(engine["command"], "uv")
         self.assertEqual(len(engine["args"]), 7)
         self.assertEqual(engine["args"][:-1], ["run", "--no-project", "--managed-python", "--python",
@@ -334,6 +337,12 @@ await import('./desktop/scripts/build.mjs');
         self.assertEqual(icons["args"][4:], ["icon", "app-icon.svg"])
         self.assertEqual(bundle["args"][4:], ["build", "--config", ".generated/version.json"])
 
+    def test_classic_build_does_not_require_vite(self):
+        result, children, config = self.run_build("darwin", {"RSI_DESKTOP_UI": "classic"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(config["build"]["frontendDist"], "../../adaptive_rsi/web")
+        self.assertEqual(len(children), 3)
+
     def test_signed_config_and_notarization_credentials_only_reach_bundle(self):
         shared = {"RSI_UPDATER_PUBLIC_KEY": "public", "TAURI_SIGNING_PRIVATE_KEY": "private-test",
                   "TAURI_SIGNING_PRIVATE_KEY_PASSWORD": "updater-pass-test",
@@ -346,14 +355,14 @@ await import('./desktop/scripts/build.mjs');
                 env = {**shared, **credentials}
                 result, children, config = self.run_build("darwin", env)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(config, {"version": "1.2.3", "bundle": {"createUpdaterArtifacts": True,
+                self.assertEqual(config, {"build": {"frontendDist": "../ui/dist"}, "version": "1.2.3", "bundle": {"createUpdaterArtifacts": True,
                     "macOS": {"signingIdentity": env["APPLE_SIGNING_IDENTITY"], "hardenedRuntime": True}},
                     "plugins": {"updater": {"pubkey": "public"}}})
-                self.assertEqual(len(children), 3)
-                for child in children[:2]:
+                self.assertEqual(len(children), 4)
+                for child in children[:-1]:
                     self.assertFalse(set(env).intersection(child["env"]))
                     self.assertEqual(child["env"]["TEST_RETAINED"], "yes")
-                self.assertEqual({key: children[2]["env"][key] for key in env}, env)
+                self.assertEqual({key: children[-1]["env"][key] for key in env}, env)
 
     def test_dev_and_unsigned_builds_do_not_receive_unused_signing_secrets(self):
         secrets = {"TAURI_SIGNING_PRIVATE_KEY": "unused-private-test", "APPLE_PASSWORD": "unused-pass-test"}
@@ -361,7 +370,7 @@ await import('./desktop/scripts/build.mjs');
             with self.subTest(mode=mode):
                 result, children, config = self.run_build("darwin", secrets, mode=mode)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(config, {"version": "1.2.3"})
+                self.assertEqual(config, {"build": {"frontendDist": "../ui/dist"}, "version": "1.2.3"})
                 self.assertEqual(children[-1]["args"][4], mode)
                 for child in children:
                     self.assertFalse(set(secrets).intersection(child["env"]))
@@ -392,9 +401,12 @@ class DesktopSourceArchiveTest(unittest.TestCase):
                              "bin/verify_updater.rs"):
                     path = "desktop/src-tauri/src/" + name
                     self.assertEqual(archive.read("adaptive-rsi/" + path), (source / path).read_bytes())
+                for path in ("desktop/scripts/build-config.mjs", "desktop/ui/index.html", "desktop/ui/package-lock.json",
+                             "desktop/ui/src/App.svelte", "desktop/ui/src/lib/i18n.ts", "desktop/ui/vite.config.ts"):
+                    self.assertEqual(archive.read("adaptive-rsi/" + path), (source / path).read_bytes())
                 desktop_parts = {part for name in archive.namelist() if name.startswith("adaptive-rsi/desktop/")
                                  for part in Path(name).parts}
-                self.assertTrue(desktop_parts.isdisjoint({".generated", "node_modules", "target", "binaries"}))
+                self.assertTrue(desktop_parts.isdisjoint({".generated", "node_modules", "target", "binaries", "dist", "build"}))
 
 
 class DesktopReleaseAssetsTest(unittest.TestCase):

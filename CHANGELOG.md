@@ -4,6 +4,14 @@
 
 ## Unreleased
 
+## 0.6.0
+
+<!-- adaptive-rsi-release:0.6.0;base:ce216b9726da6c785d16009af69bf2d1969ed245 -->
+
+- Adaptive RSI 默认打包新版桌面，可用 `RSI_DESKTOP_UI=classic` 切回原控制台。
+- 策略档案使用保守区间支配和任务族配对统计。历史回放冻结基线时点的上下文与共同裁判。
+- 预检和执行共用备用路线准入规则，费用按决策关联调用归集。记录终态反馈和强制护栏的实际拦截。
+
 - **工作台与运行恢复**：需求补充回执丢失后可用同一请求标识恢复。桌面分别显示客户端和后台服务的更新检查结果，任务详情显示阶段检查点及实际复用或失效记录。 ([`d9effcb4`](https://github.com/Haoog/Adaptive-RSI/commit/d9effcb4))
 - **验收、用量与桌面恢复**：独立验收拒绝重名检查，并明确显示缺失结果。只有总用量时，分项仍标记为未知。旧版 DMG 打开失败后可重试。 ([`27c13480`](https://github.com/Haoog/Adaptive-RSI/commit/27c13480))
 - **桌面备份与安装**：备份发布兼容 FAT32 和 exFAT，并保护已有同名文件；安装前检查暂存空间，恢复更新时核对安装回执。 ([`6a0a2b96`](https://github.com/Haoog/Adaptive-RSI/commit/6a0a2b96))

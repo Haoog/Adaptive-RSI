@@ -1,12 +1,15 @@
 """Deterministic pre-call assignment over the project's frozen primary and fallback."""
 from collections import defaultdict
-from dataclasses import dataclass
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 import math
+import re
 import time
 
 from .config import compatibility
 from .credentials import Credentials
-from .engine_adapters import WRITE_ROLES, engine_for
+from .engine_adapters import ENGINES, WRITE_ROLES
 from .provider_health import ModelFailure
 from .store import decode_object, encode, provider_identity, uid
 from .usage_report import HISTORY_CALL_COLUMNS, _history_cost
@@ -31,10 +34,18 @@ class RoutingDecision:
     locked_by: str = None
     mode: str = "suggestion_only"
     suggestion: tuple = None
+    selected_index: int = None
+    fallback_allowed: bool = False
 
-    def record(self, store, *, policy_id=None):
+    def record(self, store, *, policy_id=None, route=None, fallback_reason=None, parent_id=None):
         detail = {"policy_id": policy_id, "routes": [dict(provider=p, model=m, reason=r) for p, m, r in self.excluded],
                   "unknown_rate": self.unknown_rate, "suggestion": None}
+        route = route or {}
+        detail.update(assigned_route={"provider": self.selected_provider, "model": self.selected_model},
+                      model_version=route.get("model_version") or self.selected_model,
+                      reasoning_effort=route.get("effort", "default"),
+                      fallback_reason=fallback_reason, parent_decision=parent_id,
+                      fallback_allowed=self.fallback_allowed, using_fallback=self.reason == "configured_fallback")
         if self.suggestion:
             p, m, q, cost = self.suggestion
             detail["suggestion"] = dict(provider=p, model=m, quality_lower_bound=q, expected_cost_usd=cost)
@@ -49,6 +60,44 @@ class RoutingDecision:
                         self.selected_provider, self.selected_model, self.assignment_probability,
                         self.quality_lower_bound, self.expected_cost_usd, encode(detail), self.reason,
                         self.locked_by, self.mode, time.time()))
+
+
+_current_assignment = ContextVar("routing_assignment", default=None)
+
+
+@contextmanager
+def assigned_calls(decision):
+    token = _current_assignment.set(decision)
+    try:
+        yield
+    finally:
+        _current_assignment.reset(token)
+
+
+def bind_call(db, project, run, role, route, call):
+    """Attach each reservation atomically, even if the transport never settles."""
+    d = _current_assignment.get()
+    if not d or (d.project, d.run_id, d.role) != (project, run, role):
+        return
+    key = "routing-execution:" + d.id
+    row = db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    receipt = decode_object(row[0]) if row else {
+        "actual_route": {"provider": route.get("provider", "openai"), "model": route["model"]},
+        "call_ids": []}
+    receipt["call_ids"].append(call)
+    db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (key, encode(receipt)))
+
+
+def fallback_assignment(store, primary, route, reason):
+    """A retry has a new deterministic assignment and its own marginal cost."""
+    if not primary:
+        return None
+    fallback = replace(primary, id=uid(), selected_provider=route.get("provider", "openai"),
+                       selected_model=route["model"], quality_lower_bound=None, expected_cost_usd=None,
+                       unknown_rate=None, reason="configured_fallback", suggestion=None, mode="suggestion_only",
+                       selected_index=1, fallback_allowed=False)
+    fallback.record(store, route=route, fallback_reason=reason, parent_id=primary.id)
+    return fallback
 
 
 def beta_lower_bound(wins, losses, *, prior_wins=0, prior_losses=0, quantile=.05):
@@ -73,19 +122,26 @@ def beta_lower_bound(wins, losses, *, prior_wins=0, prior_losses=0, quantile=.05
     return lo
 
 
+def _model_family(version):
+    # Pool dated revisions only within the same provider and model line.
+    return re.sub(r"[-_]\d{4}[-_]?\d{2}[-_]?\d{2}$", "", version)
+
+
 def _bucket(history, role, risk, family, provider, version):
     # A repeated task cannot manufacture independent votes. A known loss survives retries.
     groups = defaultdict(list)
     for row in history:
-        if (row.get("role"), row.get("risk"), row.get("provider"), row.get("model_version")) != (
-                role, risk, provider, version) or not row.get("family_id"):
+        if (row.get("role"), row.get("risk"), row.get("provider")) != (role, risk, provider) or (
+                not row.get("family_id") or _model_family(row.get("model_version") or "") != _model_family(version)):
             continue
         groups[row["family_id"]].append(row)
     wins = losses = prior_wins = prior_losses = unknown = 0
     for rows in groups.values():
+        exact = [r for r in rows if r.get("task_family") == family and r["model_version"] == version]
+        rows = exact or rows
         won = all(r.get("won") is True for r in rows)
         lost = any(r.get("won") is False for r in rows)
-        if any(r.get("task_family") == family for r in rows):
+        if exact:
             wins += won
             losses += lost
             unknown += not (won or lost)
@@ -93,12 +149,58 @@ def _bucket(history, role, risk, family, provider, version):
             prior_wins += won
             prior_losses += lost
     n = wins + losses
-    bound = beta_lower_bound(wins, losses, prior_wins=prior_wins, prior_losses=prior_losses) if n else None
-    return n, bound, unknown / (n + unknown) if n + unknown else None
+    peers = min(4, prior_wins + prior_losses)
+    bound = beta_lower_bound(wins, losses, prior_wins=prior_wins, prior_losses=prior_losses) if n + peers else None
+    return n + peers, bound, unknown / (n + unknown) if n + unknown else None
 
 
 def _valid(value):
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def admit_routes(role, routes, *, locked_by=None, workspace_written=False, settlement_unknown=False,
+                 context_tokens=0, hard_budget_usd=None):
+    """Separate configured failover from a policy choosing a cheaper model."""
+    excluded, allowed = [], []
+    freeze = ("settlement_unknown" if settlement_unknown else "workspace_written" if workspace_written and role in WRITE_ROLES else
+              "manual_lock" if locked_by else None)
+    for i, route in enumerate(routes):
+        p, m = route["provider"], route["model"]
+        bound = route.get("cost_upper_bound_usd")
+        reason = None
+        if route.get("forbidden_role"):
+            reason = "capability"
+        elif i and freeze:
+            reason = freeze
+        elif not route.get("authorized", True):
+            reason = "unauthorized"
+        elif not route.get("available", True):
+            reason = "provider_runtime_missing"
+        elif not route.get("healthy", True):
+            reason = "unhealthy"
+        elif route.get("context_tokens", 0) < context_tokens:
+            reason = "context_limit"
+        elif not route.get("tools", True) or (role in WRITE_ROLES and
+                route.get("read_only", p in ("claude_code", "pi"))):
+            reason = "capability"
+        elif hard_budget_usd is not None and (not _valid(bound) or bound > hard_budget_usd):
+            reason = "budget"
+        elif not route.get("credentials", True):
+            reason = "missing_credentials"
+        if reason:
+            excluded.append((p, m, reason))
+        else:
+            allowed.append(i)
+    if any(route.get("forbidden_role") for route in routes):
+        # Invalid write grants are fatal even if configured only on the backup.
+        return [], excluded, freeze
+    primary_reason = excluded[0][2] if 0 not in allowed else None
+    if primary_reason not in (None, "missing_credentials", "unhealthy", "provider_runtime_missing"):
+        allowed = []
+    if hard_budget_usd is not None and 0 in allowed:
+        # A verified ceiling for one call does not cover a retry.
+        allowed = [0]
+    return allowed, excluded, freeze
 
 
 def decide_route(project, run_id, role, risk, task_family, routes, history=(), *, authorized=False,
@@ -111,40 +213,18 @@ def decide_route(project, run_id, role, risk, task_family, routes, history=(), *
         raise ValueError("Invalid hard budget")
     history = tuple(history)
     mode = "authorized" if authorized is True else "suggestion_only"
-    excluded, eligible, stats, allowed = [], [], {}, []
-    freeze = ("settlement_unknown" if settlement_unknown else "workspace_written" if workspace_written else
-              "manual_lock" if locked_by else None)
-    for i, route in enumerate(routes):
-        p, m = route["provider"], route["model"]
-        bound = route.get("cost_upper_bound_usd")
-        reason = None
-        if i and freeze:
-            reason = freeze
-        elif not route.get("authorized", True):
-            reason = "unauthorized"
-        elif not route.get("credentials", True):
-            reason = "missing_credentials"
-        elif not route.get("healthy", True):
-            reason = "unhealthy"
-        elif route.get("context_tokens", 0) < context_tokens:
-            reason = "context_limit"
-        elif not route.get("tools", True) or (role in WRITE_ROLES and
-                route.get("read_only", p in ("claude_code", "pi"))):
-            reason = "capability"
-        elif hard_budget_usd is not None and (not _valid(bound) or bound > hard_budget_usd):
-            reason = "budget"
-        if reason:
-            excluded.append((p, m, reason))
-        else:
-            allowed.append(i)
+    eligible, stats = [], {}
+    allowed, excluded, freeze = admit_routes(role, routes, locked_by=locked_by, workspace_written=workspace_written,
+                                             settlement_unknown=settlement_unknown, context_tokens=context_tokens,
+                                             hard_budget_usd=hard_budget_usd)
     for i in allowed:
         route = routes[i]
         p, m = route["provider"], route["model"]
         n, q, unknown = _bucket(history, role, risk, task_family, p, route.get("model_version", m))
         cost = route.get("expected_cost_usd")
         cost = cost if _valid(cost) else None
-        # A total observed across retries is already all-in. Only add a legal, uncounted fallback.
-        if i == 0 and 1 in allowed and not route.get("all_in"):
+        # A forecast may include an explicit retry probability. Live receipts stay marginal.
+        if i == 0 and 1 in allowed and not route.get("marginal_cost") and not route.get("all_in"):
             fallback = routes[1].get("expected_cost_usd")
             probability = route.get("fallback_probability")
             if not _valid(probability) or probability > 1 or not _valid(fallback) or cost is None:
@@ -168,9 +248,11 @@ def decide_route(project, run_id, role, risk, task_family, routes, history=(), *
         excluded.append((p, m, reason))
     selected, suggestion = 0, None
     reason = freeze or "cold_start"
-    if 0 not in allowed and (mode == "suggestion_only" or not eligible):
+    if not allowed:
         selected = None
         reason = "user_choice_required" if excluded[0][2] == "budget" else "no_eligible_route"
+    elif 0 not in allowed:
+        selected, reason = allowed[0], "configured_fallback"
     elif not freeze and eligible:
         _, best = min(eligible)
         if best and mode == "suggestion_only":
@@ -184,140 +266,235 @@ def decide_route(project, run_id, role, risk, task_family, routes, history=(), *
     q, cost, unknown = stats.get(selected, (None, None, None))
     return RoutingDecision(uid(), project, run_id, role, risk, task_family,
                            route.get("provider"), route.get("model"), float(selected is not None),
-                           q, cost, unknown, tuple(excluded), reason, locked_by, mode, suggestion)
+                           q, cost, unknown, tuple(excluded), reason, locked_by, mode, suggestion, selected, 1 in allowed)
 
 
-def record_outcome(store, project, decision_id, *, won, invalid_interruptions, reviewer, hard_regression=None):
-    """Attach an independent terminal review without rewriting the pre-call assignment."""
-    if (not isinstance(reviewer, str) or not reviewer.startswith("human:") or not reviewer[6:].strip()
-            or (won is not None and type(won) is not bool)
-            or (invalid_interruptions is not None and (type(invalid_interruptions) is not int or invalid_interruptions < 0))):
-        raise ValueError("Independent review required")
-    from .pareto_archive import _rollback
-    with store.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT d.excluded_json FROM routing_decisions d JOIN runs r "
-                         "ON r.id=d.run_id AND r.project=d.project WHERE d.id=? AND d.project=? "
-                         "AND r.ended IS NOT NULL AND d.selected_model IS NOT NULL",
-                         (decision_id, project)).fetchone()
-        if not row:
-            raise ValueError("No completed assignment")
-        policy_id = decode_object(row["excluded_json"]).get("policy_id")
-        if hard_regression:
-            won = False
-            # A late review must never roll back an unrelated, newer stable policy.
-            if policy_id and db.execute("SELECT 1 FROM pareto_policies WHERE id=? AND project=? "
-                                        "AND frontier_status='stable'", (policy_id, project)).fetchone():
-                _rollback(db, project, policy_id, hard_regression)
-        db.execute("INSERT INTO settings VALUES (?,?)", ("routing-review:" + decision_id, encode(
-            dict(won=won, invalid_interruptions=invalid_interruptions, reviewer=reviewer,
-                 hard_regression=hard_regression))))
+# These events are host observations. Only a separate, independent human review
+# can revoke policy authorization or supply adjudicated interruption counts.
+OUTCOMES = {"adopted": True, "merged": True, "verified": True, "rework": False, "takeover": False,
+            "rejected": False, "reverted": False, "verification_failed": False, "attempt_failed": False}
+
+
+def record_outcome(store, project, decision_id, *, won, invalid_interruptions, reviewer=None, hard_regression=None,
+                   terminal_outcome=None, source="human_review", db=None):
+    """Keep the assignment immutable, retain late corrections and make repeated polling idempotent."""
+    human = source == "human_review"
+    if (won is not None and type(won) is not bool or
+            invalid_interruptions is not None and (type(invalid_interruptions) is not int or invalid_interruptions < 0)):
+        raise ValueError("Invalid outcome")
+    if human:
+        if not isinstance(reviewer, str) or not reviewer.startswith("human:") or not reviewer[6:].strip():
+            raise ValueError("Independent review required")
+    elif (source not in ("automatic", "human_action") or terminal_outcome not in OUTCOMES
+          or won is not OUTCOMES[terminal_outcome] or reviewer is not None or hard_regression):
+        raise ValueError("Invalid terminal observation")
+    if db is None:
+        with store.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            return record_outcome(store, project, decision_id, won=won, invalid_interruptions=invalid_interruptions,
+                                  reviewer=reviewer, hard_regression=hard_regression, terminal_outcome=terminal_outcome,
+                                  source=source, db=connection)
+    key = "routing-review:" + decision_id
+    row = db.execute("SELECT d.excluded_json,s.value FROM routing_decisions d JOIN runs r "
+                     "ON r.id=d.run_id AND r.project=d.project LEFT JOIN settings s ON s.key=? "
+                     "WHERE d.id=? AND d.project=? AND r.ended IS NOT NULL AND d.selected_model IS NOT NULL",
+                     (key, decision_id, project)).fetchone()
+    if not row:
+        raise ValueError("No completed assignment")
+    old = decode_object(row[1]) if row[1] else {}
+    if hard_regression:
+        from .pareto_archive import _rollback
+        won = False
+        policy_id = decode_object(row[0]).get("policy_id")
+        if policy_id and db.execute("SELECT 1 FROM pareto_policies WHERE id=? AND project=? "
+                                    "AND frontier_status='stable'", (policy_id, project)).fetchone():
+            _rollback(db, project, policy_id, hard_regression)
+    observations = old.get("observations", [])
+    if not human:
+        if any(o["terminal_outcome"] == terminal_outcome and o["source"] == source for o in observations):
+            return
+        observations.append(dict(terminal_outcome=terminal_outcome, source=source, at=time.time()))
+    if not human and (old.get("reviewer") or old.get("won") is False and won):
+        # A later reversal remains visible even after independent adjudication.
+        record = {**old, "terminal_outcome": terminal_outcome} if not won else old
+    else:
+        record = dict(won=won, invalid_interruptions=invalid_interruptions, reviewer=reviewer,
+                      hard_regression=hard_regression, terminal_outcome=terminal_outcome or old.get("terminal_outcome"),
+                      source=source)
+    db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (key, encode(dict(record, observations=observations))))
+
+
+def observe_terminal(store, project, run, outcome, *, source="automatic", db=None):
+    if db is None:
+        with store.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            return observe_terminal(store, project, run, outcome, source=source, db=connection)
+    rows = db.execute("SELECT d.id,d.excluded_json FROM routing_decisions d JOIN runs r "
+                      "ON r.id=d.run_id AND r.project=d.project WHERE d.project=? AND d.run_id=? "
+                      "AND d.selected_model IS NOT NULL AND r.ended IS NOT NULL", (project, run)).fetchall()
+    retried = {decode_object(r[1]).get("parent_decision") for r in rows}
+    interrupted = rows and db.execute("SELECT 1 FROM graph_interrupts WHERE run=? AND node<>'delivery_auth' LIMIT 1",
+                                      (run,)).fetchone()
+    for row in rows:
+        label = "attempt_failed" if row[0] in retried else outcome
+        record_outcome(store, project, row[0], won=OUTCOMES[label], terminal_outcome=label,
+                       invalid_interruptions=None if interrupted else 0,
+                       source="automatic" if label == "attempt_failed" else source, db=db)
 
 
 def _history(store, project, role, risk):
     rows = store.query(
-        "SELECT d.task_family,d.selected_provider AS provider,d.selected_model AS model_version,"
-        "t.fingerprint AS family_id,t.id AS task,r.ended-t.created AS latency,s.value AS review "
+        "SELECT d.id,d.run_id,d.task_family,d.selected_provider AS provider,d.selected_model,d.excluded_json,"
+        "t.fingerprint AS family_id,t.id AS task,r.ended-d.created AS latency,s.value AS review,x.value AS execution "
         "FROM routing_decisions d JOIN runs r ON r.id=d.run_id AND r.project=d.project "
         "JOIN tasks t ON t.id=r.task AND t.project=r.project LEFT JOIN settings s ON s.key='routing-review:'||d.id "
+        "LEFT JOIN settings x ON x.key='routing-execution:'||d.id "
         "WHERE d.project=? AND d.role=? AND d.risk=? AND r.ended IS NOT NULL AND d.selected_model IS NOT NULL "
         "ORDER BY d.created DESC LIMIT 256", (project, role, risk))
     for row in rows:
         review = decode_object(row.pop("review"))
-        row.update(role=role, risk=risk, won=review.get("won"), invalid=review.get("invalid_interruptions"))
+        detail = decode_object(row.pop("excluded_json"))
+        execution = decode_object(row.pop("execution"))
+        row.update(role=role, risk=risk, won=review.get("won"), invalid=review.get("invalid_interruptions"),
+                   model_version=detail.get("model_version") or row["selected_model"],
+                   reasoning_effort=detail.get("reasoning_effort"), call_ids=execution.get("call_ids", []),
+                   terminal_outcome=review.get("terminal_outcome"))
     return rows
 
 
-def _observations(store, project, family, history, provider, model):
-    # All attempts for an assigned task, including failures, retries and child calls.
-    tasks = {r["task"]: r for r in reversed(history) if r["provider"] == provider and
-             r["model_version"] == model and r["task_family"] == family}
-    if not tasks:
+def _observations(store, project, family, history, provider, model, effort=None):
+    decisions = [r for r in history if r["provider"] == provider and r["model_version"] == model
+                 and r["task_family"] == family and (effort is None or r.get("reasoning_effort") == effort)]
+    if not decisions:
         return {}
-    latency = [t["latency"] for t in tasks.values()]
-    invalid = [t["invalid"] for t in tasks.values()]
-    calls = store.stream("SELECT " + HISTORY_CALL_COLUMNS + " FROM runs r LEFT JOIN calls c "
-                         "ON c.run=r.id AND c.project=r.project WHERE r.project=? AND r.task IN ("
-                         + ",".join("?" for _ in tasks) + ")", (project, *tasks))
-    costs = [_history_cost(c)[1] for c in calls]
-    return {"p95": sorted(latency)[math.ceil(.95 * len(tasks)) - 1] if all(map(_valid, latency)) else None,
-            "invalid_per_100": 100 * sum(invalid) / len(tasks) if all(map(_valid, invalid)) else None,
-            "all_in": True, "expected_cost_usd": sum(costs) / len(tasks) if costs and None not in costs else None}
+    owners = {call: r["run_id"] for r in decisions for call in r["call_ids"]}
+    calls = store.query("SELECT c.run," + HISTORY_CALL_COLUMNS + " FROM calls c WHERE c.project=? "
+                        "AND c.id IN (SELECT value FROM json_each(?))", (project, encode(list(owners))))
+    costs = {c["call"]: _history_cost(c)[1] for c in calls if owners[c["call"]] == c["run"]}
+    assigned = [costs.get(call) for d in decisions for call in d["call_ids"]]
+    known = all(d["call_ids"] for d in decisions) and None not in assigned and len(assigned) == len(owners)
+    latency = [d["latency"] for d in decisions]
+    invalid = [d["invalid"] for d in decisions]
+    n = len(decisions)
+    return {"p95": sorted(latency)[math.ceil(.95*n)-1] if all(map(_valid, latency)) else None,
+            "invalid_per_100": 100 * sum(invalid) / n if all(map(_valid, invalid)) else None,
+            "marginal_cost": True, "expected_cost_usd": sum(assigned) / n if known else None}
 
 
-def before_invoke(store, health, project, run, role, prompt, config, providers, routes):
-    """Only live project runs may consume a separately authorized routing policy."""
+def task_bucket(row):
+    """Use frozen task features available before planning, without retaining requirement text."""
+    text = (row.get("title") or "") + (row.get("body") or "")
+    if len(text) > 2000 or len(row.get("acceptance") or "") > 512:
+        return row["source"] + ":large"
+    if len(text) > 300 or len(row.get("evidence") or "") > 128:
+        return row["source"] + ":medium"
+    return row["source"]
+
+
+def route_constraints(store, project, run, role, overrides=None):
+    controls = store.setting("routing-limits:" + project + ":" + role, {})
+    locked = controls.get("locked_by") or ("task" if role in (overrides or {}).get("models", {}) else None)
+    written = run and role in WRITE_ROLES and store.one(
+        "SELECT 1 FROM stages WHERE run=? AND stage='implementation'", (run,))
+    unsettled = run and (store.one(
+        "SELECT 1 FROM calls WHERE project=? AND run=? AND state IN ('reserved','interrupted')", (project, run))
+        or store.one("SELECT 1 FROM events WHERE project=? AND run=? AND kind='model_transport' "
+                     "AND CASE WHEN json_valid(data) THEN json_extract(data,'$.request_outcome')='unknown' END LIMIT 1",
+                     (project, run)))
+    return dict(locked_by=locked, workspace_written=bool(written), settlement_unknown=bool(unsettled),
+                hard_budget_usd=controls.get("hard_budget_usd")), controls.get("upper_bounds", {})
+
+
+def route_candidate(store, health, project, config, providers, role, route, bounds, *, agent=None, runtime_cache=None):
+    from .readiness import route_runtime
     from .agent import model_capabilities
-    row = store.one("SELECT t.source,t.overrides,s.data FROM runs r JOIN tasks t ON t.project=r.project AND t.id=r.task "
+    from .credentials import CredentialError
+    p, m = route.get("provider", "openai"), route["model"]
+    provider = providers.get(p, {})
+    protocol = provider.get("protocol", "codex")
+    adapter = ENGINES.get(protocol)
+    availability = health.admission(config, p, project, m)
+    # Preserve the owning provider's cooldown and recovery identity. Probing the
+    # executable while paused can obscure the reason the request cannot run.
+    runtime_error, opencode = None, None
+    if availability["ready"] and adapter:
+        runtime_error, opencode = route_runtime(config, provider, agent, runtime_cache if runtime_cache is not None else {})
+    credentials = Credentials(store.root)
+    identity = provider_identity(provider, credentials.epoch(provider))
+    catalog, _ = store.catalog_entry(project, p, identity, provider_identity(provider))
+    entries = (catalog or {}).get("models")
+    entries = entries if isinstance(entries, list) else []
+    entry = next((e for e in entries if isinstance(e, dict) and e.get("id") == m), {})
+    try:
+        caps = model_capabilities(m, protocol, entry.get("capability_override"))
+    except ValueError:
+        caps = model_capabilities(m, protocol)
+    try:
+        ready = credentials.status(provider) != "missing"
+        if provider.get("credential") == "keychain":
+            ready = bool(credentials.get(provider))
+    except CredentialError:
+        ready = False
+    return dict(provider=p, model=m, authorized=bool(provider) and entry.get("enabled", True)
+                and not entry.get("missing"), credentials=ready,
+                context_tokens=caps["context_tokens"] - caps["request_output_tokens"],
+                tools=caps["tools"] and entry.get("kind") not in ("image", "audio", "embedding", "rerank"),
+                forbidden_role=not adapter or role not in adapter.roles(config),
+                available=runtime_error is None, runtime_error=runtime_error, opencode=opencode,
+                healthy=availability["ready"], health=availability,
+                priced=_valid(entry.get("unit_price")) or bool(entry.get("prices")),
+                model_version=entry.get("model_version") or m, cost_upper_bound_usd=bounds.get(p + "/" + m))
+
+
+def before_invoke(store, health, project, run, role, prompt, config, providers, routes, *, with_decision=False):
+    """Only live project runs may consume a separately authorized routing policy."""
+    row = store.one("SELECT t.source,t.title,t.body,t.acceptance,t.evidence,t.overrides,s.data "
+                    "FROM runs r JOIN tasks t ON t.project=r.project AND t.id=r.task "
                     "LEFT JOIN stages s ON s.run=r.id AND s.stage='planning' WHERE r.project=? AND r.id=? "
-                    "AND r.ended IS NULL AND t.source NOT LIKE 'system_%'", (project, run))
+                    "AND r.ended IS NULL", (project, run))
     if not row or role in ("probe", "evolution", "delegation"):
-        return routes
-    family = row["source"]
+        return (routes, None) if with_decision else routes
+    family = task_bucket(row)
     risk = decode_object(row["data"]).get("risk", "unknown")
     risk = risk if risk in ("low", "medium", "high") else "unknown"
-    history = _history(store, project, role, risk)
-    controls = store.setting("routing-limits:" + project + ":" + role, {})
-    locked = controls.get("locked_by") or ("task" if role in decode_object(row["overrides"]).get("models", {}) else None)
-    active = store.one("SELECT id,diff_json,promotion_auth_json FROM pareto_policies WHERE project=? AND kind='routing' "
+    live = not row["source"].startswith("system_")
+    history = _history(store, project, role, risk) if live else []
+    restrictions, bounds = route_constraints(store, project, run, role, decode_object(row["overrides"]))
+    active = live and store.one("SELECT id,diff_json,promotion_auth_json FROM pareto_policies WHERE project=? AND kind='routing' "
                        "AND compat_digest=? AND task_families_json=? AND frontier_status='stable'",
                        (project, compatibility(config), encode([family])))
     policy = decode_object(active["diff_json"]) if active else {}
     auth = decode_object(active["promotion_auth_json"]) if active else {}
     authorized = (auth.get("independent") is True and str(auth.get("human", "")).startswith("human:")
                   and policy.get("role") == role and policy.get("risk") == risk)
-    credentials, candidates = Credentials(store.root), []
-    for route in routes:
-        p, m = route.get("provider", "openai"), route["model"]
-        provider = providers.get(p, {})
-        protocol = provider.get("protocol", "codex")
-        identity = provider_identity(provider, credentials.epoch(provider))
-        catalog, _ = store.catalog_entry(project, p, identity, provider_identity(provider))
-        entries = (catalog or {}).get("models")
-        entries = entries if isinstance(entries, list) else []
-        entry = next((e for e in entries if isinstance(e, dict) and e.get("id") == m), {})
-        try:
-            caps = model_capabilities(m, protocol, entry.get("capability_override"))
-        except ValueError:
-            caps = model_capabilities(m, protocol)
-        observations = _observations(store, project, family, history, p, m)
-        if not _valid(entry.get("unit_price")) and not entry.get("prices"):
-            observations["expected_cost_usd"] = None
-        candidates.append(dict(provider=p, model=m, authorized=bool(provider) and entry.get("enabled", True)
-                               and not entry.get("missing"), credentials=credentials.status(provider) != "missing",
-                               context_tokens=caps["context_tokens"] - caps["request_output_tokens"],
-                               tools=caps["tools"] and entry.get("kind") not in ("image", "audio", "embedding", "rerank"),
-                               read_only=role not in engine_for(protocol).roles(config),
-                               healthy=health.admission(config, p, project, m)["ready"],
-                               cost_upper_bound_usd=controls.get("upper_bounds", {}).get(p + "/" + m), **observations))
-    written = store.one("SELECT 1 FROM stages WHERE run=? AND stage='implementation'", (run,))
-    unsettled = store.one("SELECT 1 FROM calls WHERE project=? AND run=? AND state IN ('reserved','interrupted')",
-                          (project, run)) or store.one(
-        "SELECT 1 FROM events WHERE project=? AND run=? AND kind='model_transport' "
-        "AND CASE WHEN json_valid(data) THEN json_extract(data,'$.request_outcome')='unknown' END LIMIT 1",
-        (project, run))
-    budget = controls.get("hard_budget_usd")
+    runtime_cache = {}
+    candidates = [route_candidate(store, health, project, config, providers, role, r, bounds,
+                                  runtime_cache=runtime_cache) for r in routes]
+    for candidate, route in zip(candidates, routes):
+        candidate.update(_observations(store, project, family, history, candidate["provider"],
+                                       candidate["model_version"], route.get("effort", "default")))
+        if not candidate["priced"]:
+            candidate["expected_cost_usd"] = None
+    restrictions["context_tokens"] = (len(prompt.encode()) + 3) // 4
     decision = decide_route(project, run, role, risk, family, candidates, history, authorized=authorized,
-                            locked_by=locked, context_tokens=(len(prompt.encode()) + 3) // 4,
-                            workspace_written=bool(written),
-                            settlement_unknown=bool(unsettled), hard_budget_usd=budget,
-                            **{k: policy[k] for k in ("quality_floor", "max_p95", "max_invalid_per_100")
-                               if authorized and k in policy})
-    decision.record(store, policy_id=active["id"] if authorized else None)
-    if decision.reason == "user_choice_required":
-        raise ModelFailure("Choose a route with a verified cost ceiling for this budget", "budget_exhausted")
-    if decision.mode == "authorized" and decision.selected_model and len(routes) > 1 and (
-            decision.selected_provider, decision.selected_model) != (candidates[0]["provider"], candidates[0]["model"]):
-        return routes[1:]
-    # Keep legacy provider cooldown/half-open handling in ProviderHealth.require.
-    # A disallowed route cannot re-enter through an ordinary outage fallback.
-    blocked = {(p, m): reason for p, m, reason in decision.excluded
-               if reason in ("unauthorized", "capability", "context_limit", "missing_credentials")}
-    why = blocked.get((candidates[0]["provider"], candidates[0]["model"]))
-    if why:
-        raise ModelFailure("Configured primary unavailable: " + why,
+                            **restrictions, **{k: policy[k] for k in ("quality_floor", "max_p95", "max_invalid_per_100")
+                                               if authorized and k in policy})
+    allowed, excluded, _ = admit_routes(role, candidates, **restrictions)
+    selected = decision.selected_index
+    why = excluded[0][2] if excluded and 0 not in allowed else None
+    assigned = {**routes[selected], "model_version": candidates[selected]["model_version"]} if selected is not None else {}
+    if live:
+        decision.record(store, policy_id=active["id"] if authorized else None, route=assigned,
+                        fallback_reason=why if decision.reason == "configured_fallback" else None)
+    if selected is None:
+        if decision.reason == "user_choice_required":
+            raise ModelFailure("Choose a route with a verified cost ceiling for this budget", "budget_exhausted")
+        if why == "unhealthy":
+            # Preserve the provider-specific cooldown diagnostic, without dispatching a call.
+            lease = health.require(config, candidates[0]["provider"], project, candidates[0]["model"])
+            health.release(lease)
+        raise ModelFailure("Configured primary unavailable: " + str(why),
                            "auth" if why == "missing_credentials" else "execution")
-    if written or unsettled or locked or budget is not None or (
-            len(routes) > 1 and (candidates[1]["provider"], candidates[1]["model"]) in blocked):
-        return routes[:1]
-    return routes
+    chosen = [routes[i] if i == selected else {**routes[i], "model_version": candidates[i]["model_version"]}
+              for i in allowed if i >= selected]
+    return (chosen, decision if live else None) if with_decision else chosen

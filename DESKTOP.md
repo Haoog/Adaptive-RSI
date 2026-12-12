@@ -32,7 +32,7 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:6090:127.0.0.1:6090 user@server
 
 按任务汇总真实调用记录，包含失败和多轮尝试；支持项目、日期、模型/任务搜索及明细。后台检查和连接测试单独标识。未返回的用量显示未知，不伪装成零；历史缺失的输入、输出、缓存字段无法追溯补齐。模型运行耗时是调用耗时之和，不是任务墙钟时间；日统计与日期范围按浏览器时区划分。费用优先按调用时冻结的输入、输出和缓存分项价格计算，信息不足时回退混合价格；同时显示未计价调用，不代表供应商账单，也不限制调用。
 
-## 刻度桌面预览
+## Adaptive RSI 桌面
 
 在仓库根目录构建预览界面，按[源码启动说明](README.md#从源码启动)启动运行器并打开认证链接。在同一浏览器、同一地址和端口访问 `/desktop/`。原控制台保留在 `/`。
 
@@ -41,7 +41,7 @@ npm ci --ignore-scripts --prefix desktop/ui
 npm run --prefix desktop/ui build
 ```
 
-原生预览需要下节列出的构建工具。安装 `desktop` 和 `desktop/ui` 两处依赖，运行 `RSI_DESKTOP_UI=vernier npm run --prefix desktop dev`。把 `dev` 换为 `build` 可打包此界面。省略环境变量时仍打包原控制台。
+原生应用默认打包新版桌面，并保留高级控制台。按下节安装依赖后，可用 `RSI_DESKTOP_UI=classic npm run --prefix desktop build` 单独打包原控制台。
 
 1. 在「接通模型」中选择实现模型，再点预设填充五行。均衡主力和深度旗舰优先为评审选择其他模型家族或引擎。极速省钱优先给分析发现和自进化分配本地、低价或轻量模型。只有一个模型时仍可保存。发现只检查可执行路径、三个固定回环目录和环境变量是否存在，目录和 CLI 别名尚未验证登录或可用性。
 2. 点击顶栏模型可编辑全局默认或当前项目。每行可独立更换引擎、选择或手填模型 ID、设置推理深度及展开备用路线。修改后显示「已自定义」，再次点击预设会重新填充五行并清空备用。选中一行或其备用路线，核对下方目标后点击「验证连接（可能计费）」可单独测试它。「使用此配置」按原版本一次保存五行，保留其他范围的覆盖与交付授权，不发起推理。按 ⌘K 或 Ctrl+K 搜索项目、观察舞台、预设或常用操作，用方向键和回车选择，Esc 关闭。
@@ -63,6 +63,7 @@ npm run --prefix desktop/ui build
 ```sh
 # 需要 Node.js、Rust、uv，以及平台的 Tauri 构建依赖
 npm ci --prefix desktop
+npm ci --ignore-scripts --prefix desktop/ui
 npm run --prefix desktop build
 # 开发运行
 npm run --prefix desktop dev

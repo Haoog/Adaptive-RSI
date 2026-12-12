@@ -8,7 +8,7 @@ from .config import compatibility
 from .discovery import evidence_anchors
 from .evolution import ELIGIBLE_CASE, case_spec, overlay_available
 from .gitops import git
-from .knowledge import _path
+from .knowledge import PRODUCTION_STOP, _path
 from .learning import Guardrails, decide_candidate
 from .maintenance_evidence import full_sha
 from .pareto_archive import ledgers
@@ -94,7 +94,8 @@ def _priorities(store, project):
 def _weekly(store, project, start, now):
     counts = {r["kind"]: r for r in store.query(
         "SELECT kind,count(*) AS n,count(DISTINCT knowledge_id) AS assets FROM knowledge_events "
-        "WHERE project=? AND created>=? AND created<? GROUP BY kind", (project, start, now))}
+        "WHERE project=? AND created>=? AND created<? AND (kind<>'prevented_regression' OR " + PRODUCTION_STOP +
+        ") GROUP BY kind", (project, start, now))}
     calls = store.query("SELECT " + HISTORY_CALL_COLUMNS + " FROM calls c WHERE c.project=? AND "
                         "c.role IN ('learning','retrospective') AND c.created>=? AND c.created<?", (project, start, now))
     costs = [_history_cost(call)[1] for call in calls]
@@ -131,11 +132,20 @@ def _inspector(runtime, project):
 
 
 def _routing_decisions(store, project):
-    rows = store.query("SELECT * FROM routing_decisions WHERE project=? ORDER BY created DESC,rowid DESC LIMIT 20",
+    rows = store.query("SELECT d.*,x.value AS execution,s.value AS outcome FROM routing_decisions d "
+                       "LEFT JOIN settings x ON x.key='routing-execution:'||d.id "
+                       "LEFT JOIN settings s ON s.key='routing-review:'||d.id "
+                       "WHERE d.project=? ORDER BY d.created DESC,d.rowid DESC LIMIT 20",
                        (project,))
     for row in rows:
         details = decode_object(row.pop("excluded_json"))
-        row.update(excluded=details.get("routes", []), suggestion=details.get("suggestion"),
+        receipt = decode_object(row.pop("execution"))
+        outcome = decode_object(row.pop("outcome"))
+        row.update({k: details.get(k) for k in ("assigned_route", "fallback_reason", "model_version",
+                                                "reasoning_effort", "parent_decision", "using_fallback", "fallback_allowed")})
+        row.update(call_ids=receipt.get("call_ids", []), actual_route=receipt.get("actual_route"),
+                   terminal_outcome=outcome.get("terminal_outcome"), outcome_source=outcome.get("source"),
+                   excluded=details.get("routes", []), suggestion=details.get("suggestion"),
                    unknown_rate=details.get("unknown_rate"))
     return rows
 
@@ -225,6 +235,8 @@ def lineage(store, project):
         fact = "knowledge:" + row["knowledge_id"]
         proof = decode_object(row["evidence_json"])
         kind = row["kind"]
+        if kind == "prevented_regression" and proof.get("source") != "production":
+            kind = "guardrail_reviewed"
         if fact not in nodes or kind == "injected":  # paired with hit at the same prompt
             continue
         if kind == "recorded":
@@ -243,8 +255,9 @@ def lineage(store, project):
         link(guard if guard in nodes else fact, event, kind)
         if kind in ("hit", "guardrail_hit") and row["task_id"]:
             link(event, node("task:" + row["task_id"], "task", "recorded", task_id=row["task_id"]), "used_in")
-        if kind == "prevented_regression":
-            link("event:" + str(proof.get("hit_seq")), event, "adjudicated")
+        if kind in ("prevented_regression", "guardrail_reviewed"):
+            link("event:" + str(proof.get("hit_seq")), event,
+                 "blocked" if kind == "prevented_regression" else "adjudicated")
         for item in (fact, guard):
             if item in nodes and STATES.index(nodes[item]["state"]) < STATES.index(state):
                 nodes[item]["state"] = state

@@ -309,9 +309,10 @@ def _maintenance_metrics(db, groups, cohort, args, project, end):
             requeued += reason in ("rediscovered", "reported_recurrence")
     prevented = None
     if "knowledge_events" in tables:
+        from .knowledge import PRODUCTION_STOP
         where = " AND project=?" if project is not None else ""
         prevented = next(iter(_read(db, "SELECT count(*) AS n FROM knowledge_events WHERE "
-                                     "kind='prevented_regression' AND created>=? AND created<?" + where, args)))["n"]
+                                     + PRODUCTION_STOP + " AND created>=? AND created<?" + where, args)))["n"]
     adopted = totals["direct_merge"] + totals["modified_merge"]
     known = totals["known_cost_usd"] if totals["priced_calls"] else None
     issue = ("no_confirmed_adoption" if not adopted else "incomplete_call_costs"

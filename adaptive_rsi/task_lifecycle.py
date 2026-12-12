@@ -107,6 +107,10 @@ def cancel(runtime, task, cascade=False, expected=None, reason=None):
             db.execute("UPDATE tasks SET state='cancelled',updated=? WHERE id=?", (now, row["id"]))
             # 取消必须同事务收回待批准候选与尚未领取的发布任务，避免过期标签页继续批准。
             candidates, publications = revoke_approvals(db, row["id"], plan["task"]["project"], now)
+            if row["id"] == task and candidates:
+                from .adaptive_routing import observe_terminal
+                for run in candidates:
+                    observe_terminal(runtime.store, row["project"], run, "rejected", source="human_action", db=db)
             db.execute("INSERT INTO events(project,run,kind,message,data,created) "
                        "VALUES (?,NULL,'cancelled','Cancellation requested',?,?)",
                        (plan["task"]["project"], encode({"task": row["id"], "root": task,

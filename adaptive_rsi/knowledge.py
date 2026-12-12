@@ -248,6 +248,12 @@ def _scope(paths, triggers, symbols):
             "symbols": sorted(symbols, key=encode)}
 
 
+# Legacy reviews may confirm a demonstration without a production run. Preserve
+# those reviews separately from actual execution stops in every aggregate.
+PRODUCTION_STOP = ("kind='prevented_regression' AND CASE WHEN json_valid(evidence_json) THEN "
+                   "json_extract(evidence_json,'$.source')='production' END")
+
+
 def event(db, project, identifier, kind, evidence, *, task_id=None, run_id=None, commit_sha=None):
     if run_id:
         run = db.execute("SELECT task FROM runs WHERE id=? AND project=?", (run_id, project)).fetchone()
@@ -256,9 +262,9 @@ def event(db, project, identifier, kind, evidence, *, task_id=None, run_id=None,
         task_id = run["task"]
     if task_id and not db.execute("SELECT 1 FROM tasks WHERE id=? AND project=?", (task_id, project)).fetchone():
         raise ValueError("Task does not belong to this project")
-    db.execute("INSERT INTO knowledge_events(project,knowledge_id,kind,task_id,run_id,commit_sha,evidence_json,created) "
+    return db.execute("INSERT INTO knowledge_events(project,knowledge_id,kind,task_id,run_id,commit_sha,evidence_json,created) "
                "VALUES (?,?,?,?,?,?,?,?)", (project, identifier, kind, task_id, run_id, commit_sha,
-                                             encode(evidence), time.time()))
+                                             encode(evidence), time.time())).lastrowid
 
 
 def _retire(db, row, status, kind, evidence, commit_sha=None):
@@ -430,15 +436,18 @@ class Knowledge:
                 results[row["id"]] = self._verify(row, snapshot, after, True)
         return results
 
-    def retrieve(self, project, branch, snapshot, paths, text, *, repository=None, base=None, persist=True):
+    def retrieve(self, project, branch, snapshot, paths, text, *, repository=None, base=None, persist=True, frozen_rows=None):
         """One selector for real and experimental arms. Candidate trees cannot invalidate the baseline."""
         from .evolution import Evolution
 
         paths = {path for path in paths if isinstance(path, str) and path}
         ranked = []
-        for row in self.store.query(
+        rows = frozen_rows if frozen_rows is not None else self.store.query(
                 "SELECT * FROM project_knowledge WHERE project=? AND branch=? AND status='confirmed' "
-                "ORDER BY created DESC,id", (project, branch)):
+                "ORDER BY created DESC,id", (project, branch))
+        for row in rows:
+            if row["project"] != project or row["branch"] != branch:
+                continue
             scope = json.loads(row["scope_json"])
             matches = sorted({p for p in scope["paths"] if any(
                 p == path or p.startswith(path.rstrip("/") + "/") for path in paths)})

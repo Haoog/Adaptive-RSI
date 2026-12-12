@@ -463,6 +463,84 @@ def experiment_skill_context(skills, strategies, baseline_ids=None, injected=Non
     return [m for m in skills if m.get("evidence", {}).get("candidate") in target_ids]
 
 
+def _as_of(item, cutoff):
+    """Live caches with no observation time cannot establish historical visibility."""
+    from datetime import datetime
+    stamps = []
+    for key in ("created", "updated", "createdAt", "updatedAt", "created_at", "updated_at", "mergedAt",
+                "merged_at", "github_merged_at", "checked_at", "feedback_polled_at", "timestamp"):
+        value = item.get(key)
+        if value is None:
+            continue
+        if isinstance(value, str):
+            try:
+                dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                if not dt.tzinfo:
+                    return False
+                value = dt.timestamp()
+            except (ValueError, OverflowError):
+                return False
+        if type(value) not in (int, float) or not 0 < value <= cutoff:
+            return False
+        stamps.append(value)
+    return bool(stamps)
+
+
+def replay_snapshot(store, project, task, source, base):
+    """Capture once per family, before either arm. Never consult live PR feedback during replay."""
+    from .discovery import related_work
+    from .maintenance_evidence import full_sha
+    from .store import decode_object
+    cutoff = int(git(source, "--no-replace-objects", "show", "-s", "--format=%ct", base, local_only=True))
+    ancestry = {}
+
+    def historical_result(result):
+        for key in ("base", "merged_sha", "head"):
+            sha = result.get(key)
+            if not sha:
+                continue
+            if not full_sha(sha):
+                return False
+            if sha not in ancestry:
+                try:
+                    git(source, "--no-replace-objects", "merge-base", "--is-ancestor", sha, base, local_only=True)
+                    ancestry[sha] = True
+                except Cancelled:
+                    raise
+                except RuntimeError:
+                    ancestry[sha] = False
+            if not ancestry[sha]:
+                return False
+        if result.get("merged_sha") or any(k in result for k in ("merged_at", "github_merged_at", "feedback_polled_at")):
+            return _as_of(result, cutoff)
+        return True
+
+    related = related_work(store, project, task, cutoff=cutoff, on_invalid_json=lambda *_: None,
+                           historical_result=historical_result)
+    prs = [{k: row[k] for k in ("number", "title", "headRefName") if k in row}
+           for row in store.setting("prs:" + project, []) if isinstance(row, dict) and _as_of(row, cutoff)]
+    outcomes = []
+    rows = store.query("SELECT r.id,r.result FROM runs r JOIN tasks t ON t.id=r.task AND t.project=r.project "
+                       "WHERE r.project=? AND r.state IN ('merged','reverted','unverified_merge','pr_closed') "
+                       "AND r.started<=? AND r.ended<=? AND t.created<=? AND t.updated<=? ORDER BY r.started DESC LIMIT 20",
+                       (project, cutoff, cutoff, cutoff, cutoff))
+    for row in rows:
+        data = decode_object(row["result"])
+        if not _as_of(data, cutoff) or not historical_result(data):
+            continue
+        item = {k: data[k] for k in ("value", "summary", "delivery_status", "merged_sha") if k in data}
+        feedback = data.get("feedback")
+        if isinstance(feedback, dict) and _as_of(feedback, cutoff) and historical_result(feedback):
+            item["feedback"] = {k: feedback[k] for k in ("state", "head") if k in feedback}
+        outcomes.append({"run": row["id"], **item})
+    facts = store.query("SELECT * FROM project_knowledge WHERE project=? AND status='confirmed' "
+                        "AND created<=? AND updated<=? ORDER BY created DESC,id", (project, cutoff, cutoff))
+    skills = store.query("SELECT * FROM skills WHERE project=? AND status='verified' AND created<=? "
+                         "AND expires>? ORDER BY created DESC LIMIT 50", (project, cutoff, cutoff))
+    return ({"cutoff": cutoff, "related_work": related, "postmerge_outcomes": outcomes, "open_prs": prs[:20]},
+            {"facts": facts, "skills": skills})
+
+
 def _planning_related_work(store, project_id, run_id, task):
     from .discovery import related_work
 
@@ -638,9 +716,20 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
     from .recovery import signature, cached, save, enforce_cached_review
     from .discovery import evidence_anchors
     graph.observe("plan", [base, environment["sha256"]], None, "running")
-    overlaps = _planning_related_work(runtime.store, project["id"], run["id"], task)
+    replay = frozen_knowledge = None
+    if experiment:
+        from .shadow import _plain
+        frozen = run.get("_frozen_case")
+        if frozen:
+            if frozen.base_sha != base or frozen.requirement_hash != fingerprint(task["body"]):
+                raise ValueError("Replay inputs differ from the frozen case")
+            replay, frozen_knowledge = _plain(frozen.context_snapshot), _plain(frozen.knowledge_snapshot)
+        else:
+            replay, frozen_knowledge = replay_snapshot(runtime.store, project["id"], task, source, base)
+    overlaps = replay["related_work"] if experiment else _planning_related_work(
+        runtime.store, project["id"], run["id"], task)
     issue_comments = {"status": "not_issue", "comments": [], "warning": None, "updated_at": None}
-    if task["source"] == "issue":
+    if not experiment and task["source"] == "issue":
         from .discovery import issue_comment_context
         try:
             issue_comments = issue_comment_context(runtime, project, task, config,
@@ -652,8 +741,8 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                               "warning": "Issue comments could not be loaded", "updated_at": None}
     comment_evidence = _issue_comment_cache_evidence(issue_comments)
     from .delivery import pr_feedback_context
-    pr_feedback = pr_feedback_context(runtime.store, project["id"], task["id"])
-    outcomes = runtime.outcomes(project["id"])
+    pr_feedback = [] if experiment else pr_feedback_context(runtime.store, project["id"], task["id"])
+    outcomes = replay["postmerge_outcomes"] if experiment else runtime.outcomes(project["id"])
     planning_outcomes = []
     for item in outcomes[:5]:
         row = {key: item[key] for key in ["run", "value", "delivery_status", "merged_sha"] if key in item}
@@ -663,7 +752,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
             row["feedback"] = {key: item["feedback"][key] for key in ["state", "head"]
                                 if key in item["feedback"]}
         planning_outcomes.append(row)
-    open_prs = [{key: item[key] for key in ["number", "title", "headRefName"] if key in item}
+    open_prs = replay["open_prs"] if experiment else [{key: item[key] for key in ["number", "title", "headRefName"] if key in item}
                 for item in runtime.store.setting("prs:" + project["id"], [])[:20]
                 if isinstance(item, dict)]
     planning_config, _ = _stage_config(config, "planning")
@@ -671,7 +760,8 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
     # Filter superseded skills before ranking so they cannot consume a slot or
     # the character budget of a skill that production would actually retrieve.
     skills = runtime.memories(project["id"], task["body"], extra=extra,
-                              active_ids=baseline_ids if experiment else None)
+                              active_ids=baseline_ids if experiment else None,
+                              **({"frozen_rows": frozen_knowledge["skills"]} if experiment else {}))
     # Experiments never read the stage cache, and their injected candidate skills
     # are an ablation input rather than a promotion event; keep them out of the key.
     skill_evidence = None if experiment else _skills_cache_evidence(skills)
@@ -695,7 +785,8 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
         if not branch:
             return {}
         items = knowledge.retrieve(project["id"], branch, workspace, paths, search_text,
-                                   repository=source, base=base, persist=not (candidate or experiment))
+                                   repository=source, base=base, persist=not (candidate or experiment),
+                                   **({"frozen_rows": frozen_knowledge["facts"]} if experiment else {}))
         return {"project_knowledge": items} if items else {}
 
     def invoke_with_knowledge(stage, data, prompt, **kwargs):
@@ -705,7 +796,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
         return response
 
     planning_paths = _planning_paths(cited, search_text)
-    planning_rules = applicable_rules(runtime.store, project["id"], planning_paths, source, base, legacy_only=True)
+    planning_rules = [] if experiment else applicable_rules(runtime.store, project["id"], planning_paths, source, base, legacy_only=True)
     planning_rule_context = knowledge_context(planning_paths)
     if planning_rules:
         planning_rule_context["confirmed_maintenance_rules"] = planning_rules
@@ -722,14 +813,14 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                "related_work": overlaps,
                "untrusted_issue_comment_context": issue_comments,
                "untrusted_pr_feedback": pr_feedback,
-               "previous_attempts": runtime.store.query("SELECT id,base,state,result FROM runs WHERE task=? AND ended IS NOT NULL "
+               "previous_attempts": [] if experiment else runtime.store.query("SELECT id,base,state,result FROM runs WHERE task=? AND ended IS NOT NULL "
                                                       "ORDER BY started DESC,rowid DESC LIMIT 2", (task["id"],))}
     if experiment:
         injected = {item.get("evidence", {}).get("candidate") for item in experiment_skills or ()}
         context["skills"] = experiment_skill_context(context["skills"], strategies,
                                                      baseline_ids=baseline_ids, injected=injected)
     from .experience import protected_feedback_values, retry_feedback
-    protected_feedback = protected_feedback_values(runtime.store, task["id"])
+    protected_feedback = [] if experiment else protected_feedback_values(runtime.store, task["id"])
     context["previous_attempts"] = [retry_feedback(r, protected_feedback) for r in context["previous_attempts"]]
     saved_plan = None
     if task["source"] == "rollback":
@@ -1193,6 +1284,10 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                 pass
             else:
                 evaluation = {**evaluation, "execution_environment": identity}
+        if branch and evaluation["decision"] == "pass":
+            from .learning import Guardrails
+            evaluation = Guardrails(runtime.store).verify_candidate(
+                project["id"], branch, run["id"], task["id"], base, fingerprint(patch), evaluation, strategies, skills)
         save(runtime, run, "evaluation", evaluation, candidate_key)
     if acceptance and not acceptance_future:
         graph.observe("acceptance_baseline", [base, acceptance, environment["sha256"]],
@@ -1215,7 +1310,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
     # 跳过，改用评估证据占位保留失败诊断。
     skip_paid_review = experiment and evaluation["decision"] != "pass"
     review_key = _review_key(run, task, base, strategies, config, plan, evaluation, result["summary"], patch)
-    review_rules = applicable_rules(runtime.store, project["id"], touched, source, base, legacy_only=True)
+    review_rules = [] if experiment else applicable_rules(runtime.store, project["id"], touched, source, base, legacy_only=True)
     review_rule_context = knowledge_context(touched, candidate=True)
     if review_rules:
         review_rule_context["confirmed_maintenance_rules"] = review_rules

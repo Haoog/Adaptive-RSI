@@ -4,6 +4,14 @@
 
 ## Unreleased
 
+## 0.6.0
+
+<!-- adaptive-rsi-release:0.6.0;base:ce216b9726da6c785d16009af69bf2d1969ed245 -->
+
+- Adaptive RSI now bundles the new desktop by default. Set `RSI_DESKTOP_UI=classic` to build the original console.
+- Policy archives use conservative interval dominance and paired family statistics. Historical replay freezes context at the baseline and shares a common judge.
+- Preflight and execution share fallback admission. Costs follow the calls for each decision. Terminal outcomes and enforced guardrail stops are recorded.
+
 - **Workspace and run recovery.** Recover a lost requirement revision receipt with the same request ID. Desktop settings show separate update results for the client and backend service. Task details show stage checkpoints and which were reused or invalidated. ([`d9effcb4`](https://github.com/Haoog/Adaptive-RSI/commit/d9effcb4))
 - **Acceptance, usage, and desktop recovery.** Independent acceptance rejects duplicate check names and reports missing results explicitly. When only total usage is available, the breakdown stays unknown. A legacy DMG can be opened again after an open attempt fails. ([`27c13480`](https://github.com/Haoog/Adaptive-RSI/commit/27c13480))
 - **Desktop backups and installation.** Publishing backups supports FAT32 and exFAT and preserves existing files with the same name. Installation checks staging space, and update recovery verifies the installation receipt. ([`6a0a2b96`](https://github.com/Haoog/Adaptive-RSI/commit/6a0a2b96))

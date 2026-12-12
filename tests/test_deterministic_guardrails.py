@@ -94,6 +94,9 @@ class DeterministicGuardrailsTest(unittest.TestCase):
                          **{**anchor, "predicates": [{"op": "text_contains", "text": "a - b", "path": "calculator.py"}]})
         task, run = self.claim()
         base = git(self.repo, "rev-parse", "HEAD")
+        # The parity fixture represents facts already confirmed before this historical baseline.
+        cutoff = int(git(self.repo, "show", "-s", "--format=%ct", base))
+        self.store.execute("UPDATE project_knowledge SET created=?,updated=?", (cutoff-1, cutoff-1))
         injected = Evolution.candidate_skill("new", new, now + 1)
 
         def execute(experiment):

@@ -93,7 +93,7 @@
   $effect(() => {
     document.documentElement.lang = language === 'zh' ? 'zh-CN' : 'en'
     document.documentElement.dataset.theme = light ? 'light' : 'dark'
-    document.title = t.brand + ' · Adaptive RSI'
+    document.title = t.brand
     localStorage.setItem('vernier.language', language)
     localStorage.setItem('vernier.theme', light ? 'light' : 'dark')
     nativeLanguage(language)
@@ -193,7 +193,7 @@
       <path d="M2 5V19M7 5V12M12 5V16M17 5V12M22 5V19"/>
       <path stroke="var(--orange)" d="M7 22H24M12 19V25"/>
     </svg>
-    <b>{t.brand}</b><span>Adaptive RSI</span>
+    <b>{t.brand}</b>
   </div>
   <div class="connection"><i class:online={live && !selected?.paused} class:paused={live && selected?.paused}></i>{t.runtime} · {online ? t.online : t.offline}
     {#if project && !onboarding}<span class:verified={live}>⌁ {online ? t[status] : t.offline}</span>{/if}</div>

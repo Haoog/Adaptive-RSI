@@ -402,9 +402,11 @@ class CodexAgent:
         if role in ("implementation", "implementer") and hasattr(self.store, "connect"):
             from .graph_engine import ExecutionGraph
             ExecutionGraph(self.store, run, project).ensure_writable()
+        from .adaptive_routing import assigned_calls, before_invoke, fallback_assignment
+        decision = None
         if hasattr(self.store, "catalog_entry"):
-            from .adaptive_routing import before_invoke
-            routes = before_invoke(self.store, health, project, run, role, prompt, config, providers, routes)
+            routes, decision = before_invoke(self.store, health, project, run, role, prompt, config, providers,
+                                             routes, with_decision=True)
         workspace_before = (workspace_signature(workspace, config["limits"]["max_output_mb"] * 1024 * 1024)
                             if role in ("implementation", "implementer") and len(routes) > 1 else None)
         primary_failure = None
@@ -414,7 +416,8 @@ class CodexAgent:
             try:
                 attempt = health.require(config, provider_id, project, route["model"])
                 effective = {**config, "models": {**config["models"], role: {**route, "fallback": None}}}
-                result = self._invoke(role, prompt, workspace, project, run, effective, cancel, protected)
+                with assigned_calls(decision):
+                    result = self._invoke(role, prompt, workspace, project, run, effective, cancel, protected)
             except Exception as exc:
                 exc.provider_id = provider_id
                 exc.role = role
@@ -456,6 +459,7 @@ class CodexAgent:
                     raise ModelFailure("Primary implementation failed after changing the workspace; fallback refused to prevent mixing partial edits",
                                        "execution") from None
                 if can_fallback:
+                    decision = fallback_assignment(self.store, decision, routes[index + 1], code or "provider_unavailable")
                     primary_failure = exc
                     self.store.event("fallback", "Primary provider unavailable; using configured fallback", project, run)
                     continue

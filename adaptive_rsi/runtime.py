@@ -896,6 +896,9 @@ class Runtime(Maintenance):
                                   (task, row["body"], supplement.strip(), now)).lastrowid
             candidates = [item[0] for item in db.execute(
                 "SELECT id FROM runs WHERE task=? AND state='awaiting_approval'", (task,))]
+            from .adaptive_routing import observe_terminal
+            for candidate in candidates:
+                observe_terminal(self.store, row["project"], candidate, "rework", source="human_action", db=db)
             db.execute("INSERT INTO task_revision_snapshots VALUES (?,?,?)",
                        (revision, body, encode({"previous_state": row["state"], "pending": bool(active),
                         "invalidated_candidates": candidates, "fresh_verification_required": True,
@@ -1107,6 +1110,8 @@ class Runtime(Maintenance):
                 # Commit it with the approval, without changing the sealed run result.
                 from .evolution import Evolution
                 Evolution(self).monitor(original["project"], True, original, db=db)
+                from .adaptive_routing import observe_terminal
+                observe_terminal(self.store, original["project"], run_id, "adopted", source="human_action", db=db)
                 data = {"task": original["task"], "candidate": run_id, "reason": reason, "user_adopted": True,
                         "approval": receipt, "before": {"candidate_state": original["state"]},
                         "after": {"publication_task": task, "publication_state": publication["state"]}}
@@ -2498,13 +2503,14 @@ class Runtime(Maintenance):
             generations[row["id"]] = row["created"]
         return result, generations
 
-    def memories(self, project, text, extra=None, active_ids=None):
+    def memories(self, project, text, extra=None, active_ids=None, frozen_rows=None):
         """Rank temporary and published skills within the same production budgets."""
         from .context import related
         from .evolution import Evolution, SKILL_CONTENT_LIMIT
 
         # A newly published row also occupies one place in the 50-row lookup.
-        rows = self.store.query("SELECT * FROM skills WHERE project=? AND status='verified' AND expires>? "
+        rows = frozen_rows if frozen_rows is not None else self.store.query(
+                                "SELECT * FROM skills WHERE project=? AND status='verified' AND expires>? "
                                 "ORDER BY created DESC LIMIT 50", (project, time.time()))
         active = ({c["id"] for c in self.active_strategies(project)} if active_ids is None else active_ids)
         eligible = []
@@ -3297,7 +3303,7 @@ class Runtime(Maintenance):
              run_id=run["id"] if run else None)
         try:
             prs = json.loads(checked(["gh", "pr", "list", "--repo", repo, "--state", "open", "--limit", "100",
-                                      "--json", "number,title,headRefName,url"], timeout=60))
+                                      "--json", "number,title,headRefName,url,createdAt,updatedAt"], timeout=60))
             self.store.put_setting("prs:" + project["id"], prs)
         except RuntimeError as exc:
             self.store.event("prs_unavailable", "PR metadata unavailable: " + str(exc), project["id"])

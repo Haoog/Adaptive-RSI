@@ -1,4 +1,7 @@
 import contextlib
+from dataclasses import dataclass, fields
+import random
+import statistics
 import hashlib
 import json
 import math
@@ -13,7 +16,8 @@ from .gitops import git, repository, snapshot
 from .observation import strategy_window, timestamp
 from .process import Cancelled, scrub_tree
 from .store import decode_object, encode, uid
-from .usage_report import one_snapshot
+from .usage_report import HISTORY_CALL_COLUMNS, _history_cost, one_snapshot
+from .shadow import _freeze, _plain
 
 
 FEEDBACK_LABELS = ("false_positive", "confirmed_regression", "rejected")
@@ -34,6 +38,97 @@ EXPERIMENT_LIMITS = ("command_seconds", "max_output_mb", "concurrency", "retries
 # （runtime.memories 使用同一数值）都按此截断。提案校验与晋升写库必须共用这个
 # 常量，否则晋升会把试验从未覆盖的正文标成「已验证」。
 SKILL_CONTENT_LIMIT = 2000
+
+
+@dataclass(frozen=True)
+class FrozenCase:
+    family_id: str
+    base_sha: str
+    requirement_hash: str
+    context_snapshot: object
+    environment_hash: str
+    regression_hash: str
+    hidden_judge_hash: str
+    knowledge_snapshot: object
+    budget_hash: str
+
+    def __post_init__(self):
+        for name in ("context_snapshot", "knowledge_snapshot"):
+            object.__setattr__(self, name, _freeze(json.loads(json.dumps(getattr(self, name), allow_nan=False))))
+
+    @property
+    def digest(self):
+        return fingerprint({f.name: _plain(getattr(self, f.name)) for f in fields(self)})
+
+    @classmethod
+    def capture(cls, store, project, case, spec, config, overlay):
+        from .pipeline import replay_snapshot
+        task = {"id": case["id"], "title": spec["task"].splitlines()[0], "body": spec["task"], "evidence": "[]"}
+        context, knowledge = replay_snapshot(store, project, task, spec["repository"], spec["base"])
+        return cls(case.get("family") or case["id"], spec["base"], fingerprint(spec["task"]), context,
+                   fingerprint([config.get("environment"), config.get("sandbox")]), fingerprint(spec["checks"]),
+                   fingerprint([spec["base"], spec["checks"], overlay]), knowledge,
+                   fingerprint([config.get("limits"), config.get("deadlines")]))
+
+    def verify(self, spec, config):
+        overlay = Evolution.overlay_digest(spec.get("overlay"))
+        if spec.get("overlay") and overlay is None:
+            raise ValueError("Case overlay is unavailable")
+        if (spec["base"] != self.base_sha or fingerprint(spec["task"]) != self.requirement_hash
+                or fingerprint(spec["checks"]) != self.regression_hash
+                or fingerprint([spec["base"], spec["checks"], overlay]) != self.hidden_judge_hash
+                or fingerprint([config.get("environment"), config.get("sandbox")]) != self.environment_hash
+                or fingerprint([config.get("limits"), config.get("deadlines")]) != self.budget_hash):
+            raise ValueError("Frozen case inputs changed")
+
+    def judge(self, evaluator, spec, trial_dir, config, cancel):
+        """The host supplies the only check list and protected overlay, outside the model workspace."""
+        self.verify(spec, config)
+        baseline = trial_dir / "baseline"
+        if not baseline.exists():
+            snapshot(spec["repository"], baseline, self.base_sha)
+        if (git(baseline, "rev-parse", "HEAD", local_only=True) != self.base_sha or
+                git(baseline, "status", "--porcelain", local_only=True)):
+            raise ValueError("Shared judge baseline changed")
+        result = evaluator.evaluate_frozen(baseline, trial_dir / "candidate", spec["checks"],
+                                           trial_dir / "protected-evaluation", config, cancel,
+                                           overlay=spec.get("overlay"))
+        self.verify(spec, config)
+        return {"decision": result["decision"], "judge_hash": self.hidden_judge_hash,
+                "reason": result.get("reason", "Shared host checks"),
+                "report": str(trial_dir / "protected-evaluation" / "report.json")}
+
+
+def paired_bootstrap(trials, weights=None, *, iterations=2000, seed=0, confidence=.95):
+    """Weighted paired difference with whole-family percentile resampling."""
+    if type(iterations) is not int or iterations < 1 or not 0 < confidence < 1:
+        raise ValueError("Invalid bootstrap parameters")
+    grouped = {}
+    for trial in trials:
+        family = trial.get("family") or trial.get("case")
+        if not family:
+            raise ValueError("Independent family required")
+        old, new = (trial.get(key) for key in ("stable", "candidate"))
+        if any(arm_decision(arm) not in CONCLUSIVE_DECISIONS or arm.get("no_change") for arm in (old, new)):
+            return {"estimate": None, "interval": None, "reason": "inconclusive_pair"}
+        grouped.setdefault(family, []).append(int(arm_decision(new) == "pass") - int(arm_decision(old) == "pass"))
+    if not grouped:
+        return {"estimate": None, "interval": None, "families": 0}
+    blocks = []
+    for family, changes in sorted(grouped.items()):
+        weight = (weights or {}).get(family, 1)
+        if type(weight) not in (int, float) or not math.isfinite(weight) or weight <= 0:
+            raise ValueError("Expected positive finite family weights")
+        blocks.append((weight, statistics.mean(changes)))
+
+    def estimate(sample):
+        return math.fsum(w*d for w, d in sample) / math.fsum(w for w, _ in sample)
+
+    rng = random.Random(seed)
+    samples = sorted(estimate(rng.choices(blocks, k=len(blocks))) for _ in range(iterations))
+    tail = int(iterations * (1 - confidence) / 2)
+    return {"estimate": estimate(blocks), "interval": [samples[tail], samples[-1-tail]],
+            "confidence": confidence, "families": len(blocks), "iterations": iterations, "seed": seed}
 
 
 def arm_decision(arm):
@@ -443,7 +538,7 @@ class Evolution:
         self._plan_keys = {}
 
     def archive_policy(self, project, identifier, kind, diff, families, assignments, *,
-                       parent=None, epsilon=0.01, simple_baseline=None):
+                       parent=None, epsilon=0.01, simple_baseline=None, compat_digest=None):
         """Host-supplied frozen assignments are separate from the legacy candidate promotion path."""
         from .pareto_archive import PolicyVersion, archive_policy, policy_metrics
         from .trace_reflection import prefer_simpler_candidate
@@ -453,8 +548,60 @@ class Evolution:
             if prefer_simpler_candidate(simple, metrics):
                 diff, metrics = {"rule": simple_baseline["rule"]}, simple
         policy = PolicyVersion(identifier, project, kind, diff, tuple(families),
-                               compatibility(self.runtime.config(project)), metrics, parent)
+                               compat_digest or compatibility(self.runtime.config(project)), metrics, parent)
         return archive_policy(self.store, policy, epsilon=epsilon)
+
+    def policy_parents(self, project, digest):
+        """Only compatible references enter the proposer. Activation still has a separate human gate."""
+        from .pareto_archive import _version, evaluate_frontier, select_parents
+        rows = self.store.query("SELECT * FROM pareto_policies WHERE project=? AND compat_digest=? "
+                                "AND frontier_status IN ('stable','frontier') ORDER BY updated DESC LIMIT 64",
+                                (project, digest))
+        groups = {}
+        for row in rows:
+            version = _version(row)
+            groups.setdefault((version.kind, version.cohort, version.metrics.get("assignment_digest")), []).append(version)
+        selected = []
+        statuses = {row["id"]: row["frontier_status"] for row in rows}
+        for policies in groups.values():
+            valid = evaluate_frontier(policies)
+            seeds = [v for v in policies if valid[v.id] == "frontier" or
+                     statuses[v.id] == "stable" and valid[v.id] == "dominated"]
+            if not seeds:
+                continue
+            root = min(seeds, key=lambda v: (statuses[v.id] != "stable", len(encode(v.diff)), v.id))
+            index = {v.id: v for v in seeds}
+            for key in select_parents(seeds, valid, root.id):
+                selected.append({"id": key, "kind": index[key].kind, "content": index[key].diff,
+                                 "status": statuses[key]})
+        return sorted(selected, key=lambda row: row["status"] != "stable")[:8]
+
+    def _archive_trials(self, project, candidate, proposal, evidence, parents):
+        trials = evidence["trials"]
+        evidence["paired_bootstrap"] = paired_bootstrap(trials)
+        manifest = {item["case"]: item for item in evidence["dataset"]["manifest"]}
+        rows = []
+        for trial in trials:
+            case = manifest[trial["case"]]
+            old, new = trial["stable"], trial["candidate"]
+            judged = all(arm.get("judge", {}).get("judge_hash") == case["hidden_judge_hash"] and
+                         arm.get("frozen_case") == case["frozen_case"] for arm in (old, new))
+            rows.append(dict(family=trial["family"], task_id=trial["case"], version=case["spec"],
+                             requirement_hash=case["task"], base_sha=case["base"], checks_hash=case["checks"],
+                             hidden_judge_hash=case["hidden_judge_hash"], frozen_case=case["frozen_case"],
+                             repetition=trial["repetition"],
+                             split=trial["split"], source=trial["source"], calls=new.get("calls"),
+                             passed=new.get("pass") if judged else None, baseline_passed=old.get("pass") if judged else None,
+                             latency=new.get("seconds"), invalid_interruptions=new.get("invalid_interruptions"),
+                             gates_passed=evidence["decision"] == "pass",
+                             hard_regressions=evidence["decision"] == "fail"))
+        if not rows:
+            return
+        parent = next((p["id"] for p in parents if p["kind"] == proposal["kind"]), None)
+        status = self.archive_policy(project, candidate, proposal["kind"], proposal,
+                                     sorted({row["family"] for row in rows}), rows,
+                                     parent=parent, compat_digest=evidence["compatibility"])
+        evidence["pareto_policy"] = {"id": candidate, "parent": parent, "status_at_evaluation": status}
 
     def shadow_compare(self, project, task_id, role, transport, **options):
         """Observational comparison, separate from holdout exposure and promotion."""
@@ -509,6 +656,16 @@ class Evolution:
         actual = [(row.get("case"), row.get("split"), row.get("repetition")) for row in trials
                   if "stable" in row and "candidate" in row]
         valid = bool(expected) and set(actual) == expected and len(actual) == len(expected) == len(trials)
+        for trial in trials:
+            expected_case = data.get("frozen_cases", {}).get(trial.get("case"))
+            for name in ("stable", "candidate"):
+                arm = trial.get(name) or {}
+                if expected_case and isinstance(arm, dict) and arm.get("judge"):
+                    judge = arm["judge"]
+                    expected_judge = data.get("hidden_judges", {}).get(trial["case"])
+                    if (arm.get("frozen_case") != expected_case or judge.get("judge_hash") != expected_judge
+                            or judge.get("decision") != arm_decision(arm)):
+                        return {"valid": False, "reason": "frozen_case_mismatch"}
         return {"valid": valid, "reason": "complete_preregistered_analysis" if valid else "incomplete_or_unplanned_trials",
                 "analysis": "preregistered" if valid else "exploratory", "expected": len(expected), "observed": len(actual)}
 
@@ -802,7 +959,7 @@ class Evolution:
                 "triggers": [trigger for trigger in triggers if isinstance(trigger, str)],
                 "created": time.time() if now is None else now}
 
-    def ablate(self, project, directory, run, config, current, proposal, candidate, trials):
+    def ablate(self, project, directory, run, config, current, proposal, candidate, trials, frozen_cases=None):
         """在出现组合收益的输入上补跑 strategy_only 与 skill_only 两种配置。
 
         配对试验已经按同一输入执行过 baseline（旧策略+旧技能）与 combined
@@ -859,6 +1016,8 @@ class Evolution:
                     continue
                 if self.runtime.is_cancelled(run):
                     raise Cancelled("Evolution cancelled")
+                if frozen_cases:
+                    row["_frozen"] = frozen_cases[trial["case"]]
                 strategy_only = self.run_configuration(run, project, row, spec, "strategy_only", trial["repetition"],
                                                        guide, directory, candidate, config, branch="ablation",
                                                        experiment_skills=None, baseline_ids=baseline_ids)
@@ -1806,48 +1965,54 @@ class Evolution:
         trial_dir = directory / branch / (case["id"] + "-" + str(repetition)) / variant
         trial_dir.mkdir(parents=True)
         worker = snapshot(spec["repository"], trial_dir / "workspace", spec["base"])
-        before = self.store.one("SELECT coalesce(sum(tokens),0) AS n, count(*) AS calls, coalesce(sum(usage_known IS NOT 1),0) AS unknown FROM calls WHERE run=?", (run["id"],))
+        frozen = case.get("_frozen") or FrozenCase.capture(
+            self.store, project["id"], case, spec, config, self.overlay_digest(spec.get("overlay")))
+        before = self.store.one("SELECT coalesce(max(rowid),0) AS n FROM calls WHERE run=?", (run["id"],))["n"]
         started = time.monotonic()
         trial_config = merge(config, {"checks": spec["checks"]})
         new_context = getattr(self.runtime, "new_trial_context", None)
         trial_run = new_context(run) if new_context else {**run}
-        trial_run.update({"config": encode(trial_config),
+        trial_run.update({"config": encode(trial_config), "_frozen_case": frozen,
                           "_case_exposure": {"case": case["id"], "experiment": candidate,
                                              "limit": config["evolution"]["max_holdout_uses"]}})
         trial_task = {"id": run["task"], "title": spec["task"].splitlines()[0], "body": spec["task"],
                       "source": "evaluation", "evidence": "[]", "acceptance": "[]"}
-        outcome = None
+        outcome, judge = {}, None
         try:
-            outcome = self.runtime.execute_candidate(trial_run, {**project, "path": spec["repository"]},
-                trial_task, spec["repository"], spec["base"], trial_dir, worker, guide,
-                experiment=True, experiment_skills=experiment_skills, baseline_ids=baseline_ids)
-            # A case overlay is host-owned and remains outside model-visible workspaces.
-            if spec.get("overlay") and self.overlay_digest(spec["overlay"]) is None:
-                # 封存后 overlay 被清理或删除时，评估器只会跳过缺失目录、不报错；这里显式判为
-                # 不可完成，避免试验在没有受保护输入的情况下被记成通过。
-                outcome = {**(outcome or {}), "decision": "error",
-                           "reason": "Case overlay is unavailable; the trial cannot be reproduced with its protected inputs"}
-            elif spec.get("overlay") and (trial_dir / "candidate").exists():
-                overlay_result = self.runtime.evaluator.evaluate(
-                    trial_dir / "baseline", trial_dir / "candidate", spec["checks"],
-                    trial_dir / "protected-evaluation", trial_config,
-                    lambda: self.runtime.is_cancelled(trial_run), overlay=spec["overlay"])
-                if overlay_result["decision"] != "pass":
-                    outcome = {**(outcome or {}), "decision": overlay_result["decision"]}
+            try:
+                frozen.verify(spec, trial_config)
+            except ValueError as exc:
+                outcome = {"decision": "error", "reason": str(exc)}
+            else:
+                outcome = self.runtime.execute_candidate(trial_run, {**project, "path": spec["repository"]},
+                    trial_task, spec["repository"], spec["base"], trial_dir, worker, guide,
+                    experiment=True, experiment_skills=experiment_skills, baseline_ids=baseline_ids) or {}
+                if (trial_dir / "candidate").is_dir() and not outcome.get("no_change"):
+                    judge = frozen.judge(self.runtime.evaluator, spec, trial_dir, trial_config,
+                                         lambda: self.runtime.is_cancelled(trial_run))
+                elif spec.get("overlay") and outcome.get("decision") == "pass":
+                    outcome = {"decision": "error", "reason": "Missing candidate tree for the shared judge"}
         finally:
             # 普通执行和保护性补评估的取消/超时都必须传播给父 run。
             if hasattr(self.runtime, "propagate_deadline"):
                 self.runtime.propagate_deadline(run, trial_run)
-        after = self.store.one("SELECT coalesce(sum(tokens),0) AS n, count(*) AS calls, coalesce(sum(usage_known IS NOT 1),0) AS unknown FROM calls WHERE run=?", (run["id"],))
-        decision = (outcome or {}).get("decision")
+        calls = self.store.query("SELECT " + HISTORY_CALL_COLUMNS + " FROM calls c WHERE c.run=? AND c.rowid>? "
+                                 "ORDER BY c.rowid", (run["id"], before))
+        decision = judge["decision"] if judge else outcome.get("decision")
+        interruptions = self.store.one("SELECT count(*) AS n FROM graph_interrupts WHERE run=? AND branch=?",
+                                       (run["id"], "experiment/" + fingerprint(str(trial_dir))))["n"]
         # 只保留布尔 pass 会把「用例确实失败」和「这一臂没跑成」压成同一结论；
         # 原样记录 decision，配对判定才能把 insufficient_evidence/error 视为无结论。
         return {"pass": decision == "pass" if decision in CONCLUSIVE_DECISIONS else None,
                 "decision": decision if isinstance(decision, str) and decision else "error",
-                "no_change": bool((outcome or {}).get("no_change")),
-                "review": (outcome or {}).get("review", {}), "reason": (outcome or {}).get("reason", "No change"),
-                "seconds": time.monotonic() - started, "tokens": after["n"] - before["n"],
-                "usage_known": after["calls"] > before["calls"] and after["unknown"] == before["unknown"],
+                "no_change": bool(outcome.get("no_change")), "review": outcome.get("review", {}),
+                "reason": (judge or outcome).get("reason", "No change"),
+                "seconds": time.monotonic() - started, "tokens": sum(c["tokens"] or 0 for c in calls),
+                "usage_known": bool(calls) and all(c["usage_known"] == 1 for c in calls),
+                "calls": [{"id": c["call"], "tokens": c["tokens"] if c["usage_known"] else None,
+                           "cost_usd": _history_cost(c)[1]} for c in calls],
+                "invalid_interruptions": 0 if judge and not interruptions else None, "frozen_case": frozen.digest,
+                "judge": judge or {}, "pipeline_decision": outcome.get("decision"),
                 "report": str(trial_dir / "evaluation" / "report.json")}
 
     def propose_and_evaluate(self, project, workspace, directory, run, force=False):
@@ -1964,7 +2129,7 @@ class Evolution:
                                          "uses": case["uses"]} for case in rows]
                                 for split, rows in (("validation", validation_cases), ("holdout", fresh_holdout))}
         sampled_ids = {case["id"] for rows in selection.values() for case in rows}
-        manifest = []
+        manifest, frozen_cases = [], {}
         for case in cases:
             spec = case_spec(case) or {}
             repository, base = spec.get("repository"), spec.get("base")
@@ -1980,12 +2145,17 @@ class Evolution:
                              "task": fingerprint(spec["task"]), "spec": fingerprint(spec),
                              "overlay": overlay, "sampled": case["id"] in sampled_ids,
                              "environment": fingerprint(config["environment"])})
+            if case["id"] in sampled_ids:
+                frozen = FrozenCase.capture(self.store, project["id"], case, spec, config, overlay)
+                frozen_cases[case["id"]] = frozen
+                manifest[-1].update(base=base, frozen_case=frozen.digest, hidden_judge_hash=frozen.hidden_judge_hash)
         # 本函数此前只读取本地状态；预留只覆盖即将开始的付费提案窗口。
         observations = inputs["observations"]
         failures = inputs["failures"]
         development = inputs["development"]
         current = inputs["current"]
-        archive = inputs["archive"]
+        parents = self.policy_parents(project["id"], compatibility(config))
+        archive = parents + inputs["archive"]
         now = time.time()
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -2042,6 +2212,8 @@ class Evolution:
             "json_valid(evidence) AND json_extract(evidence,'$.compatibility')=?",
             (project["id"], proposal["kind"], evidence["compatibility"]))["n"] + 1
         plan = {"version": 3, "created": time.time(), "repeats": config["evolution"]["repeats"],
+                "frozen_cases": {key: case.digest for key, case in frozen_cases.items()},
+                "hidden_judges": {key: case.hidden_judge_hash for key, case in frozen_cases.items()},
                 "metric": "independent_case_family_paired_pass", "max_cost_ratio": config["evolution"]["max_cost_ratio"],
                 "stop_rules": ["validation_failure", "evolution_holdout_unpromotable", "cancelled",
                                "resource_budget", "complete_planned_trials"],
@@ -2099,6 +2271,7 @@ class Evolution:
                     spec = case_spec(case)
                     if spec is None:
                         continue
+                    case = {**case, "_frozen": frozen_cases[case["id"]]}
                     for repetition in range(config["evolution"]["repeats"]):
                         trial = {"case": case["id"], "split": split, "source": spec.get("source", "unknown"), "family": case["family"], "stratum": case_stratum(case), "repetition": repetition}
                         order = ["stable", "candidate"] if len(evidence["trials"]) % 2 == 0 else ["candidate", "stable"]
@@ -2124,6 +2297,7 @@ class Evolution:
                                 state="insufficient_evidence",
                                 reason="Controlled ablation was scheduled but not executed because validation did not pass")
                             evidence["promotion_review"]["attribution"] = evidence["ablation"]["attribution"]
+                        self._archive_trials(project["id"], candidate, proposal, evidence, parents)
                         self.save(candidate, validation["decision"], evidence)
                         self.record_attempt(project["id"], signature, validation["decision"],
                                             candidate, evidence["reason"])
@@ -2163,13 +2337,14 @@ class Evolution:
                     # 只有出现组合收益才补齐消融；否则保留 insufficient_evidence，
                     # 不把未执行的比较写成归因结论。
                     evidence["ablation"] = self.ablate(project, directory, run, config, current,
-                                                       proposal, candidate, evidence["trials"])
+                                                       proposal, candidate, evidence["trials"], frozen_cases)
                 else:
                     evidence["ablation"].update(
                         state="insufficient_evidence",
                         reason="Controlled ablation was scheduled but not executed because no joint gain passed")
                 evidence["promotion_review"]["attribution"] = evidence["ablation"]["attribution"]
                 self.save(candidate, "evaluating", evidence)
+            self._archive_trials(project["id"], candidate, proposal, evidence, parents)
             state = evidence["decision"]
             if state == "pass" and config["evolution"]["auto_promote"]:
                 with self.runtime.dispatch_lock:
@@ -2376,6 +2551,9 @@ class Evolution:
                     "reason": "A paired arm produced no conclusive result (" + ", ".join(arms) +
                               "); an unfinished arm is neither an improvement nor a regression",
                     "inconclusive_families": len({t.get("case") for t in inconclusive})}
+        # Common-judge scores are paired independently. They cannot waive production gates.
+        if any(t["candidate"].get("judge") and t["candidate"].get("pipeline_decision") != "pass" for t in trials):
+            return {"decision": "insufficient_evidence", "reason": "Candidate did not clear the production gates"}
         for split in {t["split"] for t in trials}:
             group = [t for t in trials if t["split"] == split]
             if not any(arm_decision(t["stable"]) == "fail" and arm_decision(t["candidate"]) == "pass" for t in group):

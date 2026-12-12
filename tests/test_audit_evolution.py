@@ -39,6 +39,8 @@ class AuditEvolutionTest(unittest.TestCase):
         import threading
         repo = fixture(self.root / 'repo')
         self.config = merge(DEFAULTS)
+        self.store.execute("INSERT INTO projects(id,name,path,config,paused,created) VALUES ('p','p',?,'{}',0,0)",
+                           (str(repo),))
         self.calls = {'proposal': 0, 'trial': 0}
         self.prompts = []
         def invoke(stage, prompt, workspace, run):
@@ -260,8 +262,6 @@ class AuditEvolutionTest(unittest.TestCase):
 
     def test_revoked_synthetic_permission_blocks_both_activation_paths(self):
         args = self.setup_proposal()
-        self.store.execute("INSERT INTO projects(id,name,path,config,paused,created) "
-                           "VALUES ('p','p','/tmp/p','{}',0,0)")
         self.store.execute("UPDATE cases SET spec=json_set(spec,'$.source','synthetic')")
         captured = json.loads(args[3]['config'])
         captured['evolution']['allow_synthetic_promotion'] = True

@@ -1,5 +1,4 @@
 """Read-only preflight. Detection is deliberately separate from execution proof."""
-import os
 import platform
 import shutil
 import time
@@ -71,6 +70,49 @@ def budget(store, project, config, required=1, run=None):
             "unit": "recorded_usage", "estimate": False}
 
 
+def opencode_status(config, opencode_checks):
+    container = platform.system() != "Darwin" or config["sandbox"]["backend"] == "docker"
+    binary = shutil.which("opencode")
+    image = config["sandbox"]["worker_image"]
+    key = ("docker:" + image) if container else binary
+    if not key:
+        return None
+    if key not in opencode_checks:
+        from .opencode import OpenCodeCompatibilityError, detect_opencode
+        try:
+            if not container and binary:
+                opencode_checks[key] = ("ready", detect_opencode(binary))
+            elif shutil.which("docker"):
+                from .cli_worker import clean_environment
+                inspected = run_process(["docker", "image", "inspect", image], timeout=10)
+                if inspected["exit_code"] or inspected["error"]:
+                    return None
+                opencode_checks[key] = ("ready", detect_opencode(
+                    "opencode", argv=["docker", "run", "--rm", image, "opencode", "--version"],
+                    env=clean_environment()))
+            else:
+                return None
+        except OpenCodeCompatibilityError as exc:
+            opencode_checks[key] = ("failed", exc)
+    return opencode_checks[key]
+
+
+def route_runtime(config, provider, agent, cache):
+    """Check the same local executables and worker image before both admission paths."""
+    from .engine_adapters import ENGINES
+    adapter = ENGINES.get(provider.get("protocol", "codex"))
+    if not adapter or not getattr(agent, "available", CodexAgent.available)(provider):
+        return "provider_runtime_missing", None
+    status = opencode_status(config, cache) if adapter.protocol == "opencode" else None
+    if status and status[0] == "failed":
+        return status[1].code, status
+    if adapter.binary and (agent is None or isinstance(agent, CodexAgent)):
+        from .cli_worker import worker_available
+        if not worker_available(config, adapter.binary):
+            return "worker_missing", status
+    return None, status
+
+
 def inspect(runtime, project, config=None, workspace=None, required=4, run=None):
     config = config or runtime.config(project["id"])
     root = Path(workspace or project["path"])
@@ -112,33 +154,12 @@ def inspect(runtime, project, config=None, workspace=None, required=4, run=None)
     providers = {p["id"]: p for p in BUILTIN_PROVIDERS + config["providers"]}
     opencode_checks = {}
 
-    def opencode_status():
-        container = platform.system() != "Darwin" or config["sandbox"]["backend"] == "docker"
-        binary = shutil.which("opencode")
-        image = config["sandbox"]["worker_image"]
-        key = ("docker:" + image) if container else binary
-        if not key:
-            return None
-        if key not in opencode_checks:
-            from .opencode import OpenCodeCompatibilityError, detect_opencode
-            try:
-                if not container and binary:
-                    opencode_checks[key] = ("ready", detect_opencode(binary))
-                elif shutil.which("docker"):
-                    from .cli_worker import clean_environment
-                    inspected = run_process(["docker", "image", "inspect", image], timeout=10)
-                    if inspected["exit_code"] or inspected["error"]:
-                        return None
-                    opencode_checks[key] = ("ready", detect_opencode(
-                        "opencode", argv=["docker", "run", "--rm", image, "opencode", "--version"],
-                        env=clean_environment()))
-                else:
-                    return None
-            except OpenCodeCompatibilityError as exc:
-                opencode_checks[key] = ("failed", exc)
-        return opencode_checks[key]
+    from .adaptive_routing import admit_routes, route_candidate, route_constraints
+    from .provider_health import ProviderHealth
+    from .store import decode_object
+    health_service = ProviderHealth(runtime.store)
 
-    def route_diagnostic(route, role):
+    def route_diagnostic(route, role, candidate):
         provider_id = route.get("provider", "openai")
         provider = providers.get(provider_id)
         detail = "Model route " + provider_id + "/" + route.get("model", "") + " at effort " + route.get("effort", "default")
@@ -152,27 +173,17 @@ def inspect(runtime, project, config=None, workspace=None, required=4, run=None)
             return False, detail + " " + reason, "models", reason, {**route_fields, "probe": {"state": "unavailable"}}
         if adapter.protocol in ("pi", "claude_code"):
             route_fields.update(adapter.diagnose(config))
-        from .agent import CodexAgent
-        available = getattr(runtime.agent, "available", CodexAgent.available)(provider)
-        if not available:
+        if candidate["runtime_error"] == "provider_runtime_missing":
             return False, detail + " is unavailable because its provider runtime is missing.", "install", "provider_runtime_missing", {**route_fields, "probe": {"state": "unavailable"}}
-        if provider.get("credential", "env") == "env" and provider.get("env_key"):
-            if not os.environ.get(provider["env_key"]):
-                return False, detail + " is missing credential environment variable " + provider["env_key"] + ".", "models", "credentials_missing", {**route_fields, "probe": {"state": "unavailable"}}
-        if provider.get("credential") in ["keychain", "session", "file"]:
-            from .credentials import Credentials
-            try:
-                if not Credentials(runtime.store.root).get(provider):
-                    return False, detail + " is missing usable credentials.", "models", "credentials_missing", {**route_fields, "probe": {"state": "unavailable"}}
-            except Exception as exc:
-                return False, detail + " is missing usable credentials (" + str(exc) + ").", "models", "credentials_missing", {**route_fields, "probe": {"state": "unavailable"}}
-        from .provider_health import ProviderHealth
-        health = ProviderHealth(runtime.store).admission(config, provider_id, project["id"])
+        health = candidate["health"]
         if not health["ready"]:
             return False, detail + " is paused after repeated provider failures.", "models", "provider_paused", {**route_fields, "probe": {"state": "unavailable"}}
+        if not candidate["credentials"]:
+            label = " environment variable " + provider["env_key"] if provider.get("env_key") else "s"
+            return False, detail + " is missing credential" + label + ".", "models", "credentials_missing", {**route_fields, "probe": {"state": "unavailable"}}
         if health["half_open"]:
             detail += " A single half-open recovery attempt is eligible."
-        opencode = opencode_status() if provider.get("protocol") == "opencode" else None
+        opencode = candidate["opencode"]
         if opencode and opencode[0] == "failed":
             exc = opencode[1]
             version = exc.version or "unknown"
@@ -185,11 +196,8 @@ def inspect(runtime, project, config=None, workspace=None, required=4, run=None)
             capabilities = opencode[1]
             route_fields.update({"opencode_version": capabilities.version, "compatibility": "supported"})
             detail += " Detected OpenCode " + capabilities.version + " with compatible command parameters."
-        if adapter.binary and isinstance(runtime.agent, CodexAgent):
-            from .cli_worker import worker_available
-            binary = adapter.binary
-            if not worker_available(config, binary):
-                return False, detail + " needs the " + binary + " worker and configured execution image.", "install", "worker_missing", {**route_fields, "probe": {"state": "unavailable"}}
+        if candidate["runtime_error"] == "worker_missing":
+            return False, detail + " needs the " + adapter.binary + " worker and configured execution image.", "install", "worker_missing", {**route_fields, "probe": {"state": "unavailable"}}
         probe = {"state": "unverified", "effort": route.get("effort", "default")}
         reason = "model_unverified"
         catalog_warning = ""
@@ -216,26 +224,40 @@ def inspect(runtime, project, config=None, workspace=None, required=4, run=None)
 
     task_proofs = runtime.store.setting("task-proof-current:" + project["id"], {})
     model_evidence = []
+    task = runtime.store.one("SELECT t.overrides FROM runs r JOIN tasks t ON t.id=r.task "
+                             "WHERE r.id=? AND r.project=?", (run, project["id"])) if run else None
+    overrides = decode_object(task["overrides"]) if task else {}
     for role in ["planning", "implementation", "review"]:
         route = config["models"][role]
-        primary = route_diagnostic(route, role)
-        fallback = route_diagnostic(route["fallback"], role) if route.get("fallback") else None
-        selected = primary if primary[0] or not fallback or not fallback[0] else fallback
-        ready = primary[0] or bool(fallback and fallback[0])
+        routes = [route] + ([route["fallback"]] if route.get("fallback") else [])
+        restrictions, bounds = route_constraints(runtime.store, project["id"], run, role, overrides)
+        candidates = [route_candidate(runtime.store, health_service, project["id"], config, providers, role, r, bounds,
+                                      agent=runtime.agent, runtime_cache=opencode_checks) for r in routes]
+        diagnostics = [route_diagnostic(r, role, c) for r, c in zip(routes, candidates)]
+        allowed, excluded, _ = admit_routes(role, candidates, **restrictions)
+        primary = diagnostics[0]
+        ready = bool(allowed)
+        use_fallback = ready and allowed[0] > 0
+        selected = diagnostics[allowed[0]] if ready else primary
         detail = selected[1]
-        if not primary[0] and fallback and fallback[0]:
-            detail = "Primary route unavailable (" + primary[1] + "); fallback is ready. " + fallback[1]
+        if use_fallback:
+            detail = "Primary route unavailable (" + primary[1] + "); fallback is ready. " + selected[1]
+        elif not ready and primary[0]:
+            detail = "Route requires operator intervention: " + excluded[0][2]
+        flags = {"fallback_allowed": 1 in allowed, "using_fallback": use_fallback,
+                 "fallback_reason": excluded[0][2] if use_fallback else None}
         proof = task_proofs.get(role) if isinstance(task_proofs, dict) else None
         task_verified = bool(proof and proof.get("provider") == selected[4]["provider"] and
                              proof.get("model") == selected[4]["model"] and
                              proof.get("effort") == selected[4]["effort"] and
                              proof.get("signature") == selected[4].get("signature"))
         items.append(item("model", ready, detail, selected[2],
-                          reason=selected[3], role=role, provider=selected[4]["provider"], model=selected[4]["model"],
+                          reason=selected[3] if ready or not primary[0] else excluded[0][2], **flags, role=role,
+                          provider=selected[4]["provider"], model=selected[4]["model"],
                           effort=selected[4]["effort"], probe=selected[4]["probe"], fallback=route.get("fallback"),
                           **{key: selected[4][key] for key in ("opencode_version", "compatibility", "write_status", "engine_capabilities")
                              if key in selected[4]}))
-        model_evidence.append({"role": role, "provider": selected[4]["provider"], "model": selected[4]["model"],
+        model_evidence.append({**flags, "role": role, "provider": selected[4]["provider"], "model": selected[4]["model"],
                                "effort": selected[4]["effort"], "configured": ready,
                                **{key: selected[4][key] for key in ("opencode_version", "compatibility", "write_status", "engine_capabilities")
                                   if key in selected[4]},

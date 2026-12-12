@@ -939,7 +939,7 @@ def related_task(backlog, finding):
     return None
 
 
-def related_work(store, project, task, limit=12, *, on_invalid_json=None):
+def related_work(store, project, task, limit=12, *, on_invalid_json=None, cutoff=None, historical_result=None):
     """Rank overlapping work; callers may report and skip malformed JSON fields."""
     from .context import terms
 
@@ -962,6 +962,8 @@ def related_work(store, project, task, limit=12, *, on_invalid_json=None):
             result = parse(row["result"], row["id"], "result")
             if not isinstance(result, dict):
                 result = {}
+            if historical_result and not historical_result(result):
+                continue
             anchors = _object_anchors(parse(row["evidence"], row["id"], "evidence"))
             other_paths = set(evidence_paths([item.get("path") for item in anchors]))
             other_paths.update(evidence_paths(result.get("files")))
@@ -978,10 +980,12 @@ def related_work(store, project, task, limit=12, *, on_invalid_json=None):
     # 流式遍历完整历史，仅保留最高分结果，并列时保持原顺序。
     with store.connect() as db:
         rows = db.execute("SELECT t.id,t.title,t.state,t.evidence,t.updated,"
-                          "(SELECT result FROM runs WHERE task=t.id ORDER BY started DESC,rowid DESC LIMIT 1) AS result "
+                          "(SELECT result FROM runs WHERE task=t.id AND (? IS NULL OR (started<=? AND ended<=?)) "
+                          "ORDER BY started DESC,rowid DESC LIMIT 1) AS result "
                           "FROM tasks t WHERE project=? AND id<>? AND source NOT LIKE 'system_%' "
+                          "AND (? IS NULL OR (created<=? AND updated<=?)) "
                           "AND state NOT IN ('rejected','obsolete','cancelled','superseded') ORDER BY updated DESC",
-                          (project, task["id"]))
+                          (cutoff, cutoff, cutoff, project, task["id"], cutoff, cutoff, cutoff))
         order = lambda item: (-item[0], -item[1], -item[2])
         selected = (sorted(ranked(rows), key=order)[:limit] if limit < 0 else
                     heapq.nsmallest(limit, ranked(rows), key=order))

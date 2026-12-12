@@ -6,6 +6,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from .adaptive_routing import observe_terminal
 from .config import fingerprint, merge
 from .delivery_approval import (APPROVAL_PREFIX, RUN_FIELDS, TASK_FIELDS, approval_version, authority,
                                 setting, verification_contract)
@@ -279,6 +280,7 @@ def _observe_takeover(store, run, outcome, policy, pr, now, sealed_target):
             return True
         if live["result"] != encoded or target != run["state"]:
             db.execute("UPDATE runs SET state=?,result=? WHERE id=?", (target, encoded, run["id"]))
+            observe_terminal(store, run["project"], run["id"], "rejected" if target == "pr_closed" else "takeover", db=db)
         db.execute("DELETE FROM settings WHERE key=?", ("merge-intent:" + run["id"],))
         if task_state or run["state"] == "superseded":
             # A prior automatic retry may already have queued the old task.
@@ -1619,6 +1621,8 @@ def _supersede_pr(store, run, outcome, task_state, now, feedback_keys=None):
                        (task_state, now, run["task"], run["task"], run["started"], run["started"], run["id"]))
             # 转为关闭流程：此前记录的自动合并意图随之作废，同事务内清理。
             db.execute("DELETE FROM settings WHERE key=?", ("merge-intent:" + run["id"],))
+            if feedback_keys:
+                observe_terminal(store, run["project"], run["id"], "rework", db=db)
             for key in feedback_keys or []:
                 db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)", ("handled:" + key, encode(now)))
     return bool(changed)
@@ -1758,8 +1762,10 @@ def _close_superseded_pr(store, run, outcome, repo, pr, cancelled, now, generati
                        "AND NOT EXISTS (SELECT 1 FROM runs WHERE task=? AND "
                        "(started>? OR (started=? AND id>?)))",
                        (now, run["task"], run["task"], run["started"], run["started"], run["id"]))
-            db.execute("UPDATE runs SET state=?,result=? WHERE id=? AND state='superseded'",
-                       (state, encode(outcome), run["id"]))
+            changed = db.execute("UPDATE runs SET state=?,result=? WHERE id=? AND state='superseded'",
+                                 (state, encode(outcome), run["id"])).rowcount
+            if changed and state == "merged":
+                observe_terminal(store, run["project"], run["id"], "merged", db=db)
         if previous not in ("merged", "merge_sha_pending"):
             store.event("delivery_merged_after_supersede",
                         "Superseded PR was already merged; merge evidence recorded",
@@ -2067,7 +2073,10 @@ def _recover_superseded_receipt(runtime, project, run, config, now):
                                (now, run['task'], run['task']))
             db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', ('delivery:' + run['id'], encode(
                 {'head': head, 'base': published_base, 'branch': base_branch, 'repository': repo})))
-        db.execute("UPDATE runs SET state=?,result=? WHERE id=? AND state='superseded'", (state, encode(outcome), run['id']))
+        changed = db.execute("UPDATE runs SET state=?,result=? WHERE id=? AND state='superseded'",
+                             (state, encode(outcome), run["id"])).rowcount
+        if changed and state == "merged":
+            observe_terminal(store, run["project"], run["id"], "merged", db=db)
 
 
 def schedule(runtime, now=None):
@@ -2435,6 +2444,8 @@ def tick(runtime, now=None, project_id=None, active_run=None):
                             from .delivery_generation import record_verified_merge
                             record_verified_merge(db, run, policy, pr)
                         db.execute("UPDATE runs SET state=?,result=? WHERE id=?", (target_state, encode(outcome), run["id"]))
+                        if target_state == "merged":
+                            observe_terminal(store, project["id"], run["id"], "merged", db=db)
                     run["state"] = target_state
                     if target_state == "unverified_merge":
                         _update_pr_task(store, run, "blocked", now)
@@ -2466,11 +2477,15 @@ def tick(runtime, now=None, project_id=None, active_run=None):
                                     if not isinstance(prior_feedback, dict):
                                         prior_feedback = {}
                                     result["feedback"] = {**prior_feedback, "state": "reverted"}
-                                    store.execute("UPDATE runs SET state='reverted',result=? WHERE id=?", (encode(result), original_id))
-                                    store.execute("UPDATE tasks SET state='reverted',updated=? WHERE id=?", (now, original["task"]))
+                                    with store.connect() as db:
+                                        db.execute("UPDATE runs SET state='reverted',result=? WHERE id=?", (encode(result), original_id))
+                                        db.execute("UPDATE tasks SET state='reverted',updated=? WHERE id=?", (now, original["task"]))
+                                        observe_terminal(store, project["id"], original_id, "reverted", db=db)
                 elif pr["state"] == "CLOSED":
                     outcome["delivery_status"] = "closed"
-                    store.execute("UPDATE runs SET state='pr_closed' WHERE id=?", (run["id"],))
+                    with store.connect() as db:
+                        db.execute("UPDATE runs SET state='pr_closed' WHERE id=?", (run["id"],))
+                        observe_terminal(store, project["id"], run["id"], "rejected", db=db)
                     _update_pr_task(store, run, "pr_closed", now)
                 else:
                     if feedback_keys and not inline_pending and not tracking_cancelled():
@@ -3241,6 +3256,11 @@ def feedback(runtime, project, run, outcome, config, now, cancel=None, shared=No
     if result["decision"] == "fail" and (previous.get("state") != "regressed" or previous.get("head") != head):
         outcome["feedback"]["investigation_pending"] = True
     _persist_result(runtime.store, run, outcome)
+    # A later mainline failure cannot be attributed to the delivered SHA.
+    merge_state = merge_record.get("state") if merge_record else state if head == merged_sha else None
+    if merge_state in ("verified", "regressed"):
+        observe_terminal(runtime.store, project["id"], run["id"],
+                         "verified" if merge_state == "verified" else "verification_failed")
     runtime.store.event("postmerge", "Post-merge verification: " + outcome["feedback"]["state"], project["id"], run["id"])
     if outcome["feedback"].get("investigation_pending"):
         investigate(runtime, project, run, outcome)

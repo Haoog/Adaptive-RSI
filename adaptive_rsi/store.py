@@ -1640,6 +1640,11 @@ class Store:
                 result["pipeline_passed"] = True
             db.execute("UPDATE runs SET state=?,result=?,ended=? WHERE id=?",
                        (state, encode(result or {}), now if terminal else None, run))
+            if terminal and state in ("failed", "rejected", "merged", "reverted", "pr_closed"):
+                from .adaptive_routing import observe_terminal
+                label = {"failed": "verification_failed", "pr_closed": "rejected"}.get(state, state)
+                if state != "failed" or result.get("decision") == "fail" or failure_monitor is not None:
+                    observe_terminal(self, row["project"], run, label, db=db)
             if terminal and state == "failed" and failure_monitor is not None:
                 db.execute("INSERT INTO failure_monitor_outbox(run,project,attributable,created) VALUES (?,?,?,?)",
                            (run, row["project"], int(failure_monitor), now))
@@ -1720,6 +1725,8 @@ class Store:
                         engine_for(provider.get("protocol", "codex")).unit,
                         prices.get("input"), prices.get("output"), prices.get("cache_read"),
                         prices.get("cache_write"), None))
+            from .adaptive_routing import bind_call
+            bind_call(db, project, run, role, route, call)
             db.execute("UPDATE runs SET calls=calls+1 WHERE id=?", (run,))
         return call
 
