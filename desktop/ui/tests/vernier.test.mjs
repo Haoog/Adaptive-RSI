@@ -223,3 +223,55 @@ test('learning mutations bind console identity, project, review digest and CSRF,
     ['/api/observatory/guardrails/promote',{...base,id:'g',tier:'enforce',replay_digest:'e'.repeat(64)}]
   ])
 })
+
+import { decisionFor, decisionNumbers, hasEvidence, latestRole } from '../build/tests/stages.js'
+import { readFileSync } from 'node:fs'
+
+test('policy branches preserve parent order and dim only retired, dominated and vetoed descendants', () => {
+  const states = ['stable','frontier','pending_evidence','retired','dominated','rejected']
+  const nodes = states.map((frontier_status,i) => ({id:'policy:'+i,kind:'pareto_policy',frontier_status,created:i}))
+  const edges = nodes.slice(1).map(n => ({kind:'policy_parent',source:nodes[0].id,target:n.id}))
+  const film = filmLayout({nodes,edges},{learning_candidates:[],project_knowledge:[],guardrail_assets:[]})
+  assert.deepEqual(film.nodes.map(n => n.retired),[false,false,false,true,true,true])
+  assert.deepEqual(film.links.map(l => l.retired),[false,false,true,true,true])
+  assert.ok(film.nodes.slice(1).every(n => n.x > film.nodes[0].x))
+  assert.deepEqual(evidenceChain(edges,nodes[3].id),new Set(['policy:3','policy:0']))
+  const votes = {win:0,loss:0,tie:0}
+  const ledgers = {shadow:{...votes,pending:0},evolution:{...votes,inconclusive:0},guardrails:{prevented:0}}
+  assert.equal(hasEvidence(ledgers),false)
+  ledgers.shadow.win++
+  assert.equal(hasEvidence(ledgers),true)
+  assert.equal(ledgers.evolution.win,0)
+  assert.equal(ledgers.guardrails.prevented,0)
+  for (const key of [...states,'realPairs','guardStops','shadowVotes']) {
+    assert.ok(languages.en[key] && languages.zh[key])
+  }
+})
+
+test('routing gauge shows the newest matching assignment separately from any suggestion', () => {
+  const decision = {role:'review',mode:'suggestion_only',selected_model:'preset',reason:'cheaper_suggestion',
+    quality_lower_bound:null,expected_cost_usd:null,suggestion:{model:'cheap',quality_lower_bound:.875,expected_cost_usd:0},
+    excluded:[{model:'bad',reason:'capability'}]}
+  const previous = {...decision,mode:'authorized',selected_model:'old'}
+  const summary = {routing_decisions:[{...decision,role:'analysis'},decision,previous]}
+  assert.equal(latestRole(summary),'analysis')
+  assert.equal(latestRole(undefined),'planning')
+  assert.equal(decisionFor(undefined,'review'),undefined)
+  assert.equal(decisionFor(summary,'planning'),undefined)
+  const row = decisionFor(summary,'review')
+  assert.equal(row.selected_model,'preset')
+  assert.deepEqual(decisionNumbers(row),{quality:null,cost:null})
+  assert.deepEqual(decisionNumbers(row.suggestion),{quality:'87.5%',cost:'$0.0000'})
+  assert.equal(decisionFor({routing_decisions:[previous]},'review').mode,'authorized')
+  for (const key of [row.mode,previous.mode,row.reason,row.excluded[0].reason,'expectedCost','qualityBound']) {
+    assert.ok(languages.en[key] && languages.zh[key])
+  }
+})
+
+test('last tape label stays on one line inside the right boundary', () => {
+  const template = readFileSync(new URL('../src/components/ExecutionTape.svelte',import.meta.url),'utf8')
+  const css = readFileSync(new URL('../src/styles/vernier.css',import.meta.url),'utf8')
+  assert.match(template,/class:end-tick=\{tick === 5\}/)
+  assert.match(css,/\.axis span\s*\{[^}]*white-space:\s*nowrap/)
+  assert.match(css,/\.axis \.end-tick\s*\{[^}]*translateX\(-100%\)[^}]*text-align:\s*right/)
+})

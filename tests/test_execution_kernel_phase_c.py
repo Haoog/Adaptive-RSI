@@ -50,7 +50,7 @@ class JournalTest(Case):
             old = Store(root)
             old.put_setting("unchanged", 12)
             old.close()
-        scripts = schema_migrations.scripts()
+        scripts = [(v, sql) for v, sql in schema_migrations.scripts() if v <= 17]
         self.assertEqual(scripts[-1][0], 17)
         broken = scripts[:-1] + [(17, scripts[-1][1] + b"BAD SQL;\n")]
         with patch.object(schema_migrations, "scripts", return_value=broken), self.assertRaises(sqlite3.Error):
@@ -61,18 +61,18 @@ class JournalTest(Case):
         db.close()
         current = Store(root)
         self.assertEqual(current.setting("unchanged"), 12)
-        self.assertEqual(current.schema_migrations()[-1]["checksum"], hashlib.sha256(scripts[-1][1]).hexdigest())
+        self.assertEqual(current.schema_migrations()[16]["checksum"], hashlib.sha256(scripts[-1][1]).hexdigest())
         current.execute("DELETE FROM schema_migrations WHERE version=17")
         current.close()
         current = Store(root)
-        self.assertEqual(len(current.schema_migrations()), 17)
+        self.assertEqual(len(current.schema_migrations()), 18)
         self.assertEqual(current.query("PRAGMA foreign_key_check"), [])
         current.close()
         with patch.object(schema_migrations, "SCRIPTS", previous), self.assertRaisesRegex(RuntimeError, "newer"):
             Store(root)
 
     def test_partial_migration_cannot_be_healed_as_complete(self):
-        self.store.execute("DELETE FROM schema_migrations WHERE version=17")
+        self.store.execute("DELETE FROM schema_migrations WHERE version>=17")
         self.store.execute("DROP TABLE session_entries")
         self.store.execute("CREATE TABLE session_entries(run TEXT, branch_id TEXT, created REAL)")
         self.store.close()

@@ -16,7 +16,7 @@ SCRIPTS = ((3, "003_seal_bootstrap.sql"), (4, "004_revision_snapshots.sql"),
            (11, "011_task_recovery.sql"), (12, "012_revision_requests.sql"),
            (13, "013_usage_components.sql"), (14, "014_maintenance_evidence.sql"),
            (15, "015_knowledge_and_learning.sql"), (16, "016_shadow_observatory.sql"),
-           (17, "017_execution_graph.sql"))
+           (17, "017_execution_graph.sql"), (18, "018_adaptive_evolution_phase_d.sql"))
 
 # _bootstrap() 的建表 DDL：executescript 会隐式提交，与后续补列/数据迁移事务分离，
 # 进程可能在两者之间中断。提取为常量供 Store 复用，也让回归测试能直接构造
@@ -170,6 +170,23 @@ EVIDENCE = {
                                  "resolved_by created resolved_at expires head binding",
              "session_entries": "id run role parent_id branch_id kind payload_ref token_estimate digest created",
              "worktree_leases": "id baseline path created expires cleanup_json",
+         }.items())),
+    18: ("adaptive evolution evidence, routing decisions and sleep cursor",
+         lambda db, tables, indexes:
+         {"trace_recent", "trace_cluster", "pareto_cohort", "pareto_stable",
+          "routing_recent", "routing_run", "routing_bucket", "routing_costs", "sleep_recent"} <= indexes and
+         db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='routing_immutable' "
+                    "AND tbl_name='routing_decisions'").fetchone() is not None and
+         all(set(columns.split()) <= set(_columns(db, table)) for table, columns in {
+             "trace_diagnoses": "id project run_id task_family earliest_divergence_stage failure_fingerprint "
+                                "hypothesis minimal_change_json simple_baseline_json counterexample_ref "
+                                "verification_plan status created",
+             "pareto_policies": "id project parent_id kind diff_json task_families_json compat_digest metrics_json "
+                                "frontier_status promotion_auth_json rollback_parent created updated",
+             "routing_decisions": "id project run_id role risk task_family selected_provider selected_model "
+                                  "assignment_probability quality_lower_bound expected_cost_usd excluded_json "
+                                  "reason locked_by mode created",
+             "sleep_consolidation_cursor": "project last_event_seq last_run_at status summary_json",
          }.items())),
 }
 
@@ -360,6 +377,8 @@ def apply(db):
                     statement = ""
             if statement.strip():
                 raise RuntimeError("Incomplete database migration statement")
+        if version == 18 and not _effect_visible(db, version, _tables(db), _indexes(db)):
+            raise RuntimeError("Incomplete adaptive evolution migration")
         if version == 17 and not _effect_visible(db, version, _tables(db), _indexes(db)):
             raise RuntimeError("Incomplete execution graph migration")
         try:

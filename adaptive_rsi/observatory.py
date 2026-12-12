@@ -11,6 +11,7 @@ from .gitops import git
 from .knowledge import _path
 from .learning import Guardrails, decide_candidate
 from .maintenance_evidence import full_sha
+from .pareto_archive import ledgers
 from .shadow import cohort_summary
 from .store import decode_evidence, decode_object
 from .task_value_report import report
@@ -129,6 +130,24 @@ def _inspector(runtime, project):
     return {"policies": policies, "fresh_holdout": fresh, "shadow": latest}
 
 
+def _routing_decisions(store, project):
+    rows = store.query("SELECT * FROM routing_decisions WHERE project=? ORDER BY created DESC,rowid DESC LIMIT 20",
+                       (project,))
+    for row in rows:
+        details = decode_object(row.pop("excluded_json"))
+        row.update(excluded=details.get("routes", []), suggestion=details.get("suggestion"),
+                   unknown_rate=details.get("unknown_rate"))
+    return rows
+
+
+def _sleep_brief(store, project):
+    row = store.one("SELECT last_event_seq,last_run_at,status,summary_json FROM sleep_consolidation_cursor "
+                    "WHERE project=?", (project,))
+    if row:
+        row["summary"] = decode_object(row.pop("summary_json"))
+    return row
+
+
 def summary(runtime, project):
     now = time.time()
     store, identifier = runtime.store, project["id"]
@@ -143,6 +162,8 @@ def summary(runtime, project):
             "learning": _weekly(store, identifier, now - WEEK, now),
             "maintenance": windows[-1]["maintenance"],
             "trend": [{k: w[k] for k in ("start", "end", "maintenance")} for w in windows],
+            "routing_decisions": _routing_decisions(store, identifier),
+            "sleep_consolidation": _sleep_brief(store, identifier),
             "cross_model_assets": assets, "inspector": _inspector(runtime, identifier)}
 
 
@@ -228,7 +249,24 @@ def lineage(store, project):
             if item in nodes and STATES.index(nodes[item]["state"]) < STATES.index(state):
                 nodes[item]["state"] = state
     counts = Counter(n["state"] for n in nodes.values() if n["kind"] in ("knowledge", "learning_candidate", "guardrail"))
-    return {"nodes": list(nodes.values()), "edges": edges, "summary": {k: counts[k] for k in STATES}}
+    policies = store.query("SELECT id,parent_id,kind,frontier_status,rollback_parent,created,updated,metrics_json "
+                           "FROM pareto_policies WHERE project=? ORDER BY created,id", (project,))
+    for row in policies:
+        metrics = decode_object(row.pop("metrics_json"))
+        row["metrics"] = {k: metrics.get(k) for k in ("quality", "cost", "latency", "quietness", "samples",
+                          "price_coverage", "tokens", "latency_p50", "inconclusive_rate", "delayed_regressions")}
+        node("policy:" + row["id"], "pareto_policy", "recorded", title=row["kind"] + " · " + row["id"],
+             frontier_status=row["frontier_status"], created=row["created"], evidence=row["metrics"])
+    for row in policies:
+        if row["parent_id"]:
+            link("policy:" + row["parent_id"], "policy:" + row["id"], "policy_parent")
+    diagnoses = store.query("SELECT id,run_id,task_family,earliest_divergence_stage,failure_fingerprint,hypothesis,"
+                            "simple_baseline_json,verification_plan,status,created FROM trace_diagnoses "
+                            "WHERE project=? ORDER BY created DESC,rowid DESC LIMIT 20", (project,))
+    for row in diagnoses:
+        row["simple_baseline"] = decode_object(row.pop("simple_baseline_json"))
+    return {"nodes": list(nodes.values()), "edges": edges, "summary": {k: counts[k] for k in STATES},
+            "pareto_policies": policies, "trace_diagnoses": diagnoses, "ledgers": ledgers(store, project)}
 
 
 def repo_map(store, project):

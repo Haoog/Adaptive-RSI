@@ -315,6 +315,9 @@ def _install_notifications(db):
             valid = f"EXISTS(SELECT 1 FROM projects WHERE id={target})"
             if run != "NULL":
                 valid += f" AND ({run} IS NULL OR EXISTS(SELECT 1 FROM runs WHERE id={run} AND project={target}))"
+            if table == "project_knowledge" and operation == "UPDATE":
+                # A cursor-only sweep must not create work for its own next pass.
+                valid += " AND NEW.consolidated IS OLD.consolidated"
             if table == "calls":
                 valid = f"({valid}) OR (NEW.project='model-center' AND NEW.run LIKE 'model-test-%')"
             db.execute(f"""CREATE TEMP TRIGGER {name} AFTER {operation} ON main.{table} WHEN {valid}

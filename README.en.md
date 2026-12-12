@@ -187,6 +187,12 @@ Choose a fresh output directory each time. Simulated reports validate the workfl
 
 D₀/B stays offline in either mode. Supply a host check `kind`, `variants_unseen=true`, `regression` and `variants`. Both sets require nonempty `mistakes`, `correct` and `exceptions` arrays. Each observation includes the shared `patch`, boolean `b_blocked` and fields for its check. The data owner must verify that variants were unused during rule authoring. The script checks for overlapping patches and observations.
 
+### Policy evidence in Vernier
+
+Lineage film shows policy parents and ε-Pareto status. Dashed gray lines mark retired, dominated or rejected branches. Text preferences, paired real-task outcomes and human-confirmed guardrail stops have separate ledgers. Trace diagnoses include the earliest divergence, a simple rule and a verification plan. Idle maintenance processes new events and reports new drafts, diagnoses and disputes.
+
+Routing gauge shows recent assignments by role, suggestions, quality lower bounds, expected total costs and route exclusions. Presets remain in effect by default. Automatic routing requires independent human authorization. Missing prices remain unknown. Authenticated clients can read `pareto_policies`, `trace_diagnoses` and `ledgers` from `lineage`, and `routing_decisions` and `sleep_consolidation` from `summary`. See [Reliability](RELIABILITY.en.md#policy-archive-and-idle-consolidation).
+
 ## Development
 
 Start local changes with affected modules and browser scenarios; see the [layered validation commands](CONTRIBUTING.en.md#local-development). Run the full checks when a batch is ready:

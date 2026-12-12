@@ -187,6 +187,12 @@ python3 scripts/evaluate_learning.py --experiment d0-vs-b --mode simulated --out
 
 D₀/B 在两种模式下均离线运行。清单包含宿主检查 `kind`、`variants_unseen=true`、`regression` 与 `variants`。两组分别提供非空的 `mistakes`、`correct`、`exceptions` 数组。每个观测包含共享的 `patch`、布尔值 `b_blocked` 和该检查所需字段。数据提供者须确认新变体未参与规则编写。脚本检查两组间的重复补丁和观测。
 
+### 刻度中的策略证据
+
+「谱系底片」显示策略的父子关系和 ε-Pareto 状态。灰色虚线标出退役、被支配或被否决的分支。影子文本偏好、真实任务配对结果、人工核实的护栏拦截分别记账。轨迹诊断会给出最早分叉、简单规则对照和验证计划。项目空闲时按事件增量整合，简报列出新增草稿、诊断和争议。
+
+「路由仪表」按角色展示最近分配、建议路线、质量下界、预计全链费用和排除原因。默认保留预设。自动路由需要独立人工授权，缺价显示未知。登录后可从 `lineage` 读取 `pareto_policies`、`trace_diagnoses` 和 `ledgers`，从 `summary` 读取 `routing_decisions` 和 `sleep_consolidation`。详见[可靠性说明](RELIABILITY.md#策略档案与空闲整合)。
+
 ## 开发与验证
 
 日常修改先运行受影响模块和浏览器场景，见[分层验证命令](CONTRIBUTING.md#本地开发)。一批改动完成后运行完整检查：

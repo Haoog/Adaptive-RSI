@@ -82,7 +82,7 @@
     <div class="axis">
       {#if run}
         {#each [0,1,2,3,4,5] as tick}
-          <span style:left={tick * 20 + '%'}>{Number((tick * span / 5).toFixed(3))}</span>
+          <span class:end-tick={tick === 5} style:left={tick * 20 + '%'}>{Number((tick * span / 5).toFixed(3))}</span>
         {/each}
       {/if}
     </div>

@@ -960,7 +960,8 @@ class Handler(BaseHTTPRequestHandler):
             elif parsed.path in ("/api/observatory/summary", "/api/observatory/lineage",
                                  "/api/observatory/repo-map", "/api/observatory/learning"):
                 from .observatory import read
-                params = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+                # The lineage and decision ledgers share one authenticated project snapshot.
+                params = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True, max_num_fields=1)
                 self.respond(read(runtime, parsed.path.rsplit("/", 1)[1], params))
             elif parsed.path == "/api/usage":
                 from .usage_report import report

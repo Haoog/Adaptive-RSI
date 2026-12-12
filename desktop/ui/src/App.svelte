@@ -278,7 +278,7 @@
                 {:else}<small>{t.noRun}</small>{/each}
               </div>
             {:else if stage === 'lineage'}
-              <LineageFilm {t} {project} {revision} initial={node} onChange={requestRefresh}/>
+              <LineageFilm {t} {project} {revision} brief={summary?.sleep_consolidation} initial={node} onChange={requestRefresh}/>
             {:else if stage === 'repo'}
               <RepoSection {t} {project} {revision}/>
             {:else}

@@ -185,20 +185,28 @@ def extract_rework(store, project, versions, *, branch, reviews=(), retries=(), 
         return _draft(db, project["id"], branch, sha, paths, category, rule, reason, gap, evidence)
 
 
-def learn_recent(store, project, max_items=12):
+def learn_recent(store, project, max_items=12, *, run_ids=None, checkpoint=None):
     """Maintenance performs bounded, offline extraction without touching delivery or the review cursor."""
     from .delivery import pr_feedback_context
 
     if type(max_items) is not int or not 1 <= max_items <= 64:
         raise ValueError("Invalid learning batch")
-    rows = store.query("SELECT id,task,result FROM (SELECT id,task,state,result FROM runs WHERE project=? "
+    scope, ids = "", ()
+    if run_ids is not None:
+        ids = tuple(run_ids)
+        if not ids or len(ids) > max_items:
+            raise ValueError("Choose a bounded set of runs")
+        scope = "AND id IN (" + ",".join("?" for _ in ids) + ") "
+    rows = store.query("SELECT id,task,result FROM (SELECT id,task,state,result FROM runs WHERE project=? " + scope +
                        "ORDER BY started DESC LIMIT ?) WHERE state IN ('pr_open','unverified_merge','merged','superseded') "
                        "AND length(CAST(result AS BLOB))<=1048576 AND CASE WHEN json_valid(result) THEN "
                        "json_extract(result,'$.human_takeover')=1 OR "
                        "json_extract(result,'$.pr_versions.agent_revised_sha') IS NOT NULL END LIMIT ?",
-                       (project["id"], max_items * 8, max_items))
+                       (project["id"], *ids, max_items * 8, max_items))
     drafts = []
     for row in rows:
+        if checkpoint:
+            checkpoint()
         result = decode_object(row["result"])
         versions = result.get("pr_versions")
         if not isinstance(versions, dict):

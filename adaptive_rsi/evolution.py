@@ -442,6 +442,20 @@ class Evolution:
         self.store = runtime.store
         self._plan_keys = {}
 
+    def archive_policy(self, project, identifier, kind, diff, families, assignments, *,
+                       parent=None, epsilon=0.01, simple_baseline=None):
+        """Host-supplied frozen assignments are separate from the legacy candidate promotion path."""
+        from .pareto_archive import PolicyVersion, archive_policy, policy_metrics
+        from .trace_reflection import prefer_simpler_candidate
+        metrics = policy_metrics(assignments)
+        if kind == "reflection" and simple_baseline:
+            simple = policy_metrics(simple_baseline["assignments"])
+            if prefer_simpler_candidate(simple, metrics):
+                diff, metrics = {"rule": simple_baseline["rule"]}, simple
+        policy = PolicyVersion(identifier, project, kind, diff, tuple(families),
+                               compatibility(self.runtime.config(project)), metrics, parent)
+        return archive_policy(self.store, policy, epsilon=epsilon)
+
     def shadow_compare(self, project, task_id, role, transport, **options):
         """Observational comparison, separate from holdout exposure and promotion."""
         from .pipeline import shadow_compare

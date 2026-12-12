@@ -2,13 +2,16 @@
   import { api } from '../lib/api'
   import { errorText, type Words } from '../lib/i18n'
   import { choices, roles, type Discovery, type Project, type Route } from '../lib/models'
-  import { locked, metrics, roleKeys, type Role, type Center, type Summary, type Usage } from '../lib/stages'
+  import { decisionFor, decisionNumbers, latestRole, locked, metrics, roleKeys, type Role, type Center, type Summary, type Usage } from '../lib/stages'
   let {t, project, discovery, revision, summary, switchTo}: {t: Words, project: Project,
     discovery: Discovery, revision: number, summary?: Summary,
     switchTo: (role: Role, provider: string, model: string) => void} = $props()
-  let center = $state<Center>(), usage = $state<Usage>(), selected = $state<Role>('planning')
+  let center = $state<Center>(), usage = $state<Usage>(), picked = $state<Role>()
+  let selected = $derived(picked ?? latestRole(summary))
   let problem = $state(''), retry = $state(0)
   let route = $derived(project.config.models[selected])
+  let decision = $derived(decisionFor(summary,selected))
+  const reasonText = (key: string) => Object.hasOwn(t,key) ? t[key as keyof Words] : key
   let stats = $derived(usage && metrics(usage.summary))
   let sources = $derived(choices(discovery,project.config))
   let other = $derived(sources.flatMap(source => {
@@ -46,7 +49,7 @@
     {#each roleKeys as key,i}
       {@const row = project.config.models[key]}
       {@const active = summary?.track.current_stage === key}
-      <button class:active aria-pressed={selected === key} onclick={() => selected = key}>
+      <button class:active aria-pressed={selected === key} onclick={() => picked = key}>
         <b>{t[roles[i]]}</b>
         <span><code>{row.model}</code><small>{row.provider} · {row.effort}</small></span>
         <span class="trace" class:bend={!!row.fallback}><i></i></span>
@@ -56,6 +59,33 @@
       </button>
     {/each}
   </div>
+  {#if decision}
+    {@const values = decisionNumbers(decision)}
+    <div class="route-decision">
+      <div class="heading"><h3>{t.routeDecision} · {t[roles[roleKeys.indexOf(selected)]]}</h3>
+        <span class="tag" class:verified={decision.mode === 'authorized'}>{t[decision.mode]}</span></div>
+      {#if decision.selected_model}<code>{decision.selected_provider} / {decision.selected_model}</code>{/if}
+      <p>{reasonText(decision.reason)}</p>
+      <div class="decision-metrics">
+        <span>{t.qualityBound} <b>{values.quality ?? t.notMeasured}</b></span>
+        <span>{t.expectedCost} <b>{values.cost ?? t.unknown}</b></span>
+        <span>{t.assignment} <b>{(100*decision.assignment_probability).toFixed(0)}%</b></span>
+        <span>{t.unknownRate} <b>{decision.unknown_rate == null ? t.notMeasured : (decision.unknown_rate*100).toFixed(1)+'%'}</b></span>
+      </div>
+      {#if decision.suggestion}
+        {@const suggested = decisionNumbers(decision.suggestion)}
+        <p>{t.recommendedRoute}　<code>{decision.suggestion.provider} / {decision.suggestion.model}</code>
+          · {t.qualityBound} {suggested.quality ?? t.notMeasured} · {suggested.cost ?? t.unknown}</p>
+      {/if}
+      {#if decision.excluded.length}
+        <details><summary>{t.excluded} · {decision.excluded.length}</summary>
+          {#each decision.excluded as item}
+            <p><code>{item.provider} / {item.model}</code> · {reasonText(item.reason)}</p>
+          {/each}
+        </details>
+      {/if}
+    </div>
+  {/if}
   {#if stats && usage}
     <div class="heading"><h3>{t.week} · {project.name}</h3><small>{t.missingUsage}　{usage.summary.unknown_calls} / {stats.calls}</small></div>
     <div class="meters">

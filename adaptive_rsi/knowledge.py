@@ -489,7 +489,56 @@ class Knowledge:
                 db.execute("UPDATE project_knowledge SET hit_count=hit_count+1,last_verified_at=? WHERE id=?",
                            (time.time(), item["id"]))
 
-    def consolidate(self, project, max_items=32):
+    def refresh_main(self, project, head, checkpoint, interrupted):
+        """Recheck against local Git objects, even if HEAD is dirty or on a topic branch."""
+        import os
+        import tempfile
+        from .process import run_process
+
+        for row in self.store.query("SELECT * FROM project_knowledge WHERE project=? AND branch='main' "
+                                    "AND status='confirmed'", (project["id"],)):
+            checkpoint()
+            repo = project["path"]
+            sha = decode_object(row["provenance_json"]).get("commit_sha")
+            scope, validity = json.loads(row["scope_json"]), json.loads(row["validity_json"])
+            paths = set(scope["paths"]) | {p["path"] for p in validity["predicates"]}
+            paths.update(validity.get("blobs", {}))
+            try:
+                if sha and sha != head:
+                    if not full_sha(sha):
+                        raise ValueError("Invalid knowledge ancestor")
+                    git(repo, "--no-replace-objects", "merge-base", "--is-ancestor", sha, head, local_only=True)
+                # Materialize only bounded regular blobs. Never check out hooks, filters or symlinks.
+                with tempfile.TemporaryDirectory(dir=self.store.root) as root:
+                    blobs = commit_validity(repo, head, sorted(paths))["blobs"] if paths else {}
+                    for path, oid in blobs.items():
+                        checkpoint()
+                        if oid is None:
+                            continue
+                        if oid == "unverified":
+                            raise ValueError("Not a regular blob")
+                        result = run_process(["git", "--no-replace-objects", "-C", repo, "cat-file", "blob", oid],
+                                             env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
+                                             timeout=5, output_mb=1, cancel=interrupted)
+                        if result["exit_code"] or result["error"]:
+                            raise ValueError("Unavailable blob")
+                        target = _target(root, path)
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_text(result["stdout"], encoding="utf-8")
+                    status = _validate(root, scope, validity)
+            except Cancelled:
+                raise
+            except UNREADABLE:
+                status = "unverified"
+            checkpoint()
+            if status != "verified":
+                with self.store.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if db.execute("SELECT 1 FROM project_knowledge WHERE id=? AND status='confirmed' AND updated=?",
+                                  (row["id"], row["updated"])).fetchone():
+                        _retire(db, row, "needs_reverify", "invalidated", {"main": status}, head)
+
+    def consolidate(self, project, max_items=32, *, checkpoint=None):
         """Rotate through the oldest unprocessed rows. Keep the full history of compressed entries."""
         if type(max_items) is not int or not 1 <= max_items <= 256:
             raise ValueError("Choose a batch size between 1 and 256")
@@ -500,6 +549,8 @@ class Knowledge:
             rows = db.execute("SELECT * FROM project_knowledge WHERE project=? AND status='confirmed' "
                               "ORDER BY consolidated,id LIMIT ?", (project, max_items)).fetchall()
             for row in rows:
+                if checkpoint:
+                    checkpoint()
                 if not db.execute("UPDATE project_knowledge SET consolidated=? WHERE id=? AND status='confirmed'",
                                   (now, row["id"])).rowcount:
                     continue

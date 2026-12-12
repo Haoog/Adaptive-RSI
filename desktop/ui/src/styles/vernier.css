@@ -168,7 +168,9 @@ dialog input, dialog select { margin-top: 4px; color: var(--text) }
 .chart { position: relative; margin: 32px 16px 18px 0; padding-top: 38px }
 .axis, .head-track { position: absolute; left: var(--label); right: 0; top: 0; height: 38px }
 .axis { font-size: 11px; color: var(--muted); background: repeating-linear-gradient(90deg,var(--edge) 0 1px,transparent 1px 2%) left bottom /100% 7px no-repeat }
-.axis span { position: absolute; transform: translateX(-50%) }
+.axis span { position: absolute; white-space: nowrap; overflow-wrap: normal; transform: translateX(-50%) }
+.axis .end-tick { transform: translateX(-100%); text-align: right; padding-right: 2px }
+.axis .end-tick::after { margin-right: -2px }
 .axis span::after { content: ""; display: block; height: 13px; width: 1px; margin: 8px auto; background: currentColor }
 .track { display: flex; height: clamp(48px, 8vh, 76px); border-top: 1px solid var(--edge) }
 .track-name { display: flex; gap: 10px; align-items: center; flex: 0 0 var(--label); font-size: 13px }
@@ -317,6 +319,17 @@ textarea { font: inherit; font-size: 13px; display: block; width: 100%; color: v
   background: radial-gradient(var(--edge) .7px, transparent 1px) 0 0/16px 16px, var(--sunken) }
 .film-grid { position: relative; margin: 14px auto }
 .film-grid path { fill: none; stroke: var(--muted); stroke-width: 1.3 }
+.film-grid path.retired { stroke: var(--muted); stroke-dasharray: 4 4; opacity: .55 }
+.film-grid .vertex.retired { color: var(--muted) }
+.vertex .policy-badge { padding: 3px 6px; border: 1px solid var(--edge); border-radius: 4px; white-space: nowrap }
+.ledgers { display: grid; grid-template-columns: repeat(auto-fit,minmax(170px,1fr)); gap: 1px; background: var(--edge); margin-top: 14px }
+.ledgers > div, .route-decision { padding: 12px; background: var(--sunken) }
+.ledgers b { display: block; margin-block: 4px; font: 18px var(--mono) }
+.route-decision { margin-block: 12px; overflow-wrap: anywhere; border-inline-start: 2px solid var(--ice) }
+.decision-metrics { display: flex; flex-wrap: wrap; gap: 8px 18px; color: var(--muted); font-size: 13px }
+.decision-metrics b { font: 13px var(--mono); color: var(--text) }
+.instrument details { margin-top: 10px; overflow-wrap: anywhere }
+.instrument summary { cursor: pointer; color: var(--verified) }
 .film-grid .lit { stroke: var(--orange); stroke-width: 2 }
 .dim { opacity: .16 }
 .vertex, .vertex:hover:not(:disabled) { position: absolute; display: grid; justify-items: center; width: 154px; padding: 0; border: none;

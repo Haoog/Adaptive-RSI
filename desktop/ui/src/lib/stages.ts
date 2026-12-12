@@ -9,15 +9,45 @@ export type Priority = {
   id: string, title: string, task?: string,
   kind: 'awaiting_approval' | 'policy_ready' | 'human_takeover' | 'blocked' | 'needs_reverify' | 'pending_learning'
 }
+type RouteScore = {provider: string, model: string, quality_lower_bound: number | null, expected_cost_usd: number | null}
+export type Decision = {
+  role: string, selected_provider: string | null, selected_model: string | null, reason: string,
+  mode: 'suggestion_only'|'authorized', assignment_probability: number, unknown_rate: number | null,
+  quality_lower_bound: number | null, expected_cost_usd: number | null, suggestion?: RouteScore,
+  excluded: {provider:string, model:string, reason:string}[]
+}
+type SleepBrief = {last_run_at: number, summary: {new_evidence?: {drafts: number, diagnoses: number}, disputes: number}}
 export type Summary = { project: string, priorities: Priority[], priority_counts?: Record<Priority['kind'], number>, track: { current_stage?: string, run?: { id: string } },
+  routing_decisions?: Decision[], sleep_consolidation?: SleepBrief,
   cross_model_assets?: { knowledge: number, guardrails: number } }
 export const marks = ['recorded', 'confirmed', 'used', 'proven'] as const
+type PolicyStatus = 'frontier'|'pending_evidence'|'stable'|'dominated'|'rejected'|'retired'
+type Votes = {win:number, loss:number, tie:number}
+type Ledgers = {shadow: Votes & {pending:number}, evolution: Votes & {inconclusive:number}, guardrails:{prevented:number}}
+export function hasEvidence(ledgers: Ledgers) {
+  return Object.values(ledgers).some(section => Object.values(section).some(value => value > 0))
+}
 export type Vertex = {
+  frontier_status?: PolicyStatus,
   id: string, kind: string, state: typeof marks[number], created?: number, name?: string, title?: string,
   rule?: string, task_id?: string, run_id?: string, commit_sha?: string, evidence?: Record<string, unknown>
 }
 export type Edge = {source: string, target: string, kind: string}
-export type Graph = {nodes: Vertex[], edges: Edge[], summary: Record<Vertex['state'], number>}
+export type Graph = {nodes: Vertex[], edges: Edge[], summary: Record<Vertex['state'], number>,
+  ledgers?: Ledgers, trace_diagnoses?: {id:string, earliest_divergence_stage:string, status:'proposed'|'pending_investigation',
+    hypothesis:string, simple_baseline:{rule:string}, verification_plan:string}[]}
+export function latestRole(summary?: Summary): Role {
+  return summary?.routing_decisions?.find(row => roleKeys.includes(row.role as Role))?.role as Role || 'planning'
+}
+export function decisionFor(summary: Summary | undefined, role: Role) {
+  return summary?.routing_decisions?.find(row => row.role === role)
+}
+export function decisionNumbers(row: Decision | RouteScore) {
+  return {
+    quality: row.quality_lower_bound == null ? null : (row.quality_lower_bound * 100).toFixed(1) + '%',
+    cost: row.expected_cost_usd == null ? null : '$' + row.expected_cost_usd.toFixed(4)
+  }
+}
 export type Edits = {rule: string, reason: string, validation_gap: string}
 type RecordBase = { id: string, created: number, status: string }
 export type Draft = RecordBase & Edits & {branch: string, commit_sha: string, paths: string[] | null}
@@ -74,14 +104,15 @@ export function filmLayout(graph: Graph, learning: Learning) {
     .map(n => {
       const col = columns.get(n.id) ?? 0, row = rows.get(col) ?? 0
       rows.set(col, row + 1)
-      return { ...n, x: 90 + col * 176, y: 42 + row * 94 }
+      const retired = ['retired','dominated','rejected'].includes(n.frontier_status || '')
+      return { ...n, retired, x: 90 + col * 176, y: 42 + row * 94 }
     })
   const points = new Map(nodes.map(n => [n.id, n]))
   const links = graph.edges.flatMap(edge => {
     const a = points.get(edge.source), b = points.get(edge.target)
     if (!a || !b) return []
     const mid = (a.x + b.x) / 2
-    return [{ ...edge, path: `M${a.x},${a.y} C${mid},${a.y} ${mid},${b.y} ${b.x},${b.y}` }]
+    return [{ ...edge, retired: b.retired, path: `M${a.x},${a.y} C${mid},${a.y} ${mid},${b.y} ${b.x},${b.y}` }]
   })
   return {nodes, links, width: nodes.reduce((w,n) => Math.max(w,n.x + 90), 0),
     height: nodes.reduce((h,n) => Math.max(h,n.y + 56), 0)}

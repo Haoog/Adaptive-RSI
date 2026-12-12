@@ -1,10 +1,10 @@
 <script lang="ts">
   import { api } from '../lib/api'
   import { errorText, type Words } from '../lib/i18n'
-  import { decide, evidenceChain, filmLayout, marks, promote, revoke,
-    type Graph, type Learning, type Edits, type Vertex } from '../lib/stages'
-  let { t, project, revision, initial, onChange }: {t: Words, project: string, revision: number,
-    initial: string, onChange: () => void} = $props()
+  import { decide, evidenceChain, filmLayout, hasEvidence, marks, promote, revoke,
+    type Graph, type Summary, type Learning, type Edits, type Vertex } from '../lib/stages'
+  let { t, project, revision, initial, onChange, brief }: {t: Words, project: string, revision: number,
+    initial: string, brief?: Summary['sleep_consolidation'], onChange: () => void} = $props()
   let data = $state<{graph:Graph, learning:Learning}>()
   let selected = $state(''), loadError = $state(''), problem = $state(''), saved = $state(false)
   let editing = $state(false), busy = $state(false), reason = $state(''), retry = $state(0)
@@ -58,23 +58,51 @@
     <div class="mark-key">
       {#each marks as mark}<span><i class={mark}></i>{t[mark]} <b>{data.graph.summary[mark]}</b></span>{/each}
     </div>
+    {@const ledgers = data.graph.ledgers}
+    {#if ledgers && hasEvidence(ledgers)}
+      <div class="ledgers">
+        {#each [ledgers.shadow, ledgers.evolution] as votes,i}
+          <div><small>{i ? t.realPairs : t.shadowVotes}</small>
+            <b>{votes.win} / {votes.loss} / {votes.tie}</b>
+            <small>{t.voteKey} · {i ? t.unresolved : t.pendingVotes} {i ? ledgers.evolution.inconclusive : ledgers.shadow.pending}</small>
+          </div>
+        {/each}
+        <div><small>{t.guardStops}</small><b>{ledgers.guardrails.prevented}</b></div>
+      </div>
+    {/if}
+    {#if brief?.summary.new_evidence}
+      <p>{t.sleepBrief} · {new Date(brief.last_run_at * 1000).toLocaleDateString()}　
+        {t.newDrafts} {brief.summary.new_evidence.drafts} · {t.diagnoses} {brief.summary.new_evidence.diagnoses} · {t.disputes} {brief.summary.disputes}</p>
+    {/if}
+    {#if data.graph.trace_diagnoses?.length}
+      <details>
+        <summary>{t.diagnoses} · {data.graph.trace_diagnoses.length}</summary>
+        {#each data.graph.trace_diagnoses as trace (trace.id)}
+          <p><b>{t[trace.status]} · {trace.earliest_divergence_stage}</b>　{trace.hypothesis}</p>
+          <small>{t.rule} · {trace.simple_baseline.rule}</small>
+          <small>{trace.verification_plan}</small>
+        {/each}
+      </details>
+    {/if}
     <div class="film-window">
       {#if layout.nodes.length}
         <div class="film-grid" style:width={layout.width+'px'} style:height={layout.height+'px'}>
           <svg aria-hidden="true" width={layout.width} height={layout.height}>
             {#each layout.links as link}
-              <path class:dim={selected && !(chain.has(link.source) && chain.has(link.target))}
+              <path class:retired={link.retired} class:dim={selected && !(chain.has(link.source) && chain.has(link.target))}
                 class:lit={selected && chain.has(link.source) && chain.has(link.target)} d={link.path}/>
             {/each}
           </svg>
           {#each layout.nodes as n (n.id)}
-            <button class="vertex" class:dim={selected && !chain.has(n.id)} aria-pressed={n.id === selected}
+            <button class="vertex" class:retired={n.retired} class:dim={selected && !chain.has(n.id)} aria-pressed={n.id === selected}
               style:left={n.x+'px'} style:top={n.y+'px'} title={caption(n) + ' · ' + n.kind}
               onclick={() => select(n.id === selected ? '' : n.id)}>
               <i class={n.state}></i>
               {#if n.state === 'proven'}<strong>{t.proof}</strong>{/if}
               <b>{caption(n)}</b>
-              <small>{n.created ? new Date(n.created*1000).toISOString().slice(0,10) : n.kind}</small>
+              {#if n.frontier_status}
+                <small class="policy-badge" class:verified={n.frontier_status === 'frontier'}>ε-Pareto · {t[n.frontier_status]}</small>
+              {:else}<small>{n.created ? new Date(n.created*1000).toISOString().slice(0,10) : n.kind}</small>{/if}
             </button>
           {/each}
         </div>
@@ -89,6 +117,7 @@
     <div class="heading"><h2>{t.evidence}</h2><button class="quiet" aria-label={t.close} disabled={busy} onclick={() => select('')}>×</button></div>
     <small>{t[vertex.state]} · {vertex.kind}</small>
     <h3>{caption(vertex)}</h3>
+    {#if vertex.frontier_status}<p>{t.policyStatus} · {t[vertex.frontier_status]}</p>{/if}
     <code>{selected}</code>
     {#if vertex.commit_sha}<p>{t.source} · {vertex.commit_sha}</p>{/if}
     {#if vertex.run_id}<p>{t.run} · {vertex.run_id}</p>{/if}

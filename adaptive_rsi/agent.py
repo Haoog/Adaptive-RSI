@@ -402,6 +402,9 @@ class CodexAgent:
         if role in ("implementation", "implementer") and hasattr(self.store, "connect"):
             from .graph_engine import ExecutionGraph
             ExecutionGraph(self.store, run, project).ensure_writable()
+        if hasattr(self.store, "catalog_entry"):
+            from .adaptive_routing import before_invoke
+            routes = before_invoke(self.store, health, project, run, role, prompt, config, providers, routes)
         workspace_before = (workspace_signature(workspace, config["limits"]["max_output_mb"] * 1024 * 1024)
                             if role in ("implementation", "implementer") and len(routes) > 1 else None)
         primary_failure = None
@@ -434,6 +437,20 @@ class CodexAgent:
                     unavailable = True
                 can_fallback = (index + 1 < len(routes) and unavailable and
                                 getattr(exc, "fallback_allowed", True))
+                unknown_request = (can_fallback and code in ("timeout", "connection") and not getattr(exc, "local_admission", False)
+                                   and getattr(exc, "request_outcome", None) is None and hasattr(self.store, "one")
+                                   and self.store.one("SELECT 1 FROM calls WHERE project=? AND run=? AND role=? "
+                                                      "AND provider=? AND remote_attempt=1 AND state='failed' "
+                                                      "AND usage_known=0", (project, run, role, provider_id)))
+                if can_fallback and (unknown_request or getattr(exc, "request_outcome", None) == "unknown" or
+                                     getattr(exc, "possibly_billed", False) or getattr(exc, "retry_may_duplicate", False)
+                                     or getattr(exc, "settlement_unknown", False) or getattr(exc, "workspace_written", False)):
+                    # Preserve local cooldown diagnostics without reserving or sending a second call.
+                    backup = routes[index + 1].get("provider", "openai")
+                    state = health.status(config, backup, project)
+                    if state.get("retry_at", 0) > time.time():
+                        exc.fallback_admission = "rate_limit"
+                    raise
                 if can_fallback and workspace_before is not None and \
                         workspace_signature(workspace, config["limits"]["max_output_mb"] * 1024 * 1024) != workspace_before:
                     raise ModelFailure("Primary implementation failed after changing the workspace; fallback refused to prevent mixing partial edits",
