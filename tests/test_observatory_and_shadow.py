@@ -369,7 +369,9 @@ class ObservatoryTest(Project):
         mistake = {"decisions": ["error", "pass"], "state": "complete", "commit_sha": self.sha}
         replay = learning.Guardrails(self.store).replay(self.project, asset, [mistake],
                 [dict(mistake, state="insufficient_evidence")], [dict(mistake, decisions=["pass", "pass"])])
-        self.request("guardrails/promote", self.payload(asset, tier="enforce", replay_digest=replay["digest"]), status=400)
+        denial = self.request("guardrails/promote", self.payload(asset, tier="enforce",
+                                                                replay_digest=replay["digest"]), status=400)
+        self.assertEqual(denial, {"error": "Independent human confirmation required", "error_code": "validation_error"})
         self.assertEqual(self.request("learning")["guardrail_assets"][0]["tier"], "advise")
 
     def test_edited_counts_cannot_hide_a_false_positive(self):
@@ -380,7 +382,9 @@ class ObservatoryTest(Project):
                 [dict(mistake, state="insufficient_evidence")], [mistake])
         self.store.execute("UPDATE guardrail_assets SET evidence_json=json_set(evidence_json,"
                            "'$.replay.false_positives',0,'$.replay.false_positive_rate',0) WHERE id=?", (asset,))
-        self.request("guardrails/promote", self.payload(asset, tier="enforce", replay_digest=replay["digest"]), status=400)
+        denial = self.request("guardrails/promote", self.payload(asset, tier="enforce",
+                                                                replay_digest=replay["digest"]), status=400)
+        self.assertEqual(denial, {"error": "Clean, complete historical replay required", "error_code": "validation_error"})
         self.assertEqual(self.request("learning")["guardrail_assets"][0]["tier"], "advise")
 
     def test_inspector_uses_actual_fresh_cases_compatible_policies_and_open_prs(self):

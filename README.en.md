@@ -158,6 +158,10 @@ Use the [offline scheduling and cost evaluation](docs/policy-evaluation.en.md) t
 
 ## Precision Observatory and learning comparisons
 
+On the workspace, select a verification branch in the live pipeline to compare baseline failures with candidate passes. Needs your attention links to approvals, PR takeovers, blocked work and learning drafts. In Recent learning, confirm, edit or dismiss drafts, revoke knowledge with a reason, or review replay evidence to promote a guardrail one tier at a time. Open Inspector for policy compatibility, fresh holdout cases and the latest shadow comparison.
+
+In the sidebar, Project map keeps modules and files in place as you switch between Git activity, confirmed defects, confirmed knowledge and deterministic guardrails. Evolution lineage traces source commits through reuse to human-verified benefits. Select a node for its evidence and press Esc to return. Maintenance value shows attribution, rework, noise reduction and assets retained across models. Missing pricing appears as unknown.
+
 After signing in, GET `summary`, `lineage`, `repo-map` or `learning` under `/api/observatory/` with one `?project=<id>`. The summary compares tasks created in the two most recent seven-day windows. It distinguishes direct merges, human-modified merges, open takeovers, rejections, reversions and unknown outcomes. First pass requires evidence of passing evaluation and review. Cost per adoption is `null` when pricing is incomplete. The map uses the last 50 local commits and reports reasons for unavailable layers. A `proven` lineage event requires a human-verified intervention.
 
 POST under the same prefix with the session cookie, matching Origin, `X-RSI-CSRF` and JSON. Every request includes `project`, target `id` and the fixed `source="human:console"`. The console has one reviewer identity.

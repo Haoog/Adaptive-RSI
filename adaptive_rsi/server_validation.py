@@ -25,6 +25,20 @@ authorization_failed device_auth_unavailable auth_container_unavailable auth_wor
 
 # 精确匹配固定业务校验文案；不使用前缀匹配，也不携带用户提交的字段或值。
 SAFE_VALIDATION_MESSAGES = frozenset("""
+No pending candidate for this project
+Invalid draft edits
+Knowledge exceeds the prompt budget
+Cannot verify the reviewed commit
+No current knowledge to revoke
+A revocation reason is required
+Invalid reason
+No active guardrail
+Guardrail promotion must advance one tier
+Clean, complete historical replay required
+Invalid historical replay
+Independent human confirmation required
+Guardrail changed during review
+A matching replay digest is required for enforcement
 No local main or origin/main ref; refresh the repository first
 Provide an initial full main SHA, or use the saved review cursor
 The review base is no longer on the first-parent history of main

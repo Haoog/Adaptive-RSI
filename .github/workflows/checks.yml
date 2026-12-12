@@ -268,6 +268,9 @@ jobs:
       - run: node --check adaptive_rsi/web/model-center.js
       - run: node --check adaptive_rsi/web/auth.js
       - run: node --check adaptive_rsi/web/experience.js
+      - run: node --check adaptive_rsi/web/visualizations.js
+      - run: node --check adaptive_rsi/web/observatory.js
+      - run: node --check tests/web_observatory.cjs
       - run: node --check adaptive_rsi/web/native-update.js
       - run: node --check adaptive_rsi/web/batch.js
       - run: node --check adaptive_rsi/web/install.js
