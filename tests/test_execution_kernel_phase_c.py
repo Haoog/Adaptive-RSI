@@ -65,7 +65,7 @@ class JournalTest(Case):
         current.execute("DELETE FROM schema_migrations WHERE version=17")
         current.close()
         current = Store(root)
-        self.assertEqual(len(current.schema_migrations()), 18)
+        self.assertEqual(len(current.schema_migrations()), schema_migrations.SCRIPTS[-1][0])
         self.assertEqual(current.query("PRAGMA foreign_key_check"), [])
         current.close()
         with patch.object(schema_migrations, "SCRIPTS", previous), self.assertRaisesRegex(RuntimeError, "newer"):

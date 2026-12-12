@@ -181,7 +181,10 @@ python3 scripts/rsi doctor
 ```sh
 python3 scripts/evaluate_learning.py --experiment b-vs-a --mode simulated --max-calls 24 --output output/ba
 python3 scripts/evaluate_learning.py --experiment d0-vs-b --mode simulated --output output/d0
+python3 scripts/evaluate_learning.py --experiment learning-slope --mode simulated --output output/slope
 ```
+
+学习斜率基准按时间顺序冻结策略，在下一窗口用同一组任务对比初始策略和冻结策略。五组共用固定基础模型版本。早期任务解题率下降时报告遗忘警报。两种模式均离线计算，模拟数据只检验流程和公式。真实数据清单格式见 `scripts/evaluate_learning.py` 的 `slope_fixtures()`，每组布尔结果按任务 ID 顺序排列。
 
 每次选择新的输出目录。模拟报告只验证流程。盲审时提供 `report.json` 或 `report.md`，单独保管 `unblind.json`。B/A 按完整配对消耗预算，失败请求也计数。真实对照使用 `--mode live --input <冻结的 JSON 文件>`。B/A 还需指定 `--model`、支持 Chat Completions 的 HTTPS `--base-url` 并设置环境变量 `RSI_EVALUATION_API_KEY`。该模式会向指定服务发送任务、补丁与 B 组知识。清单包含完整 `repository_sha` 和 `tasks` 数组，每项提供唯一的 `family`、`task`、`patch` 和 `knowledge` 数组。
 

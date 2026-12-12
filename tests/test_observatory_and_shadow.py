@@ -158,7 +158,7 @@ class ShadowTest(Project):
             old.close()
         current = Store(state)
         self.addCleanup(current.close)
-        self.assertEqual(current.schema_migrations()[-1]["version"], 18)
+        self.assertEqual(current.schema_migrations()[-1]["version"], schema_migrations.SCRIPTS[-1][0])
         self.assertTrue(current.one("SELECT 1 FROM projects WHERE id='p'"))
         self.assertEqual(current.query("SELECT * FROM shadow_observations"), [])
 

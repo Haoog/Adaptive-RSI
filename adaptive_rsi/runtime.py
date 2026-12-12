@@ -2947,10 +2947,11 @@ class Runtime(Maintenance):
             self.wake.set()
 
     def execute_candidate(self, run, project, task, source, base, directory, workspace, strategies, experiment=False,
-                          experiment_skills=None, baseline_ids=None):
+                          experiment_skills=None, baseline_ids=None, *, solver_policy=None, hypothesis_search=None):
         from .pipeline import execute_candidate
         return execute_candidate(self, run, project, task, source, base, directory, workspace, strategies, experiment,
-                                 experiment_skills, baseline_ids)
+                                 experiment_skills, baseline_ids, solver_policy=solver_policy,
+                                 hypothesis_search=hypothesis_search)
 
     def finish_failure(self, run, task, result, config):
         state = "insufficient_evidence" if result["decision"] == "insufficient_evidence" else "failed"
@@ -2993,7 +2994,7 @@ class Runtime(Maintenance):
                              run["project"], run["id"])
 
     def inspect(self, project, workspace, kind, run, strategies):
-        from .discovery import evidence_anchors, evidence_paths, finding_identity, related_task
+        from .discovery import evidence_anchors, evidence_paths, finding_identity, rank_inspection_targets, related_task
         from .maintenance_evidence import fixed_check_signal, record_observation
 
         head = git(workspace, "rev-parse", "HEAD")
@@ -3005,7 +3006,33 @@ class Runtime(Maintenance):
                              "Stored module rotation is invalid; restarting from the first module",
                              project["id"], run["id"], {"stored": rotation})
             rotation = 0
-        selected = modules["modules"][rotation % len(modules["modules"])] if modules["modules"] else None
+        failed_runs = self.store.query(
+            "SELECT r.id,r.state,r.result,t.evidence FROM runs r JOIN tasks t ON t.id=r.task "
+            "WHERE r.project=? AND r.state IN ('failed','blocked') ORDER BY r.started DESC LIMIT 100",
+            (project["id"],))
+        # Use path evidence available before inspection. Test discovery alone does not establish coverage.
+        failures = {path for item in failed_runs if item["state"] == "failed"
+                    for path in evidence_paths(decode_object(item["result"]).get("files"))}
+        visits_key = key + ":visits"
+        visits = self.store.setting(visits_key, {})
+        visits = visits if isinstance(visits, dict) else {}
+        targets = []
+        choices = modules["modules"]
+        start = rotation % len(choices) if choices else 0
+        for module in choices[start:] + choices[:start]:
+            identity = fingerprint(module)
+            last = visits.get(identity)
+            last = last if type(last) is int and 0 <= last <= rotation else 0
+            regression = float(bool(self._relevant_module_paths(module, failures)))
+            features = {**module, "regression": max(module.get("regression", 0.), regression)}
+            targets.append({"module": module, "identity": identity, "features": features, "last_inspected": last,
+                            "uncertainty": 1. if not last else min(1., (rotation + 1 - last) / len(choices))})
+        ranked = rank_inspection_targets(targets, rotation_tick=rotation)
+        selected = ranked[0]["module"] if ranked else None
+        # The old rotation cursor tracks attempts. Only completed scans (including
+        # a confirmed unchanged module) may advance the last-inspected evidence.
+        next_visits = {row["identity"]: rotation + 1 if row is ranked[0] else row["last_inspected"]
+                       for row in ranked}
         config = json.loads(run["config"] or "{}")
         signal = fixed_check_signal(self.store, project["id"], config.get("github", {}).get("repository"), head)
         ci = signal.get("checks", [])
@@ -3049,9 +3076,7 @@ class Runtime(Maintenance):
                 backlog.append({"id": item["id"], "title": item["title"], "state": item["state"],
                                 "paths": paths, "evidence": item["evidence"]})
         history = []
-        for item in self.store.query("SELECT r.id,r.state,r.result,t.evidence FROM runs r JOIN tasks t ON t.id=r.task "
-                                     "WHERE r.project=? AND r.state IN ('failed','blocked') ORDER BY r.started DESC LIMIT 100",
-                                     (project["id"],)):
+        for item in failed_runs:
             result = decode_object(item["result"])
             files = evidence_paths(result.get("files"))
             paths = files + evidence_paths([entry.get("path") for entry in evidence_anchors(item["evidence"])])
@@ -3073,8 +3098,9 @@ class Runtime(Maintenance):
                                              "model": json.loads(run["config"] or "{}").get("models", {}).get("analysis")})
         if self.store.setting(selected_key) == inspection_signature:
             self.store.event("inspection_skip", "Committed snapshot unchanged; no model call", project["id"], run["id"])
-            self.store.execute("INSERT OR REPLACE INTO settings VALUES (?,?), (?,?)",
-                               (signature_head_key, encode(effective_head), module_head_key, encode(head)))
+            self.store.execute("INSERT OR REPLACE INTO settings VALUES (?,?), (?,?), (?,?)",
+                               (signature_head_key, encode(effective_head), module_head_key, encode(head),
+                                visits_key, encode(next_visits)))
             return
         selected_context = ({key: selected[key] for key in ["language", "manifest", "cwd", "tool", "checks", "dependency_paths"]
                              if key in selected} if selected else None)
@@ -3247,9 +3273,9 @@ class Runtime(Maintenance):
             queued += decision == "ready"
             deferred += decision == "deferred"
             rejected += decision == "rejected"
-        self.store.execute("INSERT OR REPLACE INTO settings VALUES (?,?), (?,?), (?,?)",
+        self.store.execute("INSERT OR REPLACE INTO settings VALUES (?,?), (?,?), (?,?), (?,?)",
                            (selected_key, encode(inspection_signature), signature_head_key, encode(effective_head),
-                            module_head_key, encode(head)))
+                            module_head_key, encode(head), visits_key, encode(next_visits)))
         self.store.event("inspection", str(added) + " evidenced findings considered", project["id"], run["id"],
                          {"queued": queued, "deferred": deferred, "rejected": rejected})
 

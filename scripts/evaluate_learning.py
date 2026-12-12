@@ -2,6 +2,7 @@
 """Budgeted, tool-free role comparison and zero-call replay of host guardrails."""
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -21,7 +22,105 @@ DISCLAIMER = "Simulated fixtures verify the workflow only. No real model improve
 GROUPS = ("mistakes", "correct", "exceptions")
 
 
+SLOPE_GROUPS = ("Static", "Memory", "Retrieval", "Adaptive", "Strong Baseline")
+
+
+def slope_fixtures():
+    """Pre-scored toy cohorts. The gains are fixture inputs, never provider observations."""
+    version = "fixture-v1"
+    ids = [["D%d-%d" % (t, i) for i in range(10)] for t in range(1, 5)]
+    gains = {"Static": (0, 0, 0), "Memory": (1, 1, 1), "Retrieval": (0, 1, 1),
+             "Adaptive": (0, 1, 2), "Strong Baseline": (0, 0, 0)}
+
+    def pair(group, gain, t):
+        initial = 7 if group == "Strong Baseline" else 4
+        # A fixed control never acquires training history.
+        policy = 0 if group in ("Static", "Strong Baseline") else t
+        return {"p0_id": group + "/P0", "frozen_id": group + "/P%d" % policy,
+                "p0": [i < initial for i in range(10)], "frozen": [i < initial + gain for i in range(10)]}
+
+    return {"base_model_version": version, "early": {"ids": ids[0], "base_model_version": version,
+            "groups": {g: pair(g, 0, 3) for g in SLOPE_GROUPS}}, "windows": [
+        {"window": t, "base_model_version": version, "train_ids": ids[t-1], "next_ids": ids[t],
+         "groups": {g: pair(g, gains[g][t-1], t) for g in SLOPE_GROUPS}} for t in range(1, 4)]}
+
+
+def fit_learning_slope(points):
+    x = [math.log1p(row["n_tasks"]) for row in points]
+    y = [row["gain"] for row in points]
+    if len(x) < 2 or len(set(x)) < 2:
+        raise ValueError("Need at least two distinct training counts")
+    mx, my = math.fsum(x) / len(x), math.fsum(y) / len(y)
+    b = math.fsum((u - mx) * (v - my) for u, v in zip(x, y)) / math.fsum((u - mx)**2 for u in x)
+    a = my - b * mx
+    total = math.fsum((v - my)**2 for v in y)
+    residual = math.fsum((v - a - b * u)**2 for u, v in zip(x, y))
+    return {"intercept_a": a, "slope_b": b, "r_squared": 1 - residual / total if total else 1.,
+            "positive_learning_slope": b > 0}
+
+
+def learning_slope(data):
+    """Replay pre-scored P0/Pt pairs on D(t+1). Early replay uses the final freeze only."""
+    windows, early, version = data["windows"], data["early"], data["base_model_version"]
+    if not isinstance(version, str) or not version.strip() or len(windows) < 3:
+        raise ValueError("Need a fixed base_model_version and at least three rolling windows")
+    for block in [*windows, early]:
+        if block["base_model_version"] != version or any(
+                row.get("base_model_version", version) != version for row in block["groups"].values()):
+            raise ValueError("base_model_version changed across learning windows")
+        if set(block["groups"]) != set(SLOPE_GROUPS):
+            raise ValueError("Every window must compare all five groups")
+
+    def ids(values):
+        if (not isinstance(values, list) or not values or not all(isinstance(i, str) and i.strip() for i in values)
+                or len(set(values)) != len(values)):
+            raise ValueError("Expected unique nonempty task identifiers")
+        return set(values)
+
+    def rates(pair, count):
+        baseline, frozen = pair["p0"], pair["frozen"]
+        for arm in (baseline, frozen):
+            if not isinstance(arm, list) or len(arm) != count or any(type(y) is not bool for y in arm):
+                raise ValueError("Expected paired boolean results for the same tasks")
+        return sum(baseline) / count, sum(frozen) / count
+
+    seen, protocol, prior_holdout = set(), [], None
+    initial = {g: early["groups"][g]["p0_id"] for g in SLOPE_GROUPS}
+    points = {g: [] for g in SLOPE_GROUPS}
+    for t, row in enumerate(windows, 1):
+        train, held = ids(row["train_ids"]), ids(row["next_ids"])
+        if (row["window"] != t or seen & train or held & (train | seen)
+                or t > 1 and train != prior_holdout):
+            raise ValueError("Out-of-order or overlapping rolling cohorts")
+        seen.update(train)
+        prior_holdout = held
+        frozen = {g: row["groups"][g]["frozen_id"] for g in SLOPE_GROUPS}
+        protocol.append({"train": "T%d" % t, "freeze": "P%d" % t, "evaluate": "D%d" % (t+1),
+                         "n_tasks": len(seen), "training_digest": fingerprint(sorted(seen)),
+                         "frozen_policies": frozen, "holdout_digest": fingerprint(row["next_ids"])})
+        for group, pair in row["groups"].items():
+            if (not all(isinstance(i, str) and i.strip() for i in (initial[group], frozen[group]))
+                    or pair["p0_id"] != initial[group]
+                    or group in ("Static", "Strong Baseline") and frozen[group] != initial[group]):
+                raise ValueError("Initial policy or fixed control changed during replay")
+            p0, pt = rates(pair, len(held))
+            points[group].append({"n_tasks": len(seen), "p0_rate": p0, "frozen_rate": pt, "gain": pt - p0})
+    if not ids(early["ids"]) <= set(windows[0]["train_ids"]):
+        raise ValueError("Early replay must use tasks from T1")
+    groups = {}
+    for group, series in points.items():
+        if early["groups"][group]["frozen_id"] != protocol[-1]["frozen_policies"][group]:
+            raise ValueError("Early replay must use the final frozen policy")
+        p0, final = rates(early["groups"][group], len(early["ids"]))
+        groups[group] = {"points": series, **fit_learning_slope(series), "retention_delta": final - p0,
+                         "catastrophic_forgetting": final < p0}
+    return {"calls": 0, "real_calls": 0, "input_digest": fingerprint(data), "base_model_version": version,
+            "protocol": protocol, "groups": groups, "recommendation": "Inspect paired gains and early replay together."}
+
+
 def fixtures(experiment):
+    if experiment == "learning-slope":
+        return slope_fixtures()
     if experiment == "b-vs-a":
         return {"repository_sha": "a" * 40, "tasks": [
             {"family": str(i), "task": "Check the boundary for item %d" % i,
@@ -160,6 +259,16 @@ def markdown(report):
     lines = ["# " + report["experiment"] + " (" + report["mode"] + ")", "", report["scope"],
              "", "Calls %d / %d, real requests %d" % (report["calls"], report["max_calls"], report["real_calls"]),
              "", "Recommendation  " + report["recommendation"]]
+    if report["experiment"] == "learning-slope":
+        if "DISCLAIMER" in report:
+            lines.extend(["", "**DISCLAIMER — " + report["DISCLAIMER"] + "**"])
+        lines.extend(["", "Base model " + report["base_model_version"], "",
+                      " → ".join(r["train"] + " → " + r["freeze"] for r in report["protocol"]), "",
+                      "| Group | a | b | R² | Retention Δ | Forgetting |", "|---|---:|---:|---:|---:|---|"])
+        for group, row in report["groups"].items():
+            lines.append("| %s | %.6f | %.6f | %.6f | %.4f | %s |" % (
+                group, row["intercept_a"], row["slope_b"], row["r_squared"], row["retention_delta"],
+                row["catastrophic_forgetting"]))
     for row in report.get("pairs", []):
         lines.extend(["", "## %s · %s · %s" % (row["id"], row["role"], row["status"])])
         for label in ("task", "left", "right"):
@@ -176,7 +285,7 @@ def markdown(report):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--experiment", required=True, choices=("b-vs-a", "d0-vs-b"))
+    parser.add_argument("--experiment", required=True, choices=("b-vs-a", "d0-vs-b", "learning-slope"))
     parser.add_argument("--mode", choices=("simulated", "live"), default="simulated")
     parser.add_argument("--max-calls", type=int, default=24)
     parser.add_argument("--output", "--output-dir", type=Path, default=Path("learning-report"))
@@ -192,7 +301,12 @@ def main(argv=None):
         args.output.mkdir(parents=True, exist_ok=True)
         if any((args.output / name).exists() for name in ("report.json", "report.md", "unblind.json")):
             parser.error("Use a fresh output directory")
-        result, key = compare(data, args) if args.experiment == "b-vs-a" else offline(data)
+        if args.experiment == "learning-slope":
+            result, key = learning_slope(data), None
+            if simulated:
+                result["DISCLAIMER"] = DISCLAIMER + " Only protocol and statistical formulas are tested."
+        else:
+            result, key = compare(data, args) if args.experiment == "b-vs-a" else offline(data)
         report = {"mode": args.mode, "experiment": args.experiment, "max_calls": args.max_calls,
                   "scope": DISCLAIMER if simulated else "Role observations or offline checks only.", **result}
         outputs = {"report.json": json.dumps(report, ensure_ascii=False, indent=2), "report.md": markdown(report)}

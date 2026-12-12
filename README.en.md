@@ -181,7 +181,10 @@ Hosts can opt into text comparisons through `Evolution.shadow_compare`. Assignme
 ```sh
 python3 scripts/evaluate_learning.py --experiment b-vs-a --mode simulated --max-calls 24 --output output/ba
 python3 scripts/evaluate_learning.py --experiment d0-vs-b --mode simulated --output output/d0
+python3 scripts/evaluate_learning.py --experiment learning-slope --mode simulated --output output/slope
 ```
+
+The learning-slope benchmark freezes policies in chronological order and compares each freeze with its initial policy on identical next-window tasks. All five groups use a fixed base model version. Any drop in early-task solve rate triggers a forgetting alert. Both modes run offline. Fixtures test only the protocol and formulas. For recorded data, follow `slope_fixtures()` in `scripts/evaluate_learning.py` and supply paired boolean results in task ID order.
 
 Choose a fresh output directory each time. Simulated reports validate the workflow only. Give reviewers `report.json` or `report.md` and keep `unblind.json` separate. B/A budgets whole pairs including failed requests. Real inputs require `--mode live --input <frozen JSON file>`. Live B/A also requires `--model`, an HTTPS Chat Completions `--base-url` and the `RSI_EVALUATION_API_KEY` environment variable. This sends tasks, patches and B's knowledge to that service. Supply a full `repository_sha` and a `tasks` array containing a unique `family`, `task`, `patch` and a `knowledge` array per item.
 

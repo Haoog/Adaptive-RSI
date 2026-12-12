@@ -1,0 +1,48 @@
+"""Exercise the upgrade from the last released ledger, including interrupted DDL."""
+import hashlib
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from adaptive_rsi import schema_migrations as migrations
+from adaptive_rsi.store import Store
+
+
+class CoreMigrationTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        with patch.object(migrations, "SCRIPTS", tuple(s for s in migrations.SCRIPTS if s[0] < 19)):
+            old = Store(self.root)
+            old.put_setting("prior", "preserved")
+            old.close()
+
+    def test_atomic_upgrade_and_ledger_repair(self):
+        scripts = [(v, sql) for v, sql in migrations.scripts() if v <= 19]
+        sql = dict(scripts)[19]
+        with patch.object(migrations, "scripts", return_value=scripts[:-1] + [(19, sql + b"INVALID SQL;\n")]):
+            with self.assertRaises(sqlite3.Error):
+                Store(self.root)
+        with sqlite3.connect(self.root / "state.sqlite3") as db:
+            self.assertEqual(db.execute("SELECT max(version) FROM schema_migrations").fetchone()[0], 18)
+            self.assertFalse(db.execute("SELECT 1 FROM sqlite_master WHERE name='memory_exposures'").fetchone())
+        db.close()
+        current = Store(self.root)
+        current.execute("DELETE FROM schema_migrations WHERE version=19")
+        current.close()
+        with self.assertLogs(migrations.LOGGER, level="WARNING"):
+            current = Store(self.root)
+        self.addCleanup(current.close)
+        self.assertEqual(current.schema_migrations()[18]["checksum"], hashlib.sha256(sql).hexdigest())
+        self.assertEqual(current.setting("prior"), "preserved")
+        self.assertFalse(current.query("PRAGMA foreign_key_check"))
+
+    def test_incomplete_table_cannot_be_accepted(self):
+        with sqlite3.connect(self.root / "state.sqlite3") as db:
+            db.execute("CREATE TABLE memory_exposures(project TEXT,item_id TEXT,created REAL)")
+        db.close()
+        with self.assertRaisesRegex(RuntimeError, "Incomplete core algorithms"):
+            Store(self.root)

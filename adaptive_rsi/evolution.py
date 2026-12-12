@@ -18,6 +18,7 @@ from .process import Cancelled, scrub_tree
 from .store import decode_object, encode, uid
 from .usage_report import HISTORY_CALL_COLUMNS, _history_cost, one_snapshot
 from .shadow import _freeze, _plain
+from .solver_policy import SolverPolicy, mutate_policy
 
 
 FEEDBACK_LABELS = ("false_positive", "confirmed_regression", "rejected")
@@ -537,11 +538,38 @@ class Evolution:
         self.store = runtime.store
         self._plan_keys = {}
 
+    @staticmethod
+    def validate_solver_candidate(parent, candidate, *, verified_guidance_ids=()):
+        """Check the complete resulting policy, not just the advertised mutation."""
+        if not isinstance(candidate, SolverPolicy):
+            candidate = SolverPolicy.from_dict(candidate)
+        changes = [k for k in parent.to_dict() if getattr(parent, k) != getattr(candidate, k)]
+        if len(changes) != 1:
+            raise ValueError("A solver candidate must change exactly one field")
+        key = changes[0]
+        return mutate_policy(parent, key, getattr(candidate, key), verified_guidance_ids=verified_guidance_ids)
+
+    def load_solver_policy(self, project, identifier):
+        row = self.store.one("SELECT diff_json FROM pareto_policies WHERE project=? AND id=? AND kind='solver'",
+                             (project, identifier))
+        if not row:
+            raise ValueError("Unknown solver policy")
+        return SolverPolicy.from_json(row["diff_json"])
+
     def archive_policy(self, project, identifier, kind, diff, families, assignments, *,
                        parent=None, epsilon=0.01, simple_baseline=None, compat_digest=None):
         """Host-supplied frozen assignments are separate from the legacy candidate promotion path."""
         from .pareto_archive import PolicyVersion, archive_policy, policy_metrics
         from .trace_reflection import prefer_simpler_candidate
+        if kind == "solver":
+            base = self.load_solver_policy(project, parent) if parent else SolverPolicy()
+            candidate = diff if isinstance(diff, SolverPolicy) else SolverPolicy.from_dict(diff)
+            verified = {key for key in candidate.guidance_ids if self.store.one(
+                "SELECT 1 FROM skills WHERE project=? AND id=? AND status='verified' AND expires>?",
+                (project, key, time.time()))}
+            if verified != set(candidate.guidance_ids):
+                raise ValueError("Unverified or expired solver guidance")
+            diff = self.validate_solver_candidate(base, candidate, verified_guidance_ids=verified).to_dict()
         metrics = policy_metrics(assignments)
         if kind == "reflection" and simple_baseline:
             simple = policy_metrics(simple_baseline["assignments"])

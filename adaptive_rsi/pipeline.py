@@ -609,8 +609,68 @@ def shadow_compare(runtime, project, task_id, role, transport, *, family, patch=
     return run_shadow(store, project, task, context, role, transport)
 
 
+def _search_result(outcome, hypothesis, previous, *, falsified=False):
+    """Use only host checks for oracle labels. A reviewer may still reject a green patch."""
+    outcome = outcome or {}
+    evaluation = outcome.get("evaluation", {})
+    failures = evaluation.get("failures") or []
+    prior = {f.get("fingerprint") for attempt in previous for f in attempt.get("structured_failures", ())}
+    repeated = any(f.get("fingerprint") and f["fingerprint"] in prior for f in failures)
+    disproved = any(f.get(key) in hypothesis.falsifiers for f in failures
+                    for key in ("check_id", "test_id", "fingerprint"))
+    failure = failures[0] if failures else {}
+    paths = [frame["path"] for frame in failure.get("changed_frames", [])]
+    diagnostics = evaluation.get("edit_diagnostics") or {}
+    veto = outcome.get("counterexample", {}).get("veto", False)
+    return {"status": outcome.get("decision", "incomplete"), "passed": evaluation.get("decision") == "pass" and not veto,
+            "environment_error": evaluation.get("decision") not in ("fail", "pass"),
+            "failure_kind": failure.get("failure_kind"), "level": "L1" if diagnostics.get("ok") is False else None,
+            "single_point": len(failures) == 1, "repeated_failure": repeated,
+            "in_scope": any(_within_scope(p, scope) for scope in hypothesis.proposed_scope for p in paths),
+            "root_falsified": falsified or disproved or veto, "failures": [
+                {k: f.get(k) for k in ("failure_kind", "fingerprint", "check_id")} for f in failures[:8]]}
+
+
+def _counterexample_review(runtime, run, config, runner, task, patch, evaluation, source, base, directory, seeds):
+    """A reviewer can propose one Python assertion. It never runs in the controller process."""
+    from .delegation import Delegation
+    from .environment import restore
+    from .hypothesis_search import verify_counterexample
+    from .process import Sandbox
+
+    model = config["models"]["review"]["model"]
+    implementation = runtime.store.one("SELECT model FROM calls WHERE run=? AND role='implementation' "
+                                        "ORDER BY created DESC LIMIT 1", (run["id"],))
+    if model == (implementation or config["models"]["implementation"])["model"]:
+        return {"veto": False, "reason": "same_model"}
+    packet = {"requirements": {"title": task["title"], "body": task["body"],
+              "acceptance": "Propose one behavior-preservation counterexample. Return only executable Python "
+              "in conclusion. Assert a requirement that passes on the unchanged baseline. No setup or I/O."},
+              "patch": patch, "acceptance": _review_evidence(evaluation, include_test_output=False)}
+    response = runner.run(Delegation(run["id"], "reviewer", packet, ("read",), 1,
+                                     time.monotonic() + config["deadlines"]["model_seconds"]))
+    hidden = [p["path"] for p in runtime.store.query("SELECT path FROM projects")]
+
+    def execute(code, candidate):
+        name = "counterexample-" + ("candidate" if candidate else "baseline")
+        target = snapshot(source, directory / name, base)
+        if candidate:
+            git(target, "apply", "--index", str(directory / "candidate.patch"))
+        restore(seeds, target, config)
+        result = Sandbox(runtime.store.root, config).check(
+            {"name": name, "argv": ["python3", "-B", "-c", code]}, target,
+            lambda: runtime.is_cancelled(run), hidden=hidden)
+        failed_assertion = result["exit_code"] == 1 and re.search(
+            r"^AssertionError(?:$|:)", result.get("stderr", "").strip().split("\n")[-1])
+        return {"passed": result["exit_code"] == 0,
+                "environment_error": bool(result.get("error") or result["exit_code"] and not failed_assertion)}
+
+    return verify_counterexample(response["conclusion"], lambda code: execute(code, True),
+                                 run_on_baseline=lambda code: execute(code, False))
+
+
 def execute_candidate(runtime, run, project, task, source, base, directory, workspace, strategies, experiment=False,
-                      experiment_skills=None, baseline_ids=None):
+                      experiment_skills=None, baseline_ids=None, *, solver_policy=None, hypothesis_search=None):
     """One production path for real tasks and paired experiments; experiments never deliver.
 
     ``experiment_skills`` is used in paired trials and controlled ablations: it injects candidate
@@ -620,6 +680,10 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
     decides relevance, ordering and the count/character limits.
 
     ``baseline_ids`` selects the existing skills for this arm before retrieval.
+    The host can pass a solver policy and search options directly or freeze them on
+    a claimed run as _solver_policy and _hypothesis_search. No model output or task
+    override grants budget. B needs h2, economics and a host-observed falsifier or
+    repeated failure. memory_drop_prob opts into once-per-run attribution.
     """
     try:
         config = json.loads(run["config"] or "{}")
@@ -627,6 +691,16 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
         config = {}
     if not isinstance(config, dict):
         config = {}
+    from .solver_policy import SolverPolicy
+    policy = solver_policy if solver_policy is not None else run.get("_solver_policy")
+    if policy is not None and not isinstance(policy, SolverPolicy):
+        policy = SolverPolicy.from_dict(policy)
+    options = hypothesis_search if hypothesis_search is not None else run.get("_hypothesis_search", {})
+    dual = bool(policy and policy.hypothesis_limit == 2 or options.get("h2")) and task["source"] != "rollback"
+    cross = bool(policy and policy.review_mode == "cross_model_counterexample" or options.get("counterexample"))
+    if experiment and (dual or cross):
+        raise ValueError("Paired experiments require a separately frozen search assignment")
+    runner = None
     from .graph_engine import ExecutionGraph
     graph = ExecutionGraph(runtime.store, run["id"], project["id"], experiment=experiment,
                            branch=fingerprint(str(directory)) if experiment else "main")
@@ -692,13 +766,16 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
     checks, identity_checks = check_scope(config, workspace)
     environment, seeds = _prepare_environment(runtime, run, project, config, directory, workspace, identity_checks)
     from .process import ProcessError, Sandbox
-    for setup in config["environment"]["setup"]:
-        prepared = Sandbox(runtime.store.root, config).check(setup, workspace, lambda: runtime.is_cancelled(run),
-                     hidden=[p["path"] for p in runtime.store.query("SELECT path FROM projects")])
-        if prepared["exit_code"] or prepared["error"]:
-            raise ProcessError(prepared, "Dependency preparation failed before planning: " +
-                               (prepared.get("error") or prepared.get("stderr") or prepared.get("stdout") or "Command failed"))
-    setup_changes = _setup_changes(workspace)
+    def prepare_workspace(workspace):
+        for setup in config["environment"]["setup"]:
+            prepared = Sandbox(runtime.store.root, config).check(setup, workspace, lambda: runtime.is_cancelled(run),
+                         hidden=[p["path"] for p in runtime.store.query("SELECT path FROM projects")])
+            if prepared["exit_code"] or prepared["error"]:
+                raise ProcessError(prepared, "Dependency preparation failed before planning: " +
+                                   (prepared.get("error") or prepared.get("stderr") or prepared.get("stdout") or "Command failed"))
+        return _setup_changes(workspace)
+
+    setup_changes = prepare_workspace(workspace)
     if setup_changes:
         # Setup runs before any paid planning call and shares the workspace with
         # the model. Its writes must be named here, not reported later as the
@@ -756,6 +833,8 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                 for item in runtime.store.setting("prs:" + project["id"], [])[:20]
                 if isinstance(item, dict)]
     planning_config, _ = _stage_config(config, "planning")
+    if policy:
+        planning_config["solver_policy"] = policy.to_dict()
     extra = experiment_skills if experiment else None
     # Filter superseded skills before ranking so they cannot consume a slot or
     # the character budget of a skill that production would actually retrieve.
@@ -781,23 +860,43 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
     if branch and not experiment:
         knowledge.refresh(project["id"], branch, workspace, source, base)
 
-    def knowledge_context(paths, candidate=False):
+    assignments, stage_items, recorded = {}, {}, set()
+
+    def knowledge_context(paths, stage, target=None):
         if not branch:
             return {}
-        items = knowledge.retrieve(project["id"], branch, workspace, paths, search_text,
-                                   repository=source, base=base, persist=not (candidate or experiment),
+        items = knowledge.retrieve(project["id"], branch, target or workspace, paths, search_text,
+                                   repository=source, base=base, persist=not (stage == "review" or experiment),
                                    **({"frozen_rows": frozen_knowledge["facts"]} if experiment else {}))
-        return {"project_knowledge": items} if items else {}
+        if experiment or "memory_drop_prob" not in options:
+            return {"project_knowledge": items} if items else {}
+        from .knowledge import select_memories_with_attribution
+        # Assign once per run. Cache hits are never counted as actual interventions.
+        for item in items:
+            if item["id"] not in assignments:
+                protected = item["kind"] == "maintenance_rule" or item.get("risk_level") in ("high", "critical")
+                _, rows = select_memories_with_attribution(
+                    [{**item, "mandatory": protected, "token_cost": (len(encode(item).encode()) + 3) // 4}],
+                    drop_prob=options["memory_drop_prob"])
+                assignments[item["id"]] = rows[0]
+        kept = [i for i in items if assignments[i["id"]]["selected"]]
+        stage_items[stage] = [i["id"] for i in items]
+        return {"project_knowledge": kept} if kept else {}
 
-    def invoke_with_knowledge(stage, data, prompt, **kwargs):
-        response = runtime.invoke("review" if stage == "risk_review" else stage, prompt, workspace, run, **kwargs)
+    def invoke_with_knowledge(stage, data, prompt, *, target=None, **kwargs):
+        for key in stage_items.get("review" if stage == "risk_review" else stage, ()):
+            if key not in recorded:
+                from .knowledge import record_memory_exposure
+                record_memory_exposure(runtime.store, project["id"], run["id"], task["id"], **assignments[key])
+                recorded.add(key)
+        response = runtime.invoke("review" if stage == "risk_review" else stage, prompt, target or workspace, run, **kwargs)
         if not experiment:
             knowledge.injected(project["id"], data.get("project_knowledge", []), stage, run, base)
         return response
 
     planning_paths = _planning_paths(cited, search_text)
     planning_rules = [] if experiment else applicable_rules(runtime.store, project["id"], planning_paths, source, base, legacy_only=True)
-    planning_rule_context = knowledge_context(planning_paths)
+    planning_rule_context = knowledge_context(planning_paths, "planning")
     if planning_rules:
         planning_rule_context["confirmed_maintenance_rules"] = planning_rules
     plan_key = fingerprint({"inputs": signature(run, task, base, strategies, planning_config),
@@ -828,7 +927,13 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                   for attempt in context["previous_attempts"] for failure in attempt.get("structured_failures", ())
                   for frame in failure["frames"])
     # The implementation snapshot is depth one. Only the host reads prior history.
-    context["code_map"] = code_map(workspace, search_text, limit=12, evidence=cited,
+    retrieval = {}
+    if policy:
+        weights = {"balanced": {}, "bm25_heavy": {"bm25": 2.}, "graph_heavy": {"graph": 2.2},
+                   "cochange_boost": {"co_change": 1.2}}
+        retrieval = {"retrieval_weights": weights[policy.retrieval_weights], "graph_hops": policy.graph_hops}
+    context["code_map"] = code_map(workspace, search_text, limit=policy.context_budget if policy else 12,
+                                   evidence=cited, **retrieval,
                                    base_sha=base, tracebacks=traces, history_workspace=source)
     saved_plan = None
     if task["source"] == "rollback":
@@ -1030,7 +1135,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
         acceptance["contract"] = contract
         (directory / "acceptance.json").write_text(encode(acceptance), encoding="utf-8")
     implementation_config, _ = _stage_config(config, "implementation")
-    implementation_knowledge = knowledge_context(plan["scope"])
+    implementation_knowledge = knowledge_context(plan["scope"], "implementation")
     candidate_key = fingerprint({"inputs": signature(run, task, base, strategies, implementation_config),
                                  "dependencies": environment["sha256"], "outcomes": planning_outcomes, "prs": open_prs,
                                  "related_work": overlaps, "issue_comments": comment_evidence, "pr_feedback": pr_feedback,
@@ -1038,6 +1143,10 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                                  **({"implementation": implementation_knowledge} if implementation_knowledge else {}),
                                  "plan": plan, "acceptance_hash": acceptance["hash"] if acceptance else None,
                                  "test_first": test_first, "checks": checks})
+    if policy or dual or cross:
+        first = options.get("h1")
+        candidate_key = fingerprint([candidate_key, plan_key, first.to_dict() if hasattr(first, "to_dict") else first,
+                                     dual, cross])
     replay_sources = {}
 
     def record_replay_source(stage, source):
@@ -1081,7 +1190,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
     acceptance_baseline = None
     def settle_acceptance():
         nonlocal acceptance_baseline, acceptance_executor
-        if acceptance_future is not None:
+        if acceptance_future is not None and acceptance_executor is not None:
             try:
                 acceptance_baseline = acceptance_future.result()
             except Cancelled:
@@ -1099,7 +1208,9 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                 raise Cancelled("Run cancelled") from None
             if isinstance(acceptance_baseline, dict) and acceptance_baseline.get("decision") == "insufficient_evidence":
                 raise AcceptanceBaselineUnavailable(_acceptance_baseline_outcome(acceptance_future)) from None
-    try:
+
+    def attempt(graph, workspace, baseline, candidate_key, saved_candidate, saved_implementation,
+                hypothesis=None, diagnosis=None):
         graph.ensure_writable()
         graph.observe("implement", candidate_key, None, "running")
         if saved_candidate is not None or saved_implementation is not None:
@@ -1135,12 +1246,16 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
             else:
                 test_instruction = "Add appropriate regression coverage within the declared scope without weakening existing checks. "
                 implementation_context = context
+            if hypothesis:
+                implementation_context = {**implementation_context, "hypothesis": hypothesis.to_dict(),
+                                          "untrusted_diagnosis": diagnosis}
+                test_instruction += "Test the supplied causal claim within the approved scope. "
             try:
                 record_stage("stage_started", "implementation")
                 result = invoke_with_knowledge("implementation", implementation_knowledge, "Implement this verified plan. " + test_instruction +
                                      "Do not modify files outside scope. No publishing.\n" +
                                      encode({"plan": plan, **implementation_context, **implementation_knowledge}),
-                                     cancel=lambda: _acceptance_baseline_failed(acceptance_future))
+                                     target=workspace, cancel=lambda: _acceptance_baseline_failed(acceptance_future))
             except Cancelled:
                 if runtime.is_cancelled(run):
                     raise
@@ -1274,132 +1389,226 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                 **({"required_test_ids": required_test_ids} if required_test_ids else {})),
                 "source": evaluation_source}
         evaluation = {**evaluation, "edit_diagnostics": edit_diagnostics}
+        if not experiment:
+            # Real evaluate() results always carry the execution environment; older
+            # or stubbed records can miss the key, and reuse would then discard
+            # them as incomplete. Bind the current identity at save time so every
+            # stored evaluation is reusable on the same host. Resolving it probes
+            # the sandbox backend, which can be unavailable even though the checks
+            # already ran (the readiness gate saw it earlier, or Docker went away
+            # mid-run): that bookkeeping failure must keep the completed verdict
+            # instead of failing the candidate as an environment fault. A record
+            # saved without the key is refused by ``_reusable_evaluation`` and the
+            # evaluation simply runs again, so nothing unverified becomes reusable.
+            if isinstance(evaluation, dict) and "execution_environment" not in evaluation:
+                try:
+                    identity = runtime.evaluator.execution_identity(config)
+                except Exception:
+                    pass
+                else:
+                    evaluation = {**evaluation, "execution_environment": identity}
+            if branch and evaluation["decision"] == "pass":
+                from .learning import Guardrails
+                evaluation = Guardrails(runtime.store).verify_candidate(
+                    project["id"], branch, run["id"], task["id"], base, fingerprint(patch), evaluation, strategies, skills)
+            save(runtime, run, "evaluation", evaluation, candidate_key)
+        if acceptance and not acceptance_future:
+            graph.observe("acceptance_baseline", [base, acceptance, environment["sha256"]],
+                          evaluation.get("acceptance"), "reused" if saved_evaluation else "completed")
+        graph.observe("verify", evaluation_source, evaluation, evaluation["decision"])
+        if evaluation["decision"] != "pass" and not experiment:
+            # A completed evaluation that did not pass rejects this exact patch, so
+            # the retry must implement again rather than replay it unchanged; only
+            # runs that never reached a verdict keep the implementation checkpoint.
+            runtime.store.execute("DELETE FROM stages WHERE signature=? AND stage IN ('validated_candidate','implementation') AND run IN (SELECT id FROM runs WHERE task=?)", (candidate_key, task["id"]))
+            return {**evaluation, "evaluation": evaluation}
+        if not experiment and evaluation["decision"] == "pass":
+            runtime.store.put_setting("verified-checks:" + project["id"], {"base": base, "checks": checks,
+                                   "compatibility": check_compatibility(config), "at": time.time()})
+        if not experiment:
+            save(runtime, run, "validated_candidate", {"patch": patch, "patch_hash": fingerprint(patch), "summary": result["summary"]}, candidate_key)
+        transition("evaluating", {"stage": "review"})
+        # 试验判定在评估失败时直接取评估结论（见 outcome["decision"]），评审 verdict 必然
+        # 被丢弃；此时仍为 review/risk_review 各付一次模型调用纯属浪费，两个付费调用一并
+        # 跳过，改用评估证据占位保留失败诊断。
+        skip_paid_review = experiment and evaluation["decision"] != "pass"
+        review_key = _review_key(run, task, base, strategies, config, plan, evaluation, result["summary"], patch)
+        review_rules = [] if experiment else applicable_rules(runtime.store, project["id"], touched, source, base, legacy_only=True)
+        review_rule_context = knowledge_context(touched, "review", target=workspace)
+        if review_rules:
+            review_rule_context["confirmed_maintenance_rules"] = review_rules
+        if review_rule_context:
+            review_key = fingerprint({"review_key": review_key, **review_rule_context})
+        # 复用历史评审记录时逐项隔离：归一化后仍无法通过评审门禁的记录只作废该项，
+        # 随后重新评审；其余阶段照常复用，不再中断整个恢复。
+        graph.observe("review", review_key, None, "running")
+        saved_review = None if experiment else cached(
+            runtime, run, "review", review_key, accept=_approved_review,
+            normalize=lambda value: enforce_cached_review(value, config))
+        review = saved_review
+        if review is None and skip_paid_review:
+            review = {"decision": "skipped", "reason": evaluation["reason"],
+                      "skipped": "evaluation_not_passed",
+                      "evaluation": _review_evidence(evaluation, include_test_output=False)}
+        if review is None:
+            review_context = {"task": context["task"], "plan": plan, "evaluation": _review_evidence(evaluation),
+                              "summary": result["summary"], **review_rule_context}
+            if acceptance:
+                review_context["independent_acceptance"] = acceptance["spec"]
+            def _invoke_review():
+                return enforce_review(
+                    invoke_with_knowledge("review", review_rule_context, REVIEW_PROMPT + encode(review_context), target=workspace), config)
+            review = sealed(
+                "review",
+                {"review_key": review_key, "patch_hash": fingerprint(patch)},
+                _invoke_review,
+                accept=_approved_review)
+        # 首轮评审调用期间仍可能写入修订或取消；此处重读一次边界，与评估通过后的
+        # 那次迁移不重复——它覆盖的是评审调用自身的时间窗，缺了它，已付费的高风险
+        # 评审会继续为已作废的候选执行。
+        transition("evaluating", {"stage": "review"})
+        graph.observe("review", review_key, review, review["decision"])
+        risk_review = None
+        if risk_review_required({**plan, "risk": "high"} if sensitive_paths else plan, review, touched, patch) and not skip_paid_review:
+            # 复用的高风险评审记录同样逐项隔离；fresh 输出仍走正常 enforce_review 门禁。
+            graph.observe("risk_review", [review_key, fingerprint(patch)], None, "running")
+            risk_review = None if experiment else cached(
+                runtime, run, "risk_review", review_key, accept=_approved_review,
+                normalize=lambda value: enforce_cached_review(value, config))
+            if risk_review is None:
+                risk_context = {"task": context["task"], "plan": plan, "evaluation": _review_evidence(evaluation),
+                                **review_rule_context}
+                if acceptance:
+                    risk_context["independent_acceptance"] = acceptance["spec"]
+                def _invoke_risk_review():
+                    return enforce_review(invoke_with_knowledge("risk_review", review_rule_context, REVIEW_PROMPT +
+                        "This is an additional high-risk review in a fresh session. Focus on permission boundaries, "
+                        "credential exposure, failure paths, dependency or schema changes, and backward compatibility. "
+                        "Review the concrete sensitive paths and patch lines supplied; do not broaden the review merely "
+                        "because the planner marked the task high risk. "
+                        "Missing negative-path verification must be reported as insufficient evidence. "
+                        "For each evidence gap, name the affected path or boundary, the missing check or observation, "
+                        "and the expected result in that area's assessment reason. "
+                        "Do not rely on another reviewer's assessment.\n" + encode(risk_context), target=workspace), config)
+                risk_review = sealed(
+                    "risk_review",
+                    {"review_key": review_key, "patch_hash": fingerprint(patch)},
+                    _invoke_risk_review,
+                    accept=_approved_review)
+            (directory / "risk-review.json").write_text(encode(risk_review), encoding="utf-8")
+            if not experiment:
+                save(runtime, run, "risk_review", risk_review, review_key)
+            if risk_review["decision"] != "pass":
+                review = risk_review
+        counterexample = None
+        if cross and review["decision"] == "pass" and evaluation["decision"] == "pass":
+            counterexample = _counterexample_review(runtime, run, config, delegation_runner(), context["task"],
+                                                    patch, evaluation, source, base, directory, seeds)
+            if counterexample["veto"]:
+                review = {**review, "decision": "fail", "reason": "Verified counterexample on the sealed patch"}
+                graph.observe("review", review_key, counterexample, "fail")
+        graph.observe("risk_review", [review_key, fingerprint(patch)], risk_review,
+                      risk_review["decision"] if risk_review else "not_required")
+        (directory / "review.json").write_text(encode(review), encoding="utf-8")
+        if not experiment:
+            save(runtime, run, "review", review, review_key)
+            if review["decision"] != "pass":
+                # A rejected patch must be implemented again, not replayed unchanged.
+                runtime.store.execute("DELETE FROM stages WHERE signature=? AND stage IN ('validated_candidate','implementation') AND run IN (SELECT id FROM runs WHERE task=?)", (candidate_key, task["id"]))
+        outcome = {"decision": review["decision"] if evaluation["decision"] == "pass" else evaluation["decision"], "reason": review["reason"], "summary": result["summary"], "files": files,
+                   "evaluation": evaluation, "review": review, "risk": plan["risk"], "base": base,
+                   "risk_review": risk_review,
+                   "value": plan.get("value"),
+                   "patch_hash": fingerprint(patch)}
+        if counterexample:
+            outcome["counterexample"] = counterexample
+        return outcome
+
+    def delegation_runner():
+        nonlocal runner
+        if runner is None:
+            runner = runtime.agent.delegation_runner(
+                project["id"], run["id"], config, int(dual) + int(cross) * (2 if dual else 1),
+                cancel=lambda: runtime.is_cancelled(run))
+        return runner
+
+    def search():
+        from .hypothesis_search import DualHypothesisController, Hypothesis
+        from .session_tree import SessionTree
+
+        if not dual:
+            return attempt(graph, workspace, baseline, candidate_key, saved_candidate, saved_implementation)
+        h1 = options.get("h1") or Hypothesis(
+            "H1", tuple(original_scope), plan["reason"], tuple(plan.get("value", {}).get("evidence", ())),
+            proposed_scope=tuple(original_scope))
+        h2 = options.get("h2")
+        if isinstance(h1, dict):
+            h1 = Hypothesis(**h1)
+        if isinstance(h2, dict):
+            h2 = Hypothesis(**h2)
+        controller = DualHypothesisController()
+        sessions = SessionTree(runtime.store, run["id"])
+        root = sessions.append("baseline", {"base": base, "plan": plan_key}, role="system")
+        sessions.append("hypothesis", {"hypothesis_id": h1.hypothesis_id}, role="system")
+        if not h1.supporting_evidence:
+            raise ValueError("The first hypothesis requires baseline evidence")
+        first = attempt(graph, workspace, baseline, candidate_key, saved_candidate, saved_implementation, h1)
+        if not first:
+            return first
+        observed = _search_result(first, h1, context["previous_attempts"],
+                                  falsified=options.get("root_falsified") is True)
+        sessions.append("verdict", {"decision": observed["status"]}, role="system")
+        economics = options.get("economics")
+        gate = controller.should_branch(observed, **economics) if economics else {"decision": "stop_budget"}
+        if gate["decision"] != "branch_second" or not h2:
+            controller.record_selection(graph, task["id"], [("A", h1, observed)],
+                                        "A" if first["decision"] == "pass" else None)
+            return {**first, "hypothesis_search": {"branch": "A", "gate": gate}}
+
+        def build_candidate(fresh, replay, diagnosis):
+            restore(seeds, fresh, config)
+            if prepare_workspace(fresh):
+                raise RuntimeError("Dependency setup modified the second baseline")
+            # Preserve A's evidence. Delivery reads only the canonical files reconstructed for B.
+            archive = directory / "hypothesis-A"
+            archive.mkdir()
+            for name in ("candidate", "candidate.patch", "evaluation", "review.json", "risk-review.json",
+                         "counterexample-candidate", "counterexample-baseline"):
+                path = directory / name
+                if path.exists():
+                    path.rename(archive / name)
+            key = fingerprint([candidate_key, h2.to_dict(), diagnosis])
+            graph.ensure_writable()
+            second = attempt(replay, fresh, snapshot(source, directory / "baseline-B", base), key,
+                             None, None, h2, diagnosis)
+            return {**_search_result(second, h2, ()), "outcome": second}
+
+        result = controller.execute_second_branch(
+            h1, h2, observed, graph=graph, sessions=sessions, fork_point=root.id, runner=delegation_runner(),
+            task_id=task["id"], source=source, base=base, destination=directory / "workspace-B",
+            build_candidate=build_candidate, deadline=time.monotonic() + config["deadlines"]["model_seconds"],
+            economics=economics)
+        if result["outcome"] is None:
+            return None
+        if result["status"] == "pass":
+            # Point the production journal at the selected replay. Authorization
+            # and delivery remain exclusive to the main graph.
+            graph.ensure_writable()
+            selected = ExecutionGraph(runtime.store, run["id"], project["id"], branch=result["replay"])
+            evidence = selected.state()
+            for node in ("implement", "verify", "review", "risk_review"):
+                checkpoint = evidence[node]
+                graph.observe(node, [selected.branch, checkpoint.seq], checkpoint.output_ref, checkpoint.status)
+        return {**result["outcome"], "hypothesis_search": {
+            "branch": "B", "replay": result["replay"], "gate": gate}}
+
+    try:
+        outcome = search()
+        if recorded and outcome and outcome["decision"] in ("pass", "fail"):
+            from .knowledge import record_memory_outcome
+            record_memory_outcome(runtime.store, run["id"], float(outcome["decision"] == "pass"))
+        return outcome
     finally:
         if acceptance_executor is not None:
             acceptance_cancel.set()
             acceptance_executor.shutdown(wait=True, cancel_futures=True)
-    if not experiment:
-        # Real evaluate() results always carry the execution environment; older
-        # or stubbed records can miss the key, and reuse would then discard
-        # them as incomplete. Bind the current identity at save time so every
-        # stored evaluation is reusable on the same host. Resolving it probes
-        # the sandbox backend, which can be unavailable even though the checks
-        # already ran (the readiness gate saw it earlier, or Docker went away
-        # mid-run): that bookkeeping failure must keep the completed verdict
-        # instead of failing the candidate as an environment fault. A record
-        # saved without the key is refused by ``_reusable_evaluation`` and the
-        # evaluation simply runs again, so nothing unverified becomes reusable.
-        if isinstance(evaluation, dict) and "execution_environment" not in evaluation:
-            try:
-                identity = runtime.evaluator.execution_identity(config)
-            except Exception:
-                pass
-            else:
-                evaluation = {**evaluation, "execution_environment": identity}
-        if branch and evaluation["decision"] == "pass":
-            from .learning import Guardrails
-            evaluation = Guardrails(runtime.store).verify_candidate(
-                project["id"], branch, run["id"], task["id"], base, fingerprint(patch), evaluation, strategies, skills)
-        save(runtime, run, "evaluation", evaluation, candidate_key)
-    if acceptance and not acceptance_future:
-        graph.observe("acceptance_baseline", [base, acceptance, environment["sha256"]],
-                      evaluation.get("acceptance"), "reused" if saved_evaluation else "completed")
-    graph.observe("verify", evaluation_source, evaluation, evaluation["decision"])
-    if evaluation["decision"] != "pass" and not experiment:
-        # A completed evaluation that did not pass rejects this exact patch, so
-        # the retry must implement again rather than replay it unchanged; only
-        # runs that never reached a verdict keep the implementation checkpoint.
-        runtime.store.execute("DELETE FROM stages WHERE signature=? AND stage IN ('validated_candidate','implementation') AND run IN (SELECT id FROM runs WHERE task=?)", (candidate_key, task["id"]))
-        return {**evaluation, "evaluation": evaluation}
-    if not experiment and evaluation["decision"] == "pass":
-        runtime.store.put_setting("verified-checks:" + project["id"], {"base": base, "checks": checks,
-                               "compatibility": check_compatibility(config), "at": time.time()})
-    if not experiment:
-        save(runtime, run, "validated_candidate", {"patch": patch, "patch_hash": fingerprint(patch), "summary": result["summary"]}, candidate_key)
-    transition("evaluating", {"stage": "review"})
-    # 试验判定在评估失败时直接取评估结论（见 outcome["decision"]），评审 verdict 必然
-    # 被丢弃；此时仍为 review/risk_review 各付一次模型调用纯属浪费，两个付费调用一并
-    # 跳过，改用评估证据占位保留失败诊断。
-    skip_paid_review = experiment and evaluation["decision"] != "pass"
-    review_key = _review_key(run, task, base, strategies, config, plan, evaluation, result["summary"], patch)
-    review_rules = [] if experiment else applicable_rules(runtime.store, project["id"], touched, source, base, legacy_only=True)
-    review_rule_context = knowledge_context(touched, candidate=True)
-    if review_rules:
-        review_rule_context["confirmed_maintenance_rules"] = review_rules
-    if review_rule_context:
-        review_key = fingerprint({"review_key": review_key, **review_rule_context})
-    # 复用历史评审记录时逐项隔离：归一化后仍无法通过评审门禁的记录只作废该项，
-    # 随后重新评审；其余阶段照常复用，不再中断整个恢复。
-    graph.observe("review", review_key, None, "running")
-    saved_review = None if experiment else cached(
-        runtime, run, "review", review_key, accept=_approved_review,
-        normalize=lambda value: enforce_cached_review(value, config))
-    review = saved_review
-    if review is None and skip_paid_review:
-        review = {"decision": "skipped", "reason": evaluation["reason"],
-                  "skipped": "evaluation_not_passed",
-                  "evaluation": _review_evidence(evaluation, include_test_output=False)}
-    if review is None:
-        review_context = {"task": context["task"], "plan": plan, "evaluation": _review_evidence(evaluation),
-                          "summary": result["summary"], **review_rule_context}
-        if acceptance:
-            review_context["independent_acceptance"] = acceptance["spec"]
-        def _invoke_review():
-            return enforce_review(
-                invoke_with_knowledge("review", review_rule_context, REVIEW_PROMPT + encode(review_context)), config)
-        review = sealed(
-            "review",
-            {"review_key": review_key, "patch_hash": fingerprint(patch)},
-            _invoke_review,
-            accept=_approved_review)
-    # 首轮评审调用期间仍可能写入修订或取消；此处重读一次边界，与评估通过后的
-    # 那次迁移不重复——它覆盖的是评审调用自身的时间窗，缺了它，已付费的高风险
-    # 评审会继续为已作废的候选执行。
-    transition("evaluating", {"stage": "review"})
-    graph.observe("review", review_key, review, review["decision"])
-    risk_review = None
-    if risk_review_required({**plan, "risk": "high"} if sensitive_paths else plan, review, touched, patch) and not skip_paid_review:
-        # 复用的高风险评审记录同样逐项隔离；fresh 输出仍走正常 enforce_review 门禁。
-        graph.observe("risk_review", [review_key, fingerprint(patch)], None, "running")
-        risk_review = None if experiment else cached(
-            runtime, run, "risk_review", review_key, accept=_approved_review,
-            normalize=lambda value: enforce_cached_review(value, config))
-        if risk_review is None:
-            risk_context = {"task": context["task"], "plan": plan, "evaluation": _review_evidence(evaluation),
-                            **review_rule_context}
-            if acceptance:
-                risk_context["independent_acceptance"] = acceptance["spec"]
-            def _invoke_risk_review():
-                return enforce_review(invoke_with_knowledge("risk_review", review_rule_context, REVIEW_PROMPT +
-                    "This is an additional high-risk review in a fresh session. Focus on permission boundaries, "
-                    "credential exposure, failure paths, dependency or schema changes, and backward compatibility. "
-                    "Review the concrete sensitive paths and patch lines supplied; do not broaden the review merely "
-                    "because the planner marked the task high risk. "
-                    "Missing negative-path verification must be reported as insufficient evidence. "
-                    "For each evidence gap, name the affected path or boundary, the missing check or observation, "
-                    "and the expected result in that area's assessment reason. "
-                    "Do not rely on another reviewer's assessment.\n" + encode(risk_context)), config)
-            risk_review = sealed(
-                "risk_review",
-                {"review_key": review_key, "patch_hash": fingerprint(patch)},
-                _invoke_risk_review,
-                accept=_approved_review)
-        (directory / "risk-review.json").write_text(encode(risk_review), encoding="utf-8")
-        if not experiment:
-            save(runtime, run, "risk_review", risk_review, review_key)
-        if risk_review["decision"] != "pass":
-            review = risk_review
-    graph.observe("risk_review", [review_key, fingerprint(patch)], risk_review,
-                  risk_review["decision"] if risk_review else "not_required")
-    (directory / "review.json").write_text(encode(review), encoding="utf-8")
-    if not experiment:
-        save(runtime, run, "review", review, review_key)
-        if review["decision"] != "pass":
-            # A rejected patch must be implemented again, not replayed unchanged.
-            runtime.store.execute("DELETE FROM stages WHERE signature=? AND stage IN ('validated_candidate','implementation') AND run IN (SELECT id FROM runs WHERE task=?)", (candidate_key, task["id"]))
-    outcome = {"decision": review["decision"] if evaluation["decision"] == "pass" else evaluation["decision"], "reason": review["reason"], "summary": result["summary"], "files": files,
-               "evaluation": evaluation, "review": review, "risk": plan["risk"], "base": base,
-               "risk_review": risk_review,
-               "value": plan.get("value"),
-               "patch_hash": fingerprint(patch)}
-    return outcome

@@ -4,6 +4,7 @@ import difflib
 import heapq
 import json
 import logging
+import math
 import re
 import time
 
@@ -998,3 +999,66 @@ def value_priority(value, risk):
     cost = {"low": 0, "medium": 8, "high": 16}[value["effort"]]
     uncertainty = {"high": 0, "medium": 8, "low": 25}[value["confidence"]]
     return max(1, min(99, 40 + benefit - cost - uncertainty - {"low": 0, "medium": 5, "high": 10}[risk]))
+
+
+RISK_WEIGHTS = {"intercept": -2., "churn": 1., "complexity": .8, "regression": 1.5,
+                "coverage_gap": 1., "contract_centrality": .8, "coverage_unknown": .25}
+
+
+def _unit(value):
+    if not math.isfinite(value):
+        raise ValueError("Expected finite risk feature")
+    return min(1., max(0., float(value)))
+
+
+def risk_features(features):
+    values = {key: _unit(features.get(key, 0.)) for key in
+              ("churn", "complexity", "regression", "contract_centrality")}
+    coverage = features.get("coverage")
+    unknown = (features.get("coverage_unknown") or
+               coverage is None and ("coverage" in features or features.get("coverage_gap") is None))
+    gap = 0. if unknown else 1 - _unit(coverage) if coverage is not None else _unit(features["coverage_gap"])
+    return {**values, "coverage_gap": gap, "coverage_unknown": float(bool(unknown))}
+
+
+def defect_risk_probability(features, weights=None):
+    w = RISK_WEIGHTS if weights is None else weights
+    score = w.get("intercept", 0.) + sum(w.get(k, 0.) * x for k, x in risk_features(features).items())
+    return 1 / (1 + math.exp(-score)) if score >= 0 else math.exp(score) / (1 + math.exp(score))
+
+
+def rank_inspection_targets(targets, *, weights=None, lambda_unc=0.35, rotation_tick=0, exploration_interval=4):
+    if type(exploration_interval) is not int or exploration_interval < 1:
+        raise ValueError("Expected a positive exploration interval")
+    ranked = []
+    for target in targets:
+        features = risk_features(target.get("features", target))
+        p = defect_risk_probability(features, weights)
+        uncertainty = _unit(target.get("uncertainty", features["coverage_unknown"]))
+        priority = p * target.get("impact", 1.) / max(.1, target.get("cost", 1.)) + lambda_unc * uncertainty
+        ranked.append({**target, "features": features, "probability": p, "uncertainty": uncertainty,
+                       "priority": priority, "exploration": False})
+    ranked.sort(key=lambda row: -row["priority"])
+    if ranked and rotation_tick > 0 and rotation_tick % exploration_interval == 0:
+        index = max(range(len(ranked)), key=lambda i: (ranked[i]["uncertainty"],
+                                                       -(ranked[i].get("last_inspected") or 0)))
+        target = ranked.pop(index)
+        ranked.insert(0, {**target, "exploration": True})
+    return ranked
+
+
+def update_risk_weights(weights, labeled_observations, *, lr=0.15, l2=0.05):
+    """Online regularized logistic updates on adjudicated defects and false positives."""
+    current = dict(RISK_WEIGHTS if weights is None else weights)
+    for observation in labeled_observations:
+        if isinstance(observation, dict):
+            features, label = observation["features"], observation["label"]
+        else:
+            features, label = observation
+        if label not in (0, 1):
+            raise ValueError("Expected a confirmed risk label")
+        error = label - defect_risk_probability(features, current)
+        for key, value in {"intercept": 1., **risk_features(features)}.items():
+            w = current.get(key, 0.)
+            current[key] = w + lr * (error * value - l2 * w)
+    return current

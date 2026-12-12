@@ -3,7 +3,9 @@ from collections import defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+import json
 import math
+import random
 import re
 import time
 
@@ -498,3 +500,174 @@ def before_invoke(store, health, project, run, role, prompt, config, providers, 
     chosen = [routes[i] if i == selected else {**routes[i], "model_version": candidates[i]["model_version"]}
               for i in allowed if i >= selected]
     return (chosen, decision if live else None) if with_decision else chosen
+
+
+PRECALL_FEATURES = ("log_files", "n_modules", "fanout", "dependency_depth", "retrieval_entropy",
+                    "history_failure_rate", "risk_score", "has_concurrency", "has_migration", "test_availability")
+
+
+def extract_precall_features(context):
+    """Positive list only. Never derive a feature from the candidate diff or outcome."""
+    def number(name, default=0):
+        value = float(context.get(name, default))
+        if not math.isfinite(value):
+            raise ValueError("Non-finite pre-call feature")
+        return max(0., value)
+
+    meta = context.get("retrieval_meta") or (context.get("code_map") or {}).get("retrieval_meta") or {}
+    risk = {"low": 0., "medium": .5, "high": 1.}.get(context.get("risk"))
+    return {"log_files": math.log1p(number("n_files")), "n_modules": number("n_modules"),
+            "fanout": number("fanout"), "dependency_depth": number("dependency_depth"),
+            "retrieval_entropy": number("retrieval_entropy", meta.get("retrieval_entropy", 0)),
+            "history_failure_rate": min(1., number("history_failure_rate")),
+            "risk_score": risk if risk is not None else min(1., number("risk_score")),
+            "has_concurrency": float(bool(context.get("has_concurrency"))),
+            "has_migration": float(bool(context.get("has_migration"))),
+            "test_availability": min(1., number("test_availability"))}
+
+
+def _vector(features):
+    values = [features[key] for key in PRECALL_FEATURES] if isinstance(features, dict) else list(features)
+    if len(values) != len(PRECALL_FEATURES) or not all(map(_valid, values)):
+        raise ValueError("Expected ten finite pre-call features")
+    return [1.] + values
+
+
+def _sigmoid(logit):
+    value = math.exp(-abs(logit))
+    return 1 / (1 + value) if logit >= 0 else value / (1 + value)
+
+
+def _dot(left, right):
+    return math.fsum(a * b for a, b in zip(left, right))
+
+
+class LogisticDifficultyModel:
+    """One model per route, with regularized intercept and diagonal precision."""
+    def __init__(self, lambda_l2=1., *, min_samples=20, z=1.645):
+        if not _valid(lambda_l2) or not lambda_l2 or type(min_samples) is not int or min_samples < 1 or not _valid(z):
+            raise ValueError("Invalid logistic model settings")
+        self.lambda_l2, self.min_samples, self.z = lambda_l2, min_samples, z
+        self.weights = [0.] * (len(PRECALL_FEATURES) + 1)
+        self.precision = [lambda_l2] * len(self.weights)
+        self.wins = self.n = 0
+
+    def fit(self, features, labels=None, *, max_iter=150):
+        pairs = list(features)
+        if labels is not None:
+            labels = list(labels)
+            if len(labels) != len(pairs):
+                raise ValueError("Mismatched labels")
+            pairs = list(zip(pairs, labels))
+        data = [(_vector(x), y) for x, y in pairs]
+        if any(y not in (0, 1) for _, y in data):
+            raise ValueError("Expected binary success outcomes")
+        self.n, self.wins = len(data), int(sum(y for _, y in data))
+        penalty = self.lambda_l2
+
+        def loss(weights):
+            total = penalty * _dot(weights, weights) / 2
+            for x, y in data:
+                t = _dot(weights, x)
+                total += max(0., t) - y * t + math.log1p(math.exp(-abs(t)))
+            return total
+
+        # Damped gradient descent with diagonal Hessian preconditioning and
+        # backtracking. Recompute precision at the final point, including the prior.
+        w = [0.] * len(self.weights)
+        for iteration in range(max_iter + 1):
+            gradient = [penalty * v for v in w]
+            diagonal = [penalty] * len(w)
+            for x, y in data:
+                p = _sigmoid(_dot(w, x))
+                for i, value in enumerate(x):
+                    gradient[i] += (p - y) * value
+                    diagonal[i] += p * (1 - p) * value ** 2
+            if iteration == max_iter or max(map(abs, gradient)) < 1e-7:
+                break
+            step = [g / h for g, h in zip(gradient, diagonal)]
+            old, scale = loss(w), 1.
+            while scale > 1e-9:
+                candidate = [v - scale * d for v, d in zip(w, step)]
+                if loss(candidate) <= old - 1e-4 * scale * _dot(gradient, step):
+                    w = candidate
+                    break
+                scale *= .5
+            else:
+                break
+        self.weights, self.precision = w, diagonal
+        return self
+
+    def predict_proba(self, features):
+        if self.n < self.min_samples:
+            return (self.wins + 1) / (self.n + 2)
+        return _sigmoid(_dot(self.weights, _vector(features)))
+
+    def lcb(self, features):
+        if self.n < self.min_samples:
+            return beta_lower_bound(self.wins, self.n - self.wins)
+        x = _vector(features)
+        variance = math.fsum(v * v / h for v, h in zip(x, self.precision))
+        return _sigmoid(_dot(self.weights, x) - self.z * math.sqrt(variance))
+
+
+def record_difficulty_observation(store, project, run_id, task_id, model_key, features, *,
+                                  assignment_prob, passed, marginal_cost, latency_seconds, is_eval_pool=False):
+    if (not all(map(_valid, (assignment_prob, marginal_cost, latency_seconds))) or not 0 < assignment_prob <= 1
+            or type(is_eval_pool) is not bool or is_eval_pool and assignment_prob == 1 or passed not in (0, 1)):
+        raise ValueError("Invalid assignment or difficulty outcome")
+    frozen = dict(zip(PRECALL_FEATURES, _vector(features)[1:]))
+    identifier = uid()
+    store.execute("INSERT INTO routing_difficulty_observations VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                  (identifier, project, run_id, task_id, model_key, encode(frozen), assignment_prob,
+                   passed, marginal_cost, latency_seconds, is_eval_pool, time.time()))
+    return identifier
+
+
+def route_by_difficulty(context, candidates, *, models=None, q_min=.8, escalation_cost=0.,
+                        eval_pool=False, eval_pool_prob=0., rng=None, store=None, project=None):
+    """Choose among pre-admitted routes only. The host records the returned assignment at settlement."""
+    if (not 0 <= q_min <= 1 or not 0 <= eval_pool_prob <= 1 or not _valid(escalation_cost)
+            or type(eval_pool) is not bool):
+        raise ValueError("Invalid routing thresholds")
+    features = extract_precall_features(context) if "log_files" not in context else dict(
+        zip(PRECALL_FEATURES, _vector(context)[1:]))
+    options = list(candidates)
+    keys = [row["model_key"] for row in options]
+    if not keys or not all(keys) or len(set(keys)) != len(keys):
+        raise ValueError("Expected distinct, admitted model keys")
+    rng = rng or random.SystemRandom()
+    pooled = eval_pool or bool(eval_pool_prob and rng.random() < eval_pool_prob)
+    if pooled and len(keys) < 2:
+        raise ValueError("Random assignment requires at least two models")
+    forecasts = []
+    for row in options:
+        key = row["model_key"]
+        cost = row.get("cost", row.get("expected_cost_usd"))
+        if not _valid(cost):
+            raise ValueError("Expected a known nonnegative model cost")
+        model = (models or {}).get(key)
+        if model is None:
+            model = LogisticDifficultyModel()
+            if store is not None:
+                # Fitting on production choices would confound ability with task difficulty.
+                rows = store.query("SELECT features_json,passed FROM routing_difficulty_observations "
+                                   "WHERE project=? AND is_eval_pool=1 AND model_key=? ORDER BY created DESC LIMIT 2000",
+                                   (project, key))
+                model.fit((json.loads(r["features_json"]), r["passed"]) for r in rows)
+        p, lower = model.predict_proba(features), model.lcb(features)
+        forecasts.append({"model_key": key, "probability": p, "lcb": lower,
+                          "expected_total_cost": cost + (1 - p) * escalation_cost,
+                          "cold_start": model.n < model.min_samples, "strong": bool(row.get("strong"))})
+    eligible = [row for row in forecasts if row["lcb"] >= q_min]
+    if pooled:
+        best, reason = rng.choice(forecasts), "randomized_eval_pool"
+    elif eligible:
+        best = min(eligible, key=lambda r: (r["expected_total_cost"], -r["lcb"]))
+        reason = "lowest_expected_cost"
+    else:
+        cold = all(r["cold_start"] for r in forecasts)
+        best = max(forecasts, key=lambda r: (r["lcb"], r["strong"], r["probability"]))
+        reason = "cold_start_strong_fallback" if cold else "difficulty_escalated"
+    return {**best, "features": features, "reason": reason, "is_eval_pool": pooled,
+            "assignment_prob": 1 / len(options) if pooled else 1.}

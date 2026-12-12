@@ -37,7 +37,7 @@ class MigrationTest(unittest.TestCase):
             old = Store(root)
             old.put_setting("before", 17)
             old.close()
-        scripts = schema_migrations.scripts()
+        scripts = [(v, sql) for v, sql in schema_migrations.scripts() if v <= 18]
         version, sql = scripts[-1]
         self.assertEqual(version, 18)
         with patch.object(schema_migrations, "scripts", return_value=scripts[:-1] + [(18, sql + b"INVALID SQL;\n")]):
@@ -54,12 +54,12 @@ class MigrationTest(unittest.TestCase):
         current.close()
         with self.assertLogs("adaptive_rsi.schema_migrations", "WARNING"):
             current = Store(root)
-        self.assertEqual(current.schema_migrations()[-1]["checksum"], hashlib.sha256(sql).hexdigest())
+        self.assertEqual(current.schema_migrations()[17]["checksum"], hashlib.sha256(sql).hexdigest())
         current.close()
         with patch.object(schema_migrations, "SCRIPTS", previous), self.assertRaisesRegex(RuntimeError, "newer"):
             Store(root)
         db = sqlite3.connect(root / "state.sqlite3")
-        db.executescript("DELETE FROM schema_migrations WHERE version=18; DROP TABLE sleep_consolidation_cursor; "
+        db.executescript("DELETE FROM schema_migrations WHERE version>=18; DROP TABLE sleep_consolidation_cursor; "
                          "CREATE TABLE sleep_consolidation_cursor(project TEXT, last_run_at REAL);")
         db.close()
         with self.assertRaisesRegex(RuntimeError, "Incomplete adaptive evolution"):

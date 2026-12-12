@@ -166,6 +166,10 @@ def summary(runtime, project):
                        "AS guardrails", (identifier, identifier))
     windows = report(store, [now - 2 * WEEK, now - WEEK, now], identifier)["windows"]
     priorities, counts = _priorities(store, identifier)
+    from .hypothesis_search import store_selection_regret
+    statuses = {row["frontier_status"]: row["n"] for row in store.query(
+        "SELECT frontier_status,count(*) AS n FROM pareto_policies WHERE project=? AND kind='solver' "
+        "GROUP BY frontier_status", (identifier,))}
     return {"status": {"name": project["name"], "paused": bool(project["paused"]),
                        "archived": bool(store.setting("project-archived:" + identifier))},
             "track": _track(store, identifier), "priorities": priorities, "priority_counts": counts,
@@ -173,6 +177,8 @@ def summary(runtime, project):
             "maintenance": windows[-1]["maintenance"],
             "trend": [{k: w[k] for k in ("start", "end", "maintenance")} for w in windows],
             "routing_decisions": _routing_decisions(store, identifier),
+            "selection_regret": store_selection_regret(store, identifier),
+            "policy_evolution": {"solver_candidates": sum(statuses.values()), "by_status": statuses},
             "sleep_consolidation": _sleep_brief(store, identifier),
             "cross_model_assets": assets, "inspector": _inspector(runtime, identifier)}
 

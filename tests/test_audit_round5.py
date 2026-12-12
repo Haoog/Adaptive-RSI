@@ -350,7 +350,8 @@ class AuditRound5Test(unittest.TestCase):
         self.assertTrue(restored["restored"])
         checked = Store(self.root / "restored")
         self.addCleanup(checked.close)
-        self.assertEqual([row["version"] for row in checked.schema_migrations()], list(range(1, 19)))
+        from adaptive_rsi.schema_migrations import SCRIPTS
+        self.assertEqual([row["version"] for row in checked.schema_migrations()], list(range(1, SCRIPTS[-1][0] + 1)))
 
     def test_snapshot_and_config_revision_prevent_cross_tab_overwrite(self):
         with self.store.snapshot():

@@ -14,7 +14,8 @@ from contextlib import ExitStack
 
 
 CLEANUP_NAMES = ("workspace", "candidate", "baseline", "evaluation", "experiments",
-                 "dependencies", "acceptance-design", "acceptance", "feedback")
+                 "dependencies", "acceptance-design", "acceptance", "feedback",
+                 "hypothesis-A", "workspace-B", "baseline-B", "counterexample-candidate", "counterexample-baseline")
 
 # pipeline.py 直接写到 runs/<id>/ 顶层的普通文件；它们不在 CLEANUP_NAMES 的
 # 目录分支里。漏掉任何一个，runs.path 置空后就没有入口再找到它，保留承诺
