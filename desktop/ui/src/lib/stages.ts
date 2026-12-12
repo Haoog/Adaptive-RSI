@@ -67,18 +67,33 @@ function adjacency(edges: Edge[], reverse: boolean) {
   return links
 }
 
-// Two independent walks. A common ancestor must never light a sibling.
-export function evidenceChain(edges: Edge[], selected: string) {
-  const highlighted = new Set<string>()
-  for (const reverse of [false, true]) {
+// A path through the selection can run along ancestors or descendants, but
+// never along a shortcut between them that bypasses the selected evidence.
+export function evidenceTrail(edges: Edge[], selected: string) {
+  function walk(reverse: boolean) {
     const links = adjacency(edges, reverse)
-    const seen = new Set([selected])
-    for (const id of seen) {
-      highlighted.add(id)
-      for (const next of links.get(id) || []) seen.add(next)
+    const distance = new Map([[selected,0]])
+    for (const [id,depth] of distance) {
+      for (const next of links.get(id) || []) {
+        if (!distance.has(next)) distance.set(next,depth + 1)
+      }
     }
+    return distance
   }
-  return highlighted
+  const parents = walk(true), children = walk(false)
+  const nodes = new Set([...parents.keys(),...children.keys()])
+  const lead = Math.min(4, Math.max(0, ...parents.values()))
+  function delay(edge: Edge) {
+    const before = parents.get(edge.target), after = children.get(edge.source)
+    if (before != null) return Math.max(0,lead - before - 1) * 110
+    if (after != null) return (lead + Math.min(4,after)) * 110
+    return null
+  }
+  return {nodes, delay}
+}
+
+export function evidenceChain(edges: Edge[], selected: string) {
+  return evidenceTrail(edges,selected).nodes
 }
 
 export function filmLayout(graph: Graph, learning: Learning) {
@@ -153,7 +168,9 @@ export type Totals = { calls: number, tokens: number, model_seconds: number, unk
   first_response_seconds?: number, estimated_usd: number | null, unpriced_calls: number, priced_calls: number }
 export type Usage = { summary: Totals, roles: (Totals & Route & {role: string})[] }
 export type Engine = { id: string, credential_status: string, health?: {paused: boolean, failures: number, retry_at?: number},
-  catalog?: {models: {id: string, enabled?: boolean, missing?: boolean, kind?: string, unit_price?: number}[]} }
+  engine_capabilities?: Source['capabilities'],
+  catalog?: {models: {id: string, enabled?: boolean, missing?: boolean, configured?: boolean, kind?: string, unit_price?: number,
+    efforts?: string[], capabilities?: {efforts?: string[]}}[]} }
 export type Center = {providers: Engine[]}
 export function metrics(row: Totals) {
   return {calls: row.calls, tokens: row.calls > row.unknown_calls ? row.tokens : null,

@@ -1,6 +1,23 @@
 'use strict';
 // 界面文案独立于任务内容；切换语言不会改写用户数据和运行证据。
 const english = {
+  "五角色模型分工": "Five model roles",
+  "分析与自进化优先本地、低价或轻量模型。": "Prefer local, lower-cost or lightweight models for discovery and evolution.",
+  "核心角色优先最高推理档位，交叉评审优先不同模型家族。": "Maximize core effort and prefer another model family for review.",
+  "优先跨模型评审，核心角色使用高推理档位。": "Prefer a different reviewer model and high effort for core roles.",
+  "自进化": "Self-evolution",
+  "分析发现": "Discovery",
+  "独立评审": "Independent review",
+  "从预设开始，分别选择五个角色的引擎、模型与推理深度。": "Start with a preset, then choose an engine, model and effort for each role.",
+  "移除备用": "Remove fallback",
+  "预览和保存均不调用模型": "Preview and save run no inference",
+  "点选预设可按实现模型重新填充五行。": "Select a preset to refill all five rows from the implementation model.",
+  "验证路线": "Test route",
+  "同模型自审 · 建议为评审换用不同模型": "Same-model review \u00b7 Consider a different reviewer model",
+  "交叉评审已启用": "Cross-review enabled",
+  "模型目录": "Model catalog",
+  "推理深度": "Effort",
+  "已自定义": "Customized",
   "前沿": "Frontier",
   "待证": "Pending",
   "被支配": "Dominated",

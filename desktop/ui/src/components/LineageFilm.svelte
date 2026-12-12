@@ -1,7 +1,7 @@
 <script lang="ts">
   import { api } from '../lib/api'
   import { errorText, type Words } from '../lib/i18n'
-  import { decide, evidenceChain, filmLayout, hasEvidence, marks, promote, revoke,
+  import { decide, evidenceTrail, filmLayout, hasEvidence, marks, promote, revoke,
     type Graph, type Summary, type Learning, type Edits, type Vertex } from '../lib/stages'
   let { t, project, revision, initial, onChange, brief }: {t: Words, project: string, revision: number,
     initial: string, brief?: Summary['sleep_consolidation'], onChange: () => void} = $props()
@@ -10,7 +10,7 @@
   let editing = $state(false), busy = $state(false), reason = $state(''), retry = $state(0)
   let edits = $state<Edits>({rule:'', reason:'', validation_gap:''})
   let layout = $derived(data && filmLayout(data.graph, data.learning))
-  let chain = $derived(evidenceChain(data?.graph.edges || [], selected))
+  let trail = $derived(evidenceTrail(layout?.links || [], selected))
   let vertex = $derived(layout?.nodes.find(n => n.id === selected))
   let draft = $derived(data?.learning.learning_candidates.find(n => 'draft:' + n.id === selected))
   let fact = $derived(data?.learning.project_knowledge.find(n => 'knowledge:' + n.id === selected))
@@ -89,12 +89,16 @@
         <div class="film-grid" style:width={layout.width+'px'} style:height={layout.height+'px'}>
           <svg aria-hidden="true" width={layout.width} height={layout.height}>
             {#each layout.links as link}
-              <path class:retired={link.retired} class:dim={selected && !(chain.has(link.source) && chain.has(link.target))}
-                class:lit={selected && chain.has(link.source) && chain.has(link.target)} d={link.path}/>
+              {@const delay = vertex ? trail.delay(link) : null}
+              {@const lit = delay !== null}
+              <path class:retired={link.retired} class:dim={!!vertex && !lit} class:lit d={link.path}/>
+              {#if lit}
+                {#key selected}<path class="pulse" pathLength="1" d={link.path} style:animation-delay={delay+"ms"}/>{/key}
+              {/if}
             {/each}
           </svg>
           {#each layout.nodes as n (n.id)}
-            <button class="vertex" class:retired={n.retired} class:dim={selected && !chain.has(n.id)} aria-pressed={n.id === selected}
+            <button class="vertex" class:retired={n.retired} class:dim={!!vertex && !trail.nodes.has(n.id)} class:linked={!!vertex && trail.nodes.has(n.id)} aria-pressed={n.id === selected}
               style:left={n.x+'px'} style:top={n.y+'px'} title={caption(n) + ' · ' + n.kind}
               onclick={() => select(n.id === selected ? '' : n.id)}>
               <i class={n.state}></i>

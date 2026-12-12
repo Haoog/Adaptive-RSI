@@ -1,7 +1,7 @@
 <script lang="ts">
   import { api } from '../lib/api'
   import { errorText, type Words } from '../lib/i18n'
-  import { choices, roles, type Discovery, type Project, type Route } from '../lib/models'
+  import { choices, crossReview, roles, type Discovery, type Project, type Route } from '../lib/models'
   import { decisionFor, decisionNumbers, latestRole, locked, metrics, roleKeys, type Role, type Center, type Summary, type Usage } from '../lib/stages'
   let {t, project, discovery, revision, summary, switchTo}: {t: Words, project: Project,
     discovery: Discovery, revision: number, summary?: Summary,
@@ -10,6 +10,7 @@
   let selected = $derived(picked ?? latestRole(summary))
   let problem = $state(''), retry = $state(0)
   let route = $derived(project.config.models[selected])
+  let cross = $derived(crossReview(project.config.models))
   let decision = $derived(decisionFor(summary,selected))
   const reasonText = (key: string) => Object.hasOwn(t,key) ? t[key as keyof Words] : key
   let stats = $derived(usage && metrics(usage.summary))
@@ -45,14 +46,22 @@
 <section class="instrument gauge">
   <div class="heading"><h2>{t.routeHint}</h2><small>{t.stage} · {summary?.track.current_stage || '—'}</small></div>
   {#if problem}<p role="alert">{problem} <button onclick={() => retry++}>{t.retry}</button></p>{/if}
+  <div class="review-badge" class:cross>{cross ? t.crossReview : t.selfReview}</div>
   <div class="routes">
+    <div class="active-strip" style:transform={'translateY('+roleKeys.indexOf(selected)*100+'%)'}></div>
     {#each roleKeys as key,i}
       {@const row = project.config.models[key]}
+      {@const path = row.fallback ? 'M4 17H54C72 17 68 6 83 6H96' : 'M4 17H96'}
       {@const active = summary?.track.current_stage === key}
       <button class:active aria-pressed={selected === key} onclick={() => picked = key}>
-        <b>{t[roles[i]]}</b>
+        <b><span class="number">0{i+1}</span> {t[roles[i]]}</b>
         <span><code>{row.model}</code><small>{row.provider} · {row.effort}</small></span>
-        <span class="trace" class:bend={!!row.fallback}><i></i></span>
+        <svg class="trace" viewBox="0 0 100 24" preserveAspectRatio="none" aria-hidden="true">
+          <path d={path}/><circle cx="4" cy="17" r="3"/><circle cx="96" cy={row.fallback ? 6 : 17} r="3"/>
+          {#if selected === key || active}
+            {#key row.provider + '/' + row.model}<path class="pulse" d={path} pathLength="1"/>{/key}
+          {/if}
+        </svg>
         <span class="fallback"><small>{row.fallback ? t.fallback : t.noFallback}</small>
           {#if row.fallback}<code>{row.fallback.model}</code><small>{row.fallback.provider} · {row.fallback.effort}</small>{/if}</span>
         <small class:verified={health(row) === t.normal}>{health(row)}</small>

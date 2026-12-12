@@ -130,6 +130,75 @@ class DiscoveryTest(unittest.TestCase):
         with self.assertRaises(model_center.CenterError):
             model_center.compile_preset("balanced", {"provider": "pi", "model": "unknown"}, config)
 
+    def test_preset_cross_review_and_single_eligible_model(self):
+        seed = {"provider": "openai", "model": "gpt-6-luna"}
+        catalogs = {"openai": {"gpt-6-luna": {}, "off": {"enabled": False}, "gone": {"missing": True}},
+                    "opencode": {"bad": {}, "photo/image": {"kind": "image"}}}
+        for preset in ("balanced", "deep_flagship"):
+            single = model_center.compile_preset(preset, seed, DEFAULTS, catalogs=catalogs)["models"]
+            self.assertEqual(single["review"], single["implementation"])
+            mixed = model_center.compile_preset(preset, seed, DEFAULTS, catalogs={
+                **catalogs, "openai": {"gpt-6.1-sol": {}}, "claude_code": {"sonnet": {}}})["models"]
+            self.assertEqual(mixed["implementation"]["model"], seed["model"])
+            self.assertEqual(mixed["review"], {"provider": "claude_code", "model": "sonnet",
+                                               "effort": "default", "fallback": None})
+            same_engine = model_center.compile_preset(preset, seed, DEFAULTS, catalogs={
+                "openai": {"gpt-6.1-sol": {}}})["models"]
+            self.assertEqual(same_engine["review"]["model"], "gpt-6.1-sol")
+
+    def test_saver_uses_price_lightweight_and_local_candidates_without_inference(self):
+        seed = {"provider": "openai", "model": "gpt-6-luna"}
+        for options, expected in [
+            ({"openai": {"regular": {}, "gpt-mini": {}}}, "gpt-mini"),
+            ({"openai": {"standard": {"unit_price": 5}, "free": {"unit_price": 0}}}, "free"),
+            ({"ollama": {"local:3b": {}}, "openai": {"gpt-mini": {}}}, "local:3b"),
+        ]:
+            result = model_center.compile_preset("fast_saver", seed, DEFAULTS, catalogs=options)
+            for key in ("analysis", "evolution"):
+                self.assertEqual(result["models"][key]["model"], expected)
+            self.assertEqual(result["models"]["implementation"]["model"], seed["model"])
+            self.assertFalse(result["paid_probe"])
+
+    def test_role_overrides_keep_effort_and_backup_and_enforce_write_roles(self):
+        seed = {"provider": "openai", "model": "gpt-6-luna"}
+        review = {**seed, "effort": "low", "fallback": {"provider": "pi", "model": "opus", "effort": "default"}}
+        catalogs = {"ollama": {"lite": {}}}
+        for selection in ({**seed, "reviewer": review}, {**seed, "roles": {"review": review}}):
+            result = model_center.compile_preset("balanced", selection, DEFAULTS, catalogs=catalogs)
+            self.assertEqual(result["models"]["review"], review)
+            self.assertIsNot(result["models"]["review"]["fallback"], review["fallback"])
+        for provider in ("pi", "claude_code"):
+            cli = {"provider": provider, "model": "opus", "effort": "default"}
+            for route in (cli, {**seed, "fallback": cli}):
+                with self.assertRaisesRegex(model_center.CenterError, "write_not_enabled"):
+                    model_center.compile_preset("balanced", seed, DEFAULTS, roles={"implementer": route})
+                enabled = merge(DEFAULTS, {"cli_writes": {provider: True}})
+                model_center.compile_preset("balanced", seed, enabled, roles={"implementation": route})
+        for override in ({"nobody": review}, {"reviewer": {**seed, "secret": "bad"}},
+                         {"analysis": {**seed, "fallback": review}}):
+            with self.assertRaises(model_center.CenterError):
+                model_center.compile_preset("balanced", seed, DEFAULTS, roles=override)
+
+    def test_preview_uses_discovered_and_saved_models_without_fetching(self):
+        seed = {"provider": "openai", "model": "gpt-6-luna"}
+        config = merge(DEFAULTS, {"providers": [{"id": "partner", "name": "Partner", "protocol": "responses",
+                                               "base_url": "https://example.invalid", "env_key": ""}]})
+        self.store.put_setting("model-preferences:global:partner", {"models": [{"id": "other"}]})
+        with patch.object(model_center, "_cli_path", return_value=None), \
+                patch.object(model_center, "_local_catalog", side_effect=[["local:3b"], None, None]):
+            model_center.discover(self.store, config)
+        with patch.object(model_center, "_local_catalog") as fetch, patch.object(model_center.CodexAgent, "invoke") as invoke:
+            balanced = model_center.preview(self.store, config, {"preset": "balanced", "selection": seed})
+            self.assertEqual(balanced["models"]["review"]["provider"], "partner")
+            config["providers"][0]["env_key"] = "MISSING_FIXTURE_TOKEN"
+            with patch.dict(os.environ, {}, clear=True):
+                alternate = model_center.preview(self.store, config, {"preset": "balanced", "selection": seed})
+            self.assertEqual(alternate["models"]["review"]["provider"], "ollama")
+            fast = model_center.preview(self.store, config, {"preset": "fast_saver", "selection": seed})
+            self.assertEqual(fast["models"]["analysis"]["provider"], "ollama")
+            fetch.assert_not_called()
+            invoke.assert_not_called()
+
     def test_atomic_changes_and_rollback(self):
         with self.store.connect() as db:
             db.execute("INSERT INTO projects VALUES ('p','p','/p','{}',1,0)")
@@ -194,6 +263,20 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.request("/api/config", payload).status, 200)
         self.assertEqual(self.runtime.config()["models"], preview["models"])
         self.assertEqual(self.request("/api/config", payload).status, 400)
+
+    def test_matrix_preview_preserves_all_routes_and_rejects_stale_save(self):
+        roles = copy.deepcopy(DEFAULTS["models"])
+        roles["analysis"] = {"provider": "ollama", "model": "mini", "effort": "default", "fallback": None}
+        roles["review"]["fallback"] = {"provider": "pi", "model": "opus", "effort": "default"}
+        with patch.object(model_center.CodexAgent, "invoke") as invoke:
+            preview = json.load(self.request("/api/models/preset/preview", {
+                "preset": "deep_flagship", "selection": {"roles": roles}}))
+            self.assertEqual(preview["values"], {"models": roles})
+            payload = {"revision": preview["revision"], "values": preview["values"]}
+            self.assertEqual(self.request("/api/config", payload).status, 200)
+            self.assertEqual(self.runtime.config()["models"], roles)
+            self.assertEqual(self.request("/api/config", payload).status, 400)
+            invoke.assert_not_called()
 
     def test_project_preview_and_duplicate_leave_paused(self):
         root = fixture(self.root / "repo")

@@ -26,6 +26,7 @@
   let active = $derived((selected?.config || workspace?.config)?.models.implementation)
   let run = $state<Run>(), pinned = $state(''), gap = $state(false), revision = $state(0)
   let detailError = $state(''), summaryError = $state(''), status = $state<FeedStatus>('connecting')
+  let live = $derived(online && !!selected && !onboarding && status === 'live')
   let runs = $derived(workspace?.runs.filter(r => r.project === project) ?? [])
   let windowLength = $derived(runs.slice(0,24).reduce((max,r) => Math.max(max,(r.ended ?? r.started)-r.started), 1))
   let current = $derived(runs.find(r => r.id === pinned) || runs.find(r => r.ended == null) || runs[0])
@@ -194,8 +195,8 @@
     </svg>
     <b>{t.brand}</b><span>Adaptive RSI</span>
   </div>
-  <div class="connection"><i class:online></i>{t.runtime} · {online ? t.online : t.offline}
-    {#if project && !onboarding}<span class:verified={status === 'live'}>⌁ {t[status]}</span>{/if}</div>
+  <div class="connection"><i class:online={live && !selected?.paused} class:paused={live && selected?.paused}></i>{t.runtime} · {online ? t.online : t.offline}
+    {#if project && !onboarding}<span class:verified={live}>⌁ {online ? t[status] : t.offline}</span>{/if}</div>
   {#if workspace && !onboarding}
     <button class="switch" disabled={discovery?.legacy} aria-label={t.models} title={t.models} onclick={() => quick.open()}>
       <Icon name="model" size={16}/><b>{active?.model || t.models}</b>⌄
@@ -219,7 +220,7 @@
   <QuickSwitch bind:this={quick} {t} {discovery} {workspace} {project} onChange={() => load()} setup={() => onboarding = true}/>
   {#if onboarding}
     <main>
-      <ModelOnboarding {t} {discovery} config={workspace.config} onSaved={async () => {await load(); openProject(project || workspace?.selected_project || '')}} onRefresh={() => load()}/>
+      <ModelOnboarding {t} {discovery} config={workspace.config} revision={workspace.global_config_revision} onSaved={async () => {await load(); openProject(project || workspace?.selected_project || '')}} onRefresh={() => load()}/>
       <a class="setup-console" href={consolePath()}>{t.console} ↗</a>
     </main>
   {:else}
@@ -231,10 +232,13 @@
           <Icon name="inbox"/><span>{t.inbox}</span><b>{count ?? '—'}</b>
         </button>
         <h2>{t.observe}</h2>
+        <div class="stage-list">
+          {#if project}<div class="rail-marker" style:transform={'translateY('+stages.indexOf(stage)*100+'%)'}></div>{/if}
         {#each stages as name}
           <button class:active={!!project && stage === name} disabled={!project} aria-label={t[name]} title={t[name]}
             onclick={() => show(name)}><Icon {name}/><span>{t[name]}</span></button>
         {/each}
+        </div>
         <h2>{t.projects}</h2>
         <div class="project-list">
           {#each workspace.projects as item}
@@ -261,10 +265,12 @@
           {#if summaryError}<p role="alert">{summaryError} <button onclick={requestRefresh}>{t.retry}</button></p>{/if}
           {#if selected}
             <InboxPanel bind:this={inbox} {t} project={selected} items={summary?.priorities} {count} onChange={requestRefresh} onPick={pick}/>
+            {#key stage}
+            <div class="stage-surface">
             {#if stage === 'tape'}
               {#if detailError}<p role="alert">{detailError} <button onclick={requestRefresh}>{t.retry}</button></p>{/if}
               {#key current?.id}
-                <ExecutionTape {t} run={run?.id === current?.id ? run : undefined} {status} title={current ? title(current) : ''} {gap} onNext={() => inbox.open()}/>
+                <ExecutionTape {t} run={run?.id === current?.id ? run : undefined} status={online ? status : 'polling'} signal={live && !selected.paused} title={current ? title(current) : ''} {gap} onNext={() => inbox.open()}/>
               {/key}
               <div class="heading"><h3>{t.recent}</h3>{#if pinned}<button class="quiet" onclick={() => pinned = ''}>{t.liveRun} ↗</button>{/if}</div>
               <div class="recent">
@@ -283,8 +289,10 @@
               <RepoSection {t} {project} {revision}/>
             {:else}
               <RoutingGauge {t} project={selected} {discovery} {revision} {summary}
-                switchTo={(role,provider,model) => quick.open('balanced',role,provider,model)}/>
+                switchTo={(role,provider,model) => quick.open(undefined,role,provider,model)}/>
             {/if}
+            </div>
+            {/key}
           {:else}<p>{t.loading}</p>{/if}
         {/if}
       {/key}

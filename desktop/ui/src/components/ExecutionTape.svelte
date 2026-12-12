@@ -3,8 +3,8 @@
   import type { Words } from '../lib/i18n'
   import { tracks, segments, replay, timeScale, type Run, type Segment } from '../lib/tape'
 
-  let { t, run, title, status, gap, onNext }: {
-    t: Words, run?: Run, title: string, status: FeedStatus, gap: boolean, onNext: () => void
+  let { t, run, title, status, signal, gap, onNext }: {
+    t: Words, run?: Run, title: string, status: FeedStatus, signal: boolean, gap: boolean, onNext: () => void
   } = $props()
   let focus = $state(''), patch = $state<string | null>()
   let now = $state(0)
@@ -24,7 +24,7 @@
   function reset() {cursor = undefined; inspecting = false; focus = ''}
   let span = $derived(timeScale(elapsed))
   let slider = $state<HTMLInputElement>()!
-  let bounds: DOMRect | undefined
+  let bounds = $state<DOMRect>()
   function drag(event: PointerEvent) {
     if (!bounds) return
     seek((event.clientX - bounds.left) / bounds.width * span)
@@ -69,7 +69,16 @@
 <section class="tape instrument" class:inspecting aria-label={t.tape}>
   <div class="heading">
     <div><h2>{title || t.emptyTape}</h2><p>{run ? t.playhead : t.idle}</p></div>
-    <div class="elapsed"><small>{cursor == null ? t.elapsed : t.cursor}</small><strong class="number">{offset.toFixed(2)} {t.seconds}</strong></div>
+    <div class="elapsed">
+      {#if (!run || run.ended != null) && cursor == null}
+        <svg class="heartbeat" class:signal width="120" height="24" viewBox="0 0 120 24" aria-hidden="true">
+          <path d="M0 12H120"/>
+          {#if signal}<path class="wave" pathLength="1"
+            d="M0 12H29Q34 12 36 10T42 12H49L52 15L56 2L60 22L64 9L68 12H73Q77 12 80 9T87 12H120"/>{/if}
+        </svg>
+      {/if}
+      {#if run}<small>{cursor == null ? t.elapsed : t.cursor}</small><strong class="number">{offset.toFixed(2)} {t.seconds}</strong>{/if}
+    </div>
   </div>
   <div class="feed">
     <span class:verified={status === 'live'}>{status === 'live' ? '●' : '◌'} {t[status]}</span>
@@ -93,6 +102,7 @@
           {#each nodes.filter(n => n.track === i) as n (n.key)}
             <button class="segment" class:tool={n.tool} class:failed={failed(n)} class:incomplete={n.incomplete}
               class:point={n.start === n.end} class:current={n.end === undefined}
+              class:flowing={signal && cursor == null && n.end == null && n.status === 'running' && !n.incomplete}
               style:left={left(n.start) + '%'} style:width={Math.max(0, left(n.end ?? now) - left(n.start)) + '%'}
               title={n.label + ' · ' + duration(n)} aria-label={n.label + ' · ' + duration(n)}
               aria-pressed={focus === n.key} onclick={() => seek((n.end ?? n.start) - (run?.started || 0),n.key)}></button>
@@ -102,10 +112,12 @@
     {/each}
     <div class="head-track">
       {#if run}
-        <button class="playhead" style:left={offset / span * 100 + '%'} aria-label={t.cursor}
+        <div class="head-position" class:dragging={!!bounds} style:transform={'translateX('+offset / span * 100+'%)'}>
+        <button class="playhead" aria-label={t.cursor}
           onpointerdown={e => { bounds = slider.getBoundingClientRect(); e.currentTarget.setPointerCapture(e.pointerId) }}
           onpointermove={drag} onlostpointercapture={() => bounds = undefined}
           onclick={() => cursor == null ? seek(elapsed) : slider.focus()}></button>
+        </div>
         <input class="scrub" bind:this={slider} aria-label={t.playhead} type="range" min="0" max={span} step={Math.min(0.01,span/500)}
           value={offset} oninput={e => seek(e.currentTarget.valueAsNumber)}
           onclick={e => seek(e.currentTarget.valueAsNumber)}/>

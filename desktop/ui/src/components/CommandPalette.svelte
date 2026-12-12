@@ -30,7 +30,7 @@
     void tick().then(() => dialog.querySelector('[aria-selected=true]')?.scrollIntoView({block:'nearest'}))
   }
 </script>
-<dialog bind:this={dialog} class="commands" aria-label={t.commands}>
+<dialog bind:this={dialog} class="commands glass" aria-label={t.commands}>
   <div class="heading"><Icon name="search"/>
     <input type="search" bind:this={field} bind:value={query} role="combobox" aria-expanded="true"
       aria-controls="results" aria-activedescendant={results.length ? 'command-' + index : undefined}

@@ -1,5 +1,6 @@
 :root {
   color-scheme: dark;
+  --spring: cubic-bezier(0.22, 1, 0.36, 1);
   --canvas: #101115;
   --surface: #1B1D23;
   --text: #F3F4F7;
@@ -50,7 +51,7 @@ button, input, select {
   border: 1px solid var(--edge);
   border-radius: 7px;
   padding: 8px 14px;
-  transition: background .15s, border-color .15s;
+  transition: transform .28s var(--spring), opacity .18s;
 }
 button { cursor: pointer; font-weight: 500 }
 button:disabled { cursor: default; opacity: .52 }
@@ -86,69 +87,90 @@ kbd { border: 1px solid var(--edge); padding: 2px 6px; border-radius: 4px }
   box-shadow: inset 0 1px var(--highlight), 0 15px 40px #0001;
   color: var(--text);
 }
-.onboarding { width: min(880px, 92%); margin: clamp(30px, 7vh, 94px) auto 32px }
-.onboarding > .heading { margin-bottom: 24px }
-.onboarding > .heading p { font-size: 15px }
-.onboarding .instrument { position: relative }
-.guide { position: absolute; z-index: 1; inset: 0; width: 100%; height: 100%; fill: none; pointer-events: none }
-.guide path { stroke: var(--orange); stroke-width: 2; stroke-linejoin: round; stroke-dasharray: 1; animation: extend .24s ease-in both }
-@keyframes extend { from { stroke-dashoffset: 1 } to { stroke-dashoffset: 0 } }
-.picker { display: grid; grid-template-columns: minmax(240px, 38%) 1fr }
-.sources, .models { min-width: 0; padding: 24px 28px }
-.sources { max-height: 348px; overflow-y: auto; border-right: 1px solid var(--edge) }
-.sources h2 { margin-bottom: 12px }
-.sources h2 span { color: var(--muted); margin-left: 5px }
-.engine, .model {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  width: 100%;
-  padding: 11px 12px;
-  margin: 3px 0;
-  text-align: left;
-  overflow-wrap: anywhere;
-  border-color: transparent;
-  background: transparent;
+.onboarding { width: min(1050px, 94%); margin: clamp(16px,4.5vh,66px) auto 24px }
+.onboarding > .heading { margin-bottom: 17px }
+.onboarding > .heading p { margin: 3px 0 0 }
+.routing-panel { padding: 23px }
+.source-tools, .route-detail, .review-bar, .review-badge, .backup-panel, .calibration {
+  display: flex; gap: 12px; align-items: center
 }
-.engine b { font-weight: 560 }
-.engine .number { margin-left: auto; color: var(--muted) }
-.engine-glyph { display: grid; place-items: center; width: 34px; height: 34px; flex-shrink: 0; color: var(--muted); background: var(--sunken); border: 1px solid var(--edge); border-radius: 8px; font-size: 17px }
-.engine.selected, .model.selected { border-color: color-mix(in srgb, var(--orange) 34%, transparent); background: color-mix(in srgb, var(--orange) 6%, transparent) }
-.selected .engine-glyph { color: var(--accent-text) }
-.models { display: flex; flex-direction: column; justify-content: center; gap: 11px; min-height: 290px }
-.source-path { color: var(--muted); font-size: 11px }
-.model-list { max-height: 132px; overflow-y: auto; margin: 0 -2px; padding: 2px }
-.model { font: 14px/1.4 var(--mono); position: relative }
-.model.selected::before { content: ""; position: absolute; inset: 6px auto 6px 0; width: 3px; background: var(--orange) }
-.radio { display: block; flex: 0 0 12px; height: 12px; border: 1px solid var(--muted); border-radius: 50% }
-.selected .radio { border: 4px solid var(--orange) }
-.calibration { display: flex; align-items: center; background: var(--sunken); border-top: 1px solid var(--edge); padding: 24px 28px 8px; gap: 0 }
-.scale {
-  display: flex;
-  position: relative;
-  flex: 1;
-  padding-top: 20px;
-  background:
-    repeating-linear-gradient(90deg, var(--muted) 0 1px, transparent 1px 10%) top left /100% 14px no-repeat,
-    repeating-linear-gradient(90deg, var(--edge) 0 1px, transparent 1px 2%) 0 7px /100% 7px no-repeat;
+.source-tools { flex-wrap: wrap; margin-top: 10px }
+.source-tools small, .route-detail small, .review-bar small { margin-left: auto }
+.source-tools small:first-child { margin: 0 auto 0 0 }
+.source-tools button { font-size: 13px; padding: 6px 9px }
+.quick { width: min(1010px,96vw); padding: 20px 24px }
+.quick .heading { margin-bottom: 18px }
+.quick .heading select { width: auto; max-width: 54%; margin: 0 0 0 auto; font-size: 13px }
+.quick .more { padding: 6px 0; color: var(--verified); font-size: 13px }
+.role-editor {
+  --columns: minmax(0,1.1fr) minmax(0,1.65fr) 9% 15% minmax(0,.68fr) minmax(0,.74fr);
+  min-width: 0; margin: 0; padding: 0; border: none
 }
+.calibration { justify-content: space-between; gap: 24px; margin-bottom: 18px }
+.scale { display: flex; flex: 1 1 58%; position: relative; padding-top: 17px;
+  background: repeating-linear-gradient(90deg,var(--muted) 0 1px,transparent 1px 10%) 0 0/100% 14px no-repeat,
+    repeating-linear-gradient(90deg,var(--edge) 0 1px,transparent 1px 1.66667%) 0 7px/100% 7px no-repeat }
 .scale::before, .needle { position: absolute; top: 14px; left: 0; right: 0; height: 2px; background: var(--edge); content: "" }
-.needle { background: var(--orange); transform: scaleX(0); transform-origin: left }
-.armed .needle { animation: sweep .45s .24s cubic-bezier(.15,.75,.3,1) both }
-@keyframes sweep { to { transform: scaleX(1) } }
-.scale button { position: relative; width: 30%; padding: 12px 2px 0; border: none; border-radius: 0; color: var(--muted); background: none; text-align: center; align-self: flex-start }
+.needle { width: 33.333%; background: var(--orange); transition: transform .52s var(--spring), opacity .2s }
+.needle::before { position: absolute; content: ""; left: calc(50% - 1.5px); bottom: -4px; height: 22px; width: 3px; border-radius: 2px;
+  background: var(--orange); box-shadow: 0 0 11px #ff74387a }
+.needle.unset { opacity: 0 }
+.scale button { width: 33.333%; padding: 8px 2px 0; border: none; border-radius: 0; color: var(--muted); background: none }
 .scale button:hover:not(:disabled) { background: transparent; color: var(--text) }
 .scale .chosen { color: var(--accent-text); font-weight: 650 }
-.scale button::before { position: absolute; content: ""; left: 50%; top: -11px; height: 12px; width: 2px; background: currentColor }
-.scale .chosen::before { top: -17px; height: 23px; background: var(--orange); width: 3px }
-.apply { align-self: flex-start; margin-top: -7px; min-height: 44px; padding-inline: 24px }
-.hint { background: var(--sunken); padding: 4px 28px 16px; margin: 0; font-size: 13px }
+.fill-note { width: 36%; border-left: 1px solid var(--edge); padding-left: 18px }
+.fill-note b { font-size: 13px; font-weight: 600 }
+.fill-note .custom, .role-label[aria-pressed=true] .number { color: var(--accent-text) }
+.role-bank, .route-grid { display: grid; grid-template-columns: var(--columns); column-gap: 8px; align-items: center }
+.grid-labels { font-size: 12px; padding-block: 8px; color: var(--muted); border-top: 1px solid var(--edge) }
+.grid-labels span { padding-left: 9px }
+.role-bank { position: relative; isolation: isolate; margin: 0; background: var(--sunken); border-radius: 7px }
+.active-strip { position: absolute; inset: 0 0 auto; height: 20%; border-radius: 5px; pointer-events: none;
+  transition: transform .44s var(--spring); box-shadow: inset 2px 0 var(--orange);
+  background: linear-gradient(90deg,color-mix(in srgb,var(--orange) 9%,transparent),transparent 95%) }
+.matrix-row { grid-column: 1/-1; height: 56px; border-top: 1px solid var(--edge); position: relative }
+.wiring + .matrix-row { border-color: transparent }
+.role-editor :is(input,select,.backup-toggle) { margin: 0; min-width: 0; font-size: 13px; height: 35px;
+  padding: 5px 8px; border-radius: 5px; text-overflow: ellipsis; background-color: var(--surface) }
+.matrix-row > select:first-child { margin-left: 10px; width: calc(100% - 10px) }
+.matrix-row .effort { grid-column: 5; grid-row: 1 }
+.model-field { position: relative; min-width: 0 }
+.model-field :is(input,select), .effort { font-family: var(--mono) }
+.model-field input { padding-right: 28px }
+.role-editor .model-field .catalog-menu { position: absolute; top: 0; right: 0; width: 27px; padding: 0; cursor: pointer }
+.role-editor [aria-invalid=true] { border-color: var(--error) }
+.role-label { grid-column: 4; grid-row: 1; padding: 4px 2px; font-size: 13px; text-align: left; line-height: 1.3;
+  display: flex; gap: 8px; align-items: center; font-weight: 560 }
+.role-label .number, .routes .number { color: var(--muted); font-size: 11px }
+.backup-toggle { grid-column: 6; margin-right: 10px !important; color: var(--muted); overflow: hidden;
+  white-space: nowrap; text-overflow: ellipsis }
+.backup-toggle.configured { color: var(--verified) }
+.backup-toggle[aria-expanded=true] { border-color: var(--accent-text) }
+.backup-toggle span { margin-left: 4px; font-size: 12px }
+.backup-panel { padding: 12px; border-bottom: 1px solid var(--edge); font-size: 13px; flex-wrap: wrap; animation: arrive .32s var(--spring) }
+.backup-panel :is(b,button) { flex: none }
+.backup-panel > select { flex: 1 1 130px }
+.backup-panel .model-field { flex: 2 1 170px }
+.backup-panel small { margin-right: auto }
+.wiring { position: absolute; grid-column: 3; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible }
+.wiring g { color: var(--accent-text) }
+.wiring g.ice { color: var(--verified) }
+.wiring path, .trace path { stroke: currentColor; stroke-width: 1.25; opacity: .58; fill: none; vector-effect: non-scaling-stroke }
+.wiring .lit path { opacity: 1 }
+.wiring circle, .trace circle { fill: var(--sunken); stroke: currentColor; stroke-width: 1.5 }
+.wiring .lit circle { fill: currentColor }
+.review-bar { padding: 14px 0; flex-wrap: wrap; border-bottom: 1px solid var(--edge) }
+.review-badge { color: var(--muted); gap: 8px; width: fit-content; font-size: 13px; letter-spacing: .01em }
+.review-badge.cross { color: var(--verified); font-weight: 560; border-radius: 5px; padding: 5px 10px;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb,var(--verified) 28%,transparent);
+  background: color-mix(in srgb,var(--ice) 9%,transparent); animation: arrive .35s var(--spring) }
+.route-detail { margin: 12px 0; color: var(--muted); flex-wrap: wrap; font-size: 13px; gap: 4px 12px }
+.route-detail code { color: var(--text) }
+.matrix-actions { justify-content: flex-end; margin-top: 8px }
+.matrix-actions > small { margin-right: auto }
+.matrix-actions .primary { padding-inline: 22px }
 details { padding: 14px 28px; border-top: 1px solid var(--edge) }
 summary { cursor: pointer; font-weight: 500 }
-.role { display: grid; grid-template-columns: 18% 1fr 22%; align-items: center; gap: 8px; border-top: 1px solid var(--edge); margin-top: 12px; padding-top: 12px }
-.role code { display: block; font-size: 12px }
-.role code:first-child { color: var(--muted) }
-.role > small { text-align: right; overflow-wrap: anywhere }
 dialog { width: min(425px, 94vw); padding: 24px; max-height: 90vh }
 dialog::backdrop { background: #06070b99; backdrop-filter: blur(5px) }
 dialog label { display: block; margin: 10px 0; color: var(--muted); font-size: 13px }
@@ -186,29 +208,20 @@ dialog input, dialog select { margin-top: 4px; color: var(--text) }
 .segment.incomplete { border-style: dashed }
 .head-track { top: 24px; bottom: 0; height: auto; pointer-events: none }
 .legend small { margin-left: auto }
-.inspector { position: fixed; z-index: 3; inset: 48px 0 0 auto; width: min(320px, 100vw); overflow: auto; padding: 22px; background: var(--surface); border-left: 1px solid var(--edge); box-shadow: -10px 0 36px #0002; animation: reveal .2s ease-out }
+.inspector { position: fixed; z-index: 3; inset: 48px 0 0 auto; width: min(320px, 100vw); overflow: auto; padding: 22px; background: var(--surface); border-left: 1px solid var(--edge); box-shadow: -10px 0 36px #0002; animation: reveal .48s var(--spring) }
 @keyframes reveal { from { transform: translateX(100%) } }
 dl { display: grid; grid-template-columns: auto 1fr; gap: 9px; font-size: 13px }
 dd { text-align: right }
 pre { background: var(--sunken); font-size: 12px; padding: 10px; border-radius: 6px }
 @media (max-width: 830px) {
 
-  .sources, .models { padding: 18px }
   .brand span { display: none }
 }
 @media (max-width: 620px) {
   header { padding: 0 9px; gap: 3px }
   .controls button, header button { padding: 4px 6px }
   .brand b { display: none }
-  .picker { display: block }
-  .sources { max-height: 215px; border-right: none; border-bottom: 1px solid var(--edge) }
-  .models { min-height: auto }
-  .calibration { display: block; padding: 20px 12px 10px }
-  .scale button { width: 33.33%; font-size: 13px }
-  .apply { margin-top: 18px; width: 100% }
   .heading { flex-wrap: wrap }
-  .role { grid-template-columns: 1fr }
-  .role > small { text-align: left }
   .workspace main { padding: 14px }
   .tape { --label: 84px; padding: 16px }
   .track-name .number { display: none }
@@ -220,7 +233,7 @@ pre { background: var(--sunken); font-size: 12px; padding: 10px; border-radius: 
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important }
-  .armed .needle { transform: scaleX(1) }
+  dialog::backdrop { animation: none !important }
 }
 
 /* Shared frame, calibrated to the 48 px title bar. */
@@ -299,7 +312,7 @@ nav .console { margin-top: auto; border-top: 1px solid var(--edge); padding-top:
 .inspector label { display: block; margin-top: 14px }
 textarea { font: inherit; font-size: 13px; display: block; width: 100%; color: var(--text); background: var(--sunken);
   border: 1px solid var(--edge); padding: 9px; border-radius: 6px; resize: vertical; margin: 7px 0 12px }
-.drawer { width: 360px; max-height: 100dvh; height: 100dvh; margin: 0 0 0 auto; border-radius: 0; animation: reveal .18s ease-out }
+.drawer { width: 360px; max-height: 100dvh; height: 100dvh; margin: 0 0 0 auto; border-radius: 0; animation: reveal .42s var(--spring) }
 .queue-row, .review-box { width: 100%; text-align: left; overflow-wrap: anywhere; background: var(--sunken); margin: 5px 0; padding: 12px }
 .queue-row small { color: var(--verified) }
 .drawer .console { margin-top: 24px }
@@ -313,8 +326,6 @@ textarea { font: inherit; font-size: 13px; display: block; width: 100%; color: v
 .segmented { display: flex; padding: 3px; border: 1px solid var(--edge); background: var(--sunken); border-radius: 8px; margin: 12px 0 }
 .segmented button { flex: 1; color: var(--muted); background: none; border: none; padding: 8px 4px; font-size: 13px }
 .segmented [aria-pressed=true] { color: var(--accent-text); background: var(--surface); box-shadow: inset 0 0 0 1px var(--edge) }
-.route-preview { border-bottom: 1px solid var(--edge); padding: 5px 0 }
-.route-preview code { text-align: right }
 .film-window { overflow: auto; height: clamp(280px,52vh,660px); margin: 16px -23px; border-block: 1px solid var(--edge);
   background: radial-gradient(var(--edge) .7px, transparent 1px) 0 0/16px 16px, var(--sunken) }
 .film-grid { position: relative; margin: 14px auto }
@@ -348,9 +359,8 @@ i.proven { background: var(--orange); border-color: var(--sunken); outline: 1px 
 .vertex strong { position: absolute; left: 65%; top: 0; color: var(--accent-text); font-size: 11px }
 .vertex small { font: 11px var(--mono) }
 .empty-state { text-align: center; padding: 100px 36px }
-.matrix { --tone: var(--ice); display: grid; grid-template-columns: repeat(auto-fit,minmax(116px,1fr)); grid-auto-flow: dense; gap: 4px; margin: 16px 0 }
-.matrix.failure-map { --tone: var(--coral) }
-.matrix button { text-align: left; padding: 11px; background: color-mix(in srgb,var(--tone) var(--heat),var(--sunken)); border-radius: 4px; overflow: hidden }
+.matrix { display: grid; grid-template-columns: repeat(auto-fit,minmax(116px,1fr)); grid-auto-flow: dense; gap: 4px; margin: 16px 0 }
+.matrix button { position: relative; isolation: isolate; text-align: left; padding: 11px; background: var(--sunken); border-radius: 4px; overflow: hidden }
 .matrix button.large { grid-column: span 2 }
 .matrix b { display: block; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; font: 13px var(--mono) }
 .matrix strong { display: block; margin: 6px 0 0; font: 20px var(--mono) }
@@ -363,18 +373,15 @@ i.proven { background: var(--orange); border-color: var(--sunken); outline: 1px 
 .tree button, .tree > div, .alternatives button { display: flex; gap: 16px; align-items: center; width: 100%; padding: 9px 4px; text-align: left; border: 0; border-top: 1px solid var(--edge); border-radius: 0; overflow-wrap: anywhere }
 .tree > div { background: var(--sunken); padding-inline: 22px }
 .tree :first-child, .alternatives span { margin-right: auto }
+.routes { display: grid; grid-auto-rows: 1fr; position: relative; margin-top: 12px }
 .routes button { width: 100%; display: grid; gap: 12px; align-items: center; grid-template-columns: 14% 26% 1fr 22% 17%; text-align: left;
   padding: 12px 10px; border: 0; border-top: 1px solid var(--edge); border-radius: 0; font-size: 13px }
-.routes [aria-pressed=true] { background: var(--sunken); box-shadow: inset 2px 0 var(--orange) }
+.routes [aria-pressed=true] { background: var(--sunken) }
 .routes .active b { color: var(--accent-text) }
 .routes button > * { overflow-wrap: anywhere; min-width: 0 }
 .routes button > small { text-align: right }
-.trace { position: relative; display: block; height: 14px; border-bottom: 1px solid var(--muted); margin-bottom: 10px;
-  background: repeating-linear-gradient(90deg,var(--edge) 0 1px,transparent 1px 10%) 0 bottom/100% 6px no-repeat }
-.trace::before,.trace::after { position: absolute; content: ""; bottom: -4px; width: 7px; height: 7px; border-radius: 50%; background: var(--verified) }
-.trace::after { right: 0; background: var(--edge) }
-.trace.bend::after { background: var(--accent-text) }
-.trace.bend i { display: block; position: absolute; right: 0; width: 30%; height: 10px; border-left: 1px solid var(--accent-text); border-top: 1px solid var(--accent-text); bottom: 0 }
+.trace { width: 100%; height: 24px; color: var(--verified); overflow: visible }
+.routes [aria-pressed=true] .trace { color: var(--accent-text) }
 .meters { display: grid; grid-template-columns: repeat(6,minmax(0,1fr)); border-block: 1px solid var(--edge); background: var(--sunken) }
 .meters div { padding: 12px; border-left: 1px solid var(--edge); overflow-wrap: anywhere }
 .meters b { font: 16px/1.8 var(--mono) }
@@ -423,4 +430,106 @@ i.proven { background: var(--orange); border-color: var(--sunken); outline: 1px 
   .matrix button.large { grid-column: auto }
   .segmented { flex-wrap: wrap }
   .segmented button { min-width: 90px }
+}
+
+/* Motion follows selection, live transport, or an observed open interval. */
+@keyframes arrive { from { transform: translateY(6px); opacity: 0 } }
+@keyframes glass-in { from { transform: translateY(5px) scale(.966); opacity: 0 } }
+@keyframes appear { from { opacity: 0 } }
+.stage-surface, .onboarding { animation: arrive .42s var(--spring) }
+.glass[open] { animation: glass-in .38s var(--spring); background: color-mix(in srgb,var(--surface) 95%,transparent);
+  backdrop-filter: blur(26px); box-shadow: inset 0 1px var(--highlight), 0 24px 90px #0005 }
+.glass[open]::backdrop { animation: appear .24s ease-out; backdrop-filter: blur(9px) }
+.stage-list { position: relative; flex-shrink: 0 }
+.stage-list button { height: 40px; position: relative; background: transparent; box-shadow: none }
+.rail-marker { pointer-events: none; position: absolute; inset: 0 0 auto; height: 25%; transition: transform .45s var(--spring) }
+.rail-marker::before { content: ""; position: absolute; inset: 0 0 3px; border-radius: 7px; box-shadow: inset 2px 0 var(--orange);
+  background: color-mix(in srgb,var(--text) 7%,transparent) }
+button:active:not(:disabled,.playhead,.vertex,.segment,.shade) { transform: scale(0.985); transition-duration: 70ms }
+.instrument, .recent button, .queue-row { position: relative; transition: transform .38s var(--spring) }
+.instrument::after, .recent button::after, .queue-row::after {
+  content: ""; position: absolute; top: 0; left: 3%; width: 28%; height: 1px; pointer-events: none; opacity: 0;
+  background: linear-gradient(90deg,transparent,color-mix(in srgb,var(--text) 82%,var(--ice)),transparent)
+}
+@keyframes glint { 0% { opacity: 0; transform: translateX(0) } 32% { opacity: .85 } 100% { opacity: 0; transform: translateX(230%) } }
+@media (hover:hover) and (prefers-reduced-motion: no-preference) {
+  :is(.instrument,.recent button,.queue-row):hover::after { animation: glint .86s ease-in-out }
+  :is(.instrument,.recent button,.queue-row,.matrix button):hover:not(:active) { transform: translateY(-1px) }
+}
+.connection i { position: relative }
+.connection i.paused { background: #e7ad54; border-color: #e7ad54 }
+.connection i.online::after { content: ""; position: absolute; inset: -5px; border-radius: 50%; background: var(--ice);
+  animation: breathe 2.8s ease-in-out infinite; opacity: 0 }
+@keyframes breathe { 0%,100% { transform: scale(.68); opacity: .09 } 48% { transform: scale(1.18); opacity: .28 } }
+.heartbeat { display: block; margin-left: auto; fill: none; stroke: var(--edge); stroke-width: 1.3 }
+.heartbeat .wave { stroke: var(--verified); stroke-dasharray: .64 .36; animation: heartbeat 3.6s linear infinite }
+@keyframes heartbeat { 0% { stroke-dashoffset: .62; opacity: .18 } 56% { opacity: .95 } 100% { stroke-dashoffset: -.38; opacity: .18 } }
+.head-position { position: absolute; inset: 0; pointer-events: none; transition: transform .19s linear }
+.head-position.dragging, .head-track:has(.scrub:active) .head-position { transition: none }
+.playhead { left: 0 }
+.playhead::after { content: ""; position: absolute; top: 0; bottom: 0; left: 6px; width: 2px;
+  box-shadow: 0 0 7px #ff743899, 0 0 18px 4px #ff743832 }
+.segment.flowing:not(.tool) { overflow: hidden }
+.segment.flowing:not(.tool)::after { content: ""; position: absolute; inset: 0; background: linear-gradient(115deg,transparent 30%,#fff5,transparent 70%);
+  animation: shimmer 1.85s ease-in-out infinite }
+@keyframes shimmer { from { transform: translateX(-100%) } to { transform: translateX(100%) } }
+.segment.flowing.tool::after, .vertex.linked i::after { content: ""; position: absolute; width: 14px; height: 14px;
+  top: calc(50% - 8px); right: -8px; border-radius: 50%; border: 1px solid var(--orange); opacity: 0;
+  animation: ripple 1.7s ease-out infinite; pointer-events: none }
+@keyframes ripple { 0% { transform: scale(.55); opacity: .94 } 100% { transform: scale(2.15); opacity: 0 } }
+.film-grid path { transition: opacity .32s }
+.film-grid path.dim { opacity: .12 }
+.film-grid .vertex.linked i { position: relative; box-shadow: 0 0 13px 4px #ff74383d }
+.vertex.linked i::after { right: 0; animation-iteration-count: 1; animation-duration: 1s }
+.film-grid path.pulse, .wiring g path.pulse, .trace path.pulse {
+  fill: none; stroke: var(--orange); stroke-linecap: round; stroke-width: 2.6; stroke-dasharray: .19 1.1;
+  opacity: 0; animation: transmit .87s ease-in-out; pointer-events: none
+}
+.wiring g.ice path.pulse, .film-grid path.pulse { stroke: var(--ice) }
+.film-grid path.pulse { animation-duration: 1.25s; animation-iteration-count: 2 }
+@keyframes transmit { 0% { stroke-dashoffset: .2; opacity: 0 } 18%,78% { opacity: 1 } 100% { stroke-dashoffset: -1; opacity: 0 } }
+.matrix .heat, .matrix .heat::after { position: absolute; inset: 0; pointer-events: none; transition: opacity .38s var(--spring) }
+.matrix .heat { background: var(--ice); opacity: var(--heat); z-index: -1 }
+.matrix .heat::after { content: ""; background: var(--coral); opacity: 0 }
+.failure-map .heat::after { opacity: 1 }
+.matrix strong { animation: arrive .34s var(--spring) }
+.blocks i { transition: opacity .28s }
+
+@media (max-width: 940px) {
+  .quick, .routing-panel { padding: 15px }
+  .role-editor { --columns: minmax(0,1fr) minmax(0,1.4fr) 7% 16% 93px 46px }
+  .backup-toggle span { display: none }
+  .role-label { gap: 4px; font-size: 12px }
+  .role-editor .backup-toggle { margin-right: 6px !important }
+  .grid-labels span:last-child { padding-left: 0; font-size: 11px; overflow-wrap: anywhere }
+}
+@media (max-width: 740px) {
+  .calibration { display: block }
+  .fill-note { width: auto; margin-top: 12px; padding-left: 8px }
+  .fill-note b, .fill-note small { display: inline }
+  .fill-note b { margin-right: 6px }
+  .grid-labels, .wiring { display: none }
+  .role-bank { display: block }
+  .matrix-row { grid-template-columns: minmax(0,1fr) minmax(0,1.35fr) 82px; grid-template-rows: 37px 40px;
+    gap: 2px 5px; height: 89px; padding: 3px 7px 6px }
+  .matrix-row > select:first-child { grid-row: 2; margin-left: 0; width: 100% }
+  .matrix-row .model-field { grid-row: 2; grid-column: 2 }
+  .matrix-row .effort { grid-row: 2; grid-column: 3 }
+  .matrix-row .role-label { grid-area: 1/1/2/3; gap: 8px; font-size: 13px }
+  .role-editor .backup-toggle { grid-area: 1/3; margin: 0 !important; height: 28px; padding: 2px }
+  .backup-toggle span { display: inline }
+  .role-editor :is(input,select) { font-size: 12px; padding-inline: 3px }
+  .review-bar, .source-tools, .route-detail { gap: 6px }
+  .matrix-actions { gap: 8px }
+  .matrix-actions button, .matrix-actions .primary { padding: 7px; font-size: 13px }
+  .review-bar small, .route-detail small { margin-left: 0 }
+  .matrix-actions > small { width: 100% }
+  .scale button { font-size: 13px }
+}
+@media (max-width: 490px) {
+  .quick, .routing-panel { padding: 10px }
+  .onboarding > .heading button { padding: 4px 0 }
+  .onboarding > .heading { gap: 4px }
+  .quick .heading { gap: 5px }
+  .quick .heading select { max-width: 48% }
 }

@@ -34,9 +34,10 @@
     <div class="matrix" class:failure-map={key === 'confirmed_defects'}>
       {#each cells as cell (cell.module)}
         <button class:hatched={cell.hatched} class:large={cell.files.length > 15}
-          style:--heat={(cell.intensity ?? 0) * 42 + '%'} aria-pressed={directory === cell.module}
+          style:--heat={(cell.intensity ?? 0) * .42} aria-pressed={directory === cell.module}
           onclick={() => directory = cell.module === directory ? '' : cell.module}>
-          <b>{cell.module}/</b><strong>{cell.value ?? '—'}</strong>
+          <span class="heat" aria-hidden="true"></span>
+          <b>{cell.module}/</b>{#key key}<strong>{cell.value ?? '—'}</strong>{/key}
           <small>{cell.files.length} {t.files}</small>
           <span class="blocks" aria-hidden="true">
             {#each cell.files.slice(0,40) as file}

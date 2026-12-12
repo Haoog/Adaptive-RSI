@@ -204,50 +204,156 @@ def discover(store, config, *, force=False):
         return result
 
 
-def compile_preset(preset, selection, config, *, catalogs=None):
-    """Compile role names to the existing config keys, without mutating config."""
+def _efforts(provider, model, entry):
+    protocol = provider.get("protocol", "codex")
+    known = entry.get("efforts")
+    if protocol in ("gemini", "anthropic", "ollama", "claude_code", "pi") or provider["id"] in ("magpie", "lmstudio"):
+        return ["default"]
+    if protocol == "opencode" or isinstance(known, list) and known:
+        return ["default"] + [e for e in _EFFORTS[1:] if isinstance(known, list) and e in known
+                              and not (e == "ultra" and "luna" in model.lower())]
+    return model_capabilities(model, protocol)["efforts"]
+
+
+def _preset_candidates(config, providers, catalogs, discovery, project, unavailable):
+    """Use only observed IDs, saved catalogs and routes on saved services."""
+    ready = {}
+    for item in (discovery or {}).get("items", []):
+        pid = item.get("provider")
+        if pid not in providers or not item.get("execution_ready"):
+            continue
+        if item.get("id") == "magpie" and (providers[pid]["base_url"].rstrip("/") != _MAGPIE["base_url"]
+                                           or providers[pid].get("protocol") != _MAGPIE["protocol"]):
+            continue
+        ready[pid] = item["models"]
+    saved = {p["id"] for p in config["providers"]}
+    for pid in providers:
+        if pid in unavailable or (discovery and pid not in saved and pid not in ready):
+            continue
+        if project and pid == "magpie" and pid not in saved:
+            continue
+        catalog = catalogs.get(pid, {})
+        ids = dict.fromkeys([*catalog, *ready.get(pid, [])])
+        if pid in saved:
+            for route in config["models"].values():
+                for item in (route, route.get("fallback")):
+                    if item and item.get("provider") == pid:
+                        ids[item["model"]] = None
+        for mid in ids:
+            entry = catalog.get(mid, {})
+            if not _usable(entry) or not re.fullmatch(r"[a-zA-Z0-9._/:-]{1,256}", mid):
+                continue
+            if pid == "opencode" and "/" not in mid or pid == "pi" and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", mid):
+                continue
+            yield pid, mid
+
+
+def _small_model(mid):
+    return bool(re.search(r"(?:^|[-_./:])(mini|nano|flash|lite|small|haiku|fast|[1-8]b)(?:$|[-_./:])", mid.lower()))
+
+
+def _family(mid):
+    return re.split(r"[-_.:0-9]", mid.rsplit("/", 1)[-1].lower())[0]
+
+
+def _economy_rank(pair, providers, catalogs):
+    pid, mid = pair
+    entry = catalogs.get(pid, {}).get(mid, {})
+    price = unit_prices({"input": entry.get("unit_price")}).get("input")
+    prices = unit_prices(entry.get("prices"))
+    if price is None and "input" in prices and "output" in prices:
+        price = (prices["input"] + prices["output"]) / 2
+    local = providers[pid]["base_url"].startswith(("http://127.0.0.1:", "http://localhost:", "http://[::1]:"))
+    # Unknown prices never become zero. Keep the seed on a tie.
+    return (not local, price if price is not None else float("inf"), not _small_model(mid))
+
+
+def compile_preset(preset, selection, config, *, catalogs=None, discovery=None, roles=None, project=None,
+                   unavailable=()):
+    """Compile a recommendation or a fully specified matrix without mutating config."""
     if preset not in ("fast_saver", "balanced", "deep_flagship") or not isinstance(selection, dict):
         raise CenterError("invalid_routes")
-    if set(selection) - {"provider", "model", "economy", "reviewer"}:
+    aliases = {**_ROLE_KEYS, **{key: key for key in _ROLE_KEYS.values()}}
+    if set(selection) - {"provider", "model", "economy", "roles", *aliases}:
         raise CenterError("invalid_routes")
+    explicit = {}
+    for group in ({k: v for k, v in selection.items() if k in aliases}, selection.get("roles", {}),
+                  roles if roles is not None else {}):
+        if not isinstance(group, dict) or set(group) - aliases.keys():
+            raise CenterError("invalid_routes")
+        for role, choice in group.items():
+            key = aliases[role]
+            if key in explicit or not isinstance(choice, dict):
+                raise CenterError("invalid_routes")
+            explicit[key] = choice
+
+    catalogs = catalogs or {}
     providers = {p["id"]: p for p in [*BUILTINS, *config["providers"]]}
+    register = "magpie" not in providers
+    if register:
+        providers["magpie"] = _MAGPIE
     models, diff, values = {}, {}, {}
-    for role, key in _ROLE_KEYS.items():
-        auxiliary = role in ("analyzer", "evolution")
-        choice = selection
-        if preset == "fast_saver" and auxiliary:
-            choice = selection.get("economy", selection)
-        if preset == "balanced" and role == "reviewer":
-            choice = selection.get("reviewer", selection)
-        if not isinstance(choice, dict):
+    seed = {k: selection.get(k) for k in ("provider", "model")}
+    base = explicit.get("implementation", seed)
+    if not all(isinstance(base.get(k), str) for k in seed):
+        raise CenterError("invalid_model")
+    anchor = base["provider"], base["model"]
+    if anchor[0] not in providers:
+        raise CenterError("unknown_provider")
+    candidates = [] if len(explicit) == len(_ROLE_KEYS) else list(
+        _preset_candidates(config, providers, catalogs, discovery, project, unavailable))
+
+    def recommend(key):
+        if key in explicit:
+            return explicit[key]
+        if key == "review" and preset != "fast_saver":
+            # Prefer a different model family, then a distinct ID, then a different engine.
+            def rank(pair):
+                return (_family(pair[1]) == _family(anchor[1]), pair[1] == anchor[1],
+                        _small_model(pair[1]), pair[0] == anchor[0])
+            pair = min((p for p in candidates if p != anchor), key=rank, default=anchor)
+        elif key in ("analysis", "evolution") and preset == "fast_saver":
+            if "economy" in selection:
+                return selection["economy"]
+            pair = min([anchor, *candidates], key=lambda p: _economy_rank(p, providers, catalogs))
+        else:
+            return seed if seed["provider"] is not None else base
+        return {"provider": pair[0], "model": pair[1]}
+
+    def resolve(choice, key, level, backup=False):
+        if not isinstance(choice, dict) or set(choice) - {"provider", "model", "effort", "fallback"}:
             raise CenterError("invalid_routes")
         provider, model = choice.get("provider"), choice.get("model")
         if not isinstance(provider, str) or not isinstance(model, str) or not re.fullmatch(r"[a-zA-Z0-9._/:-]{1,256}", model):
             raise CenterError("invalid_model")
-        if provider == "magpie" and provider not in providers:
-            providers[provider] = _MAGPIE
-            values["providers"] = copy.deepcopy([*config["providers"], _MAGPIE])
         if provider not in providers:
             raise CenterError("unknown_provider")
-        entry = (catalogs or {}).get(provider, {}).get(model, {})
+        if provider == "magpie" and register:
+            values["providers"] = copy.deepcopy([*config["providers"], _MAGPIE])
+        entry = catalogs.get(provider, {}).get(model, {})
         if not _usable(entry):
             raise CenterError("invalid_model")
-        protocol = providers[provider].get("protocol", "codex")
-        adapter = engine_for(protocol)
-        if key not in adapter.roles(config):
+        spec = providers[provider]
+        if key not in engine_for(spec.get("protocol", "codex")).roles(config):
             raise CenterError("write_not_enabled")
-        efforts = model_capabilities(model, protocol)["efforts"]
-        known = entry.get("efforts")
-        if protocol in ("gemini", "anthropic", "ollama", "claude_code", "pi") or provider in ("magpie", "lmstudio"):
-            efforts = ["default"]
-        elif protocol == "opencode" or isinstance(known, list) and known:
-            efforts = ["default"] + [e for e in _EFFORTS[1:] if isinstance(known, list) and e in known
-                                     and not (e == "ultra" and "luna" in model.lower())]
+        efforts = _efforts(spec, model, entry)
+        levels = _EFFORTS[:_EFFORTS.index(level) + 1]
+        effort = choice.get("effort", next((e for e in reversed(levels) if e in efforts), efforts[0]))
+        route = {"provider": provider, "model": model, "effort": effort}
+        if not backup or "fallback" in choice:
+            route["fallback"] = None
+        if choice.get("fallback") is not None:
+            if backup:
+                raise CenterError("invalid_routes")
+            route["fallback"] = resolve(choice["fallback"], key, level, True)[0]
+        return route, efforts, entry
+
+    for role, key in _ROLE_KEYS.items():
+        auxiliary = role in ("analyzer", "evolution")
         level = {"fast_saver": "low" if auxiliary else "medium",
                  "balanced": "medium" if auxiliary else "high",
                  "deep_flagship": "high" if auxiliary else "ultra"}[preset]
-        effort = next((e for e in reversed(_EFFORTS[:_EFFORTS.index(level) + 1]) if e in efforts), efforts[0])
-        route = {"provider": provider, "model": model, "effort": effort, "fallback": None}
+        route, efforts, entry = resolve(recommend(key), key, level)
         models[key] = route
         prices = unit_prices(entry.get("prices"))
         price = unit_prices({"input": entry.get("unit_price")}).get("input")
@@ -263,14 +369,28 @@ def compile_preset(preset, selection, config, *, catalogs=None):
 
 def preview(store, config, body):
     project = body.get("project") or None
-    selection = body.get("selection")
+    selection = body.get("selection", {} if "roles" in body else None)
     if not isinstance(selection, dict):
         raise CenterError("invalid_routes")
-    needed = {choice["provider"] for choice in (selection, selection.get("economy"), selection.get("reviewer"))
-              if isinstance(choice, dict) and isinstance(choice.get("provider"), str)}
+    routes = selection.get("roles", body.get("roles"))
+    needed = None
+    if isinstance(routes, dict) and set(routes) == set(_ROLE_KEYS.values()):
+        # The desktop sends this shape on every manual edit. Do not scan unrelated catalogs.
+        needed = {item["provider"] for route in routes.values() if isinstance(route, dict)
+                  for item in (route, route.get("fallback"))
+                  if isinstance(item, dict) and isinstance(item.get("provider"), str)}
     catalogs = {p["id"]: _saved_catalog(store, p, project)
-                for p in [*BUILTINS, *config["providers"]] if p["id"] in needed}
-    result = compile_preset(body.get("preset"), selection, config, catalogs=catalogs)
+                for p in [*BUILTINS, *config["providers"]] if needed is None or p["id"] in needed}
+    # Availability checks for automatic recommendations must not read credential files
+    # or open Keychain. Explicit routes stay editable even during a session outage.
+    credentials = Credentials(store.root)
+    unavailable = {p["id"] for p in config["providers"] if needed is None
+                   and p.get("credential", "env") in ("env", "session") and credentials.status(p) == "missing"}
+    # Reuse this runtime's observations. A preview never probes a port or runs a CLI.
+    cached = getattr(store, "_discovery", None)
+    discovery = cached[2] if cached else None
+    result = compile_preset(body.get("preset"), selection, config, catalogs=catalogs,
+                            discovery=discovery, roles=body.get("roles"), project=project, unavailable=unavailable)
     return {**result, "revision": store.config_revision(project)}
 
 

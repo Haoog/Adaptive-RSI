@@ -275,3 +275,119 @@ test('last tape label stays on one line inside the right boundary', () => {
   assert.match(css,/\.axis span\s*\{[^}]*white-space:\s*nowrap/)
   assert.match(css,/\.axis \.end-tick\s*\{[^}]*translateX\(-100%\)[^}]*text-align:\s*right/)
 })
+
+import { crossReview, editRoute, effortsFor, initialRoutes, matrixSelection, matrixWrite, modelRoute,
+  validRoute, wires } from '../build/tests/models.js'
+
+function matrixFixture() {
+  const engine = (provider, models) => ({id:provider,provider,label:provider,kind:'cli',execution_ready:true,present:true,models})
+  const config = {providers:[{id:'saved', name:'My API', protocol:'responses'}],
+    models:Object.fromEntries(roleKeys.map(key=>[key,{provider:'openai',model:'gpt-main',effort:'high',fallback:null}]))}
+  const discovery = {items:[engine('openai',['gpt-main','gpt-other']),engine('opencode',['vendor/coder']),
+    engine('pi',['opus']),engine('claude_code',['sonnet']),engine('ollama',['local:3b'])]}
+  const center = {providers:[{id:'saved',catalog:{models:[{id:'gpt-archive',efforts:['low','high']},
+    {id:'disabled',enabled:false},{id:'gone',missing:true},{id:'audio',kind:'audio'}]}}]}
+  return {config, sources:choices(discovery, config, center)}
+}
+
+test('a preset followed by one manual edit submits exactly five routes at the original revision', () => {
+  const {config,sources} = matrixFixture()
+  const seed = initialRoutes(config,sources,true)
+  const proposal = {...seed,analysis:modelRoute(sources[4],'local:3b'),evolution:modelRoute(sources[4],'local:3b')}
+  const next = editRoute(proposal,'review',modelRoute(sources[3],'sonnet'))
+  const selection = matrixSelection(next,sources)
+  assert.deepEqual(Object.keys(selection.roles),roleKeys)
+  assert.equal(selection.roles.review.provider,'claude_code')
+  assert.equal(proposal.review.provider,'openai')
+  for (const key of roleKeys.filter(k => k !== 'review')) assert.deepEqual(selection.roles[key],proposal[key])
+  const preview = {revision:13, values:{models:selection.roles}}
+  assert.deepEqual(matrixWrite(preview,13),{path:'config',body:preview})
+  assert.deepEqual(matrixWrite(preview,13,'p'),{path:'model-center/routes',body:{revision:13,models:selection.roles,project:'p'}})
+  assert.throws(()=>matrixWrite(preview,14),/config_revision_conflict/)
+  assert.throws(()=>matrixWrite(preview,14,'p'),/config_revision_conflict/)
+  assert.throws(()=>matrixWrite({...preview,values:{...preview.values,providers:[]}},13,'p'),/registerFirst/)
+})
+
+test('five independent providers, custom ID, supported effort and backup survive a gauge edit', () => {
+  const {config,sources} = matrixFixture()
+  assert.deepEqual(sources[5].models,['gpt-archive'])
+  assert.deepEqual(effortsFor(sources[5],'gpt-archive'),['default','low','high'])
+  assert.deepEqual(effortsFor(sources[3],'sonnet'),['default'])
+  assert.deepEqual(effortsFor(sources[0],'gpt-6-luna'),['default','low','medium','high','xhigh','max'])
+  for (const id of ['disabled','gone','audio']) assert.equal(selection(sources[5],id),null)
+  let draft = initialRoutes(config,sources,false)
+  for (const [i, sourceIndex] of [5,1,2,4,0].entries()) {
+    const source = sources[sourceIndex]
+    draft = editRoute(draft,roleKeys[i],modelRoute(source,source.models[0]))
+  }
+  draft = editRoute(draft,'planning',{...draft.planning,effort:'low'})
+  draft = editRoute(draft,'review',modelRoute(sources[5],'custom/review'),true)
+  const clone = structuredClone(draft)
+  const next = initialRoutes({...config,models:draft},sources,false,{role:'review',provider:'claude_code',model:'opus'})
+  const {roles:submitted} = matrixSelection(next,sources)
+  assert.deepEqual(roleKeys.map(key=>submitted[key].provider),['saved','opencode','claude_code','ollama','openai'])
+  assert.equal(submitted.review.model,'opus')
+  assert.equal(submitted.review.fallback.model,'custom/review')
+  assert.equal(submitted.planning.effort,'low')
+  assert.deepEqual(clone,draft)
+  assert.equal(editRoute(next,'review',null,true).review.fallback,null)
+  assert.equal(matrixSelection({...draft,analysis:undefined},sources),null)
+})
+
+test('cross-review follows provider/model identity, never effort or fallback, and rewires one endpoint', () => {
+  const {config:{models},sources} = matrixFixture()
+  const same = editRoute(models,'review',{...models.review,effort:'low',fallback:modelRoute(sources[3],'sonnet')})
+  assert.equal(crossReview(same),false)
+  const mixed = editRoute(same,'review',modelRoute(sources[0],'gpt-other'))
+  assert.equal(crossReview(mixed),true)
+  assert.equal(crossReview(editRoute(same,'review',modelRoute(sources[5],'gpt-main'))),true)
+  assert.equal(crossReview(editRoute(same,'review',modelRoute(sources[5],''))),null)
+  const before = wires(same), after = wires(mixed)
+  assert.equal(before[2].origin,0)
+  assert.equal(after[2].origin,2)
+  assert.deepEqual(after.map((line,i)=>line.id!==before[i].id),[false,false,true,false,false])
+  assert.equal(languages.zh.crossReview,'交叉评审已启用')
+  assert.equal(languages.zh.selfReview,'同模型自审 · 建议为评审换用不同模型')
+  for (const key of ['custom','effort','catalog','probeTarget','crossReview','selfReview','freeSave','customHint','remove']) {
+    assert.ok(languages.zh[key] && languages.en[key])
+  }
+})
+
+test('read-only engines are blocked on both implementation slots, including hand-filled routes', () => {
+  const {config:{models},sources} = matrixFixture()
+  for (const source of sources.slice(2,4)) {
+    const route = modelRoute(source,'opus')
+    assert.ok(validRoute(route,'review',sources))
+    for (const backup of [true,false]) {
+      const edited = editRoute(models,'implementation',route,backup)
+      assert.equal(matrixSelection(edited,sources),null)
+      const enabled = sources.map(s=>s===source ? {...s,capabilities:{allowed_roles:['implementation']}} : s)
+      assert.ok(matrixSelection(edited,enabled))
+    }
+  }
+  assert.equal(selection(sources[2],'vendor/opus'),null)
+  assert.equal(matrixSelection(editRoute(models,'implementation',modelRoute(sources[1],'invalid')),sources),null)
+})
+
+test('instrument motion is gated on the live feed and uses only compositor properties and SVG dash offset', () => {
+  const source = file=>readFileSync(new URL('../src/'+file,import.meta.url),'utf8')
+  const css = source('styles/vernier.css')
+  assert.match(css, /prefers-reduced-motion: reduce[^]*?animation: none !important; transition: none !important/)
+  for (const match of css.matchAll(/@keyframes\s+\w+\s*\{((?:[^{}]|\{[^{}]*\})*)\}/g)) {
+    for (const [,property] of match[1].matchAll(/([\w-]+):/g)) {
+      assert.ok(['transform','opacity','stroke-dashoffset'].includes(property),property)
+    }
+  }
+  assert.match(source('App.svelte'),/live = \$derived\(online .*status === 'live'/)
+  assert.match(source('components/ExecutionTape.svelte'),/class:flowing=\{signal && cursor == null && n.end == null/)
+  assert.match(source('components/LineageFilm.svelte'),/class="pulse" pathLength="1" d=\{link.path\}/)
+})
+
+import { evidenceTrail } from '../build/tests/stages.js'
+test('lineage pulses in causal order and excludes a bypass between two highlighted nodes', () => {
+  const edges = [['a','b'],['b','c'],['c','d'],['a','d'],['a','parallel'],['other','d']]
+    .map(([source,target])=>({source,target}))
+  const trail = evidenceTrail(edges,'c')
+  assert.deepEqual(trail.nodes,new Set(['a','b','c','d']))
+  assert.deepEqual(edges.map(trail.delay),[0,110,220,null,null,null])
+})
