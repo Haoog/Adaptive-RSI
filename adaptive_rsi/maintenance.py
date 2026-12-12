@@ -712,6 +712,11 @@ class Maintenance:
         for project in self.store.query("SELECT * FROM projects"):
             if getattr(self, "maintenance_stop", None) and self.maintenance_stop.is_set():
                 return
+            if not project["paused"]:
+                with self.scheduler_scope("knowledge", project["id"]):
+                    from .learning import learn_recent
+                    learn_recent(self.store, project)
+                    self.knowledge.consolidate(project["id"])
             with self.scheduler_scope("maintenance_project", project["id"]):
                 config = self.config(project["id"])
                 cutoff = now - config["limits"]["retention_days"] * 86400

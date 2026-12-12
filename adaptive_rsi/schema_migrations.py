@@ -14,7 +14,8 @@ SCRIPTS = ((3, "003_seal_bootstrap.sql"), (4, "004_revision_snapshots.sql"),
            (7, "007_call_prices.sql"), (8, "008_intervention_history_index.sql"),
            (9, "009_open_runs_index.sql"), (10, "010_failure_monitor_outbox.sql"),
            (11, "011_task_recovery.sql"), (12, "012_revision_requests.sql"),
-           (13, "013_usage_components.sql"), (14, "014_maintenance_evidence.sql"))
+           (13, "013_usage_components.sql"), (14, "014_maintenance_evidence.sql"),
+           (15, "015_knowledge_and_learning.sql"))
 
 # _bootstrap() 的建表 DDL：executescript 会隐式提交，与后续补列/数据迁移事务分离，
 # 进程可能在两者之间中断。提取为常量供 Store 复用，也让回归测试能直接构造
@@ -151,6 +152,11 @@ EVIDENCE = {
     14: ("table inspection_observations and its ordering index",
          lambda db, tables, indexes: {"inspection_observations", "maintenance_reviews", "maintenance_rules"} <= tables and
          "inspection_observations_recent" in indexes),
+    15: ("project knowledge, history, learning drafts and guardrail indexes",
+         lambda db, tables, indexes:
+         {"project_knowledge", "knowledge_events", "learning_candidates", "guardrail_assets"} <= tables and
+         {"knowledge_lookup", "knowledge_sweep", "knowledge_scope", "knowledge_history",
+          "knowledge_by_run", "learning_pending", "active_guardrails"} <= indexes),
 }
 
 

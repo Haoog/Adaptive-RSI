@@ -221,6 +221,9 @@ def confirm_retrospective(store, project, start, token, rules):
     if not commits:
         raise ValueError("There are no new main commits in this review batch")
     confirmed = [_confirmed_rule(item, commits) for item in rules]
+    from .knowledge import commit_validity
+    reviewed = {fingerprint(rule): commit_validity(project["path"], preview["main"], rule["paths"])
+                for rule in confirmed}
     project_id = project["id"]
     now = time.time()
     with store.connect() as db:
@@ -233,6 +236,8 @@ def confirm_retrospective(store, project, start, token, rules):
                        [(project_id, sha, encode(commit), now) for sha, commit in commits.items()])
         db.executemany("INSERT OR IGNORE INTO maintenance_rules VALUES (?,?,?,?)",
                        [(project_id, fingerprint(rule), encode(rule), now) for rule in confirmed])
+        from .learning import learn_retrospective
+        learn_retrospective(db, project_id, commits, confirmed, reviewed)
         db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",
                    ("maintenance-cursor:" + project_id, encode({"sha": preview["end"]})))
     return {"cursor": preview["end"], "reviewed": len(commits)}
@@ -332,7 +337,7 @@ def maintenance_summary(store, project, repository):
                 "SELECT data FROM maintenance_reviews WHERE project=? ORDER BY rowid DESC LIMIT 20", (project_id,))]}
 
 
-def applicable_rules(store, project, paths, repository, base):
+def applicable_rules(store, project, paths, repository, base, *, legacy_only=False):
     """Use only confirmed rules for exact paths and commits in the active baseline."""
     from .gitops import git
 
@@ -340,10 +345,12 @@ def applicable_rules(store, project, paths, repository, base):
     if not paths or not full_sha(base):
         return []
     candidates = store.query(
-        "SELECT data FROM maintenance_rules WHERE project=? AND EXISTS "
+        "SELECT data FROM maintenance_rules WHERE project=? AND NOT EXISTS "
+        "(SELECT 1 FROM project_knowledge k WHERE k.project=maintenance_rules.project "
+        "AND k.legacy_rule_id=maintenance_rules.id AND (? OR k.status<>'confirmed')) AND EXISTS "
         "(SELECT 1 FROM json_each(maintenance_rules.data,'$.paths') rule_path "
         "JOIN json_each(?) requested ON rule_path.value=requested.value) "
-        "ORDER BY confirmed DESC,id LIMIT 12", (project, encode(paths)))
+        "ORDER BY confirmed DESC,id LIMIT 12", (project, legacy_only, encode(paths)))
     rules = []
     for row in candidates:
         rule = decode_object(row["data"])

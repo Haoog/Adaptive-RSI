@@ -20,6 +20,7 @@ from .evaluator import Evaluator, check_identity
 from .gitops import changes, git, origin_repository, repository, snapshot
 from .process import Cancelled, checked
 from .store import decode_object, encode, issue_snapshot_pending, record_issue_sync_corrupt, uid
+from .knowledge import Knowledge
 from .maintenance import Maintenance
 from .pipeline import AcceptanceBaselineUnavailable
 
@@ -222,6 +223,7 @@ class Runtime(Maintenance):
 
     def __init__(self, store, agent=None):
         self.store = store
+        self.knowledge = Knowledge(store)
         self.agent = agent or CodexAgent(store)
         self.evaluator = Evaluator(store)
         self._shutdown = {"phase": "running", "started": None, "ended": None,
@@ -1044,6 +1046,8 @@ class Runtime(Maintenance):
                 result = {}
             if not isinstance(result, dict):
                 result = {}
+            if result.get("human_takeover"):
+                raise ValueError("External changes require a new verified candidate")
             if result.get("evaluation", {}).get("decision") != "pass" or result.get("review", {}).get("decision") != "pass":
                 raise ValueError("Independent gates have not passed")
             evidence = [{"authorization": "project_policy" if automatic else "per_candidate"}]
@@ -2746,6 +2750,7 @@ class Runtime(Maintenance):
                 return
             from .delivery import baseline as remote_baseline
             source, base, base_branch = remote_baseline(self, project, config)
+            run["_knowledge_branch"] = base_branch
             self.store.execute("UPDATE runs SET base=? WHERE id=?", (base, run["id"]))
             self.store.put_setting("run-baseline:" + run["id"], {"repository": config["github"]["repository"],
                                    "branch": base_branch, "sha": base})

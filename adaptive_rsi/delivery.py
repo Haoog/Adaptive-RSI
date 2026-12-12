@@ -219,6 +219,15 @@ def _observe_takeover(store, run, outcome, policy, pr, now, sealed_target):
                        merged_initial_candidate=bool(target_matches and head == versions.get("initial_candidate_sha")),
                        merged_verified_candidate=bool(target_matches and head == policy["head"]),
                        includes_external_changes=external if head else None)
+    if external or (head and head == versions.get("agent_revised_sha")):
+        # A successful retry is meaningful only on the head that supplied the check.
+        passed = [str(c.get("name") or c.get("context"))[:200] for c in pr.get("statusCheckRollup") or []
+                  if isinstance(c, dict) and (c.get("name") or c.get("context"))
+                  and (c.get("conclusion") or c.get("state")) == "SUCCESS"]
+        if passed:
+            outcome["revision_checks"] = {"head": head, "passed": passed[:32]}
+        else:
+            outcome.pop("revision_checks", None)
     if external:
         observed = head[:64]
         history = versions.get("external_heads")
@@ -228,6 +237,14 @@ def _observe_takeover(store, run, outcome, policy, pr, now, sealed_target):
         versions["external_head_sha"] = observed
         outcome["human_takeover"] = True
         outcome["delivery_stale"] = stale_reason(pr, policy)
+        # Takeovers bypass actionable PR feedback. Keep bounded, version-bound observations
+        # for offline learning without generating a replan, close or merge intent.
+        requests = [{"id": r.get("id"), "head": policy["head"], "state": r["state"], "body": r["body"][:800]}
+                    for r in pr.get("reviews") or [] if isinstance(r, dict) and isinstance(r.get("body"), str)
+                    and _dict_field(r, "commit").get("oid") == policy["head"] and _feedback_author(r)
+                    and not _automated_feedback(r) and not _INLINE_SECRET.search(r["body"]) and _changes_requested(pr, r)]
+        if requests:
+            outcome["takeover_reviews"] = requests[-8:]
     if not outcome.get("human_takeover"):
         return False
     # A restored head stays read-only until closure. At merge time only the
@@ -524,6 +541,8 @@ def record_pr_feedback(store, run, url, pr, actionable_ci=True, inline_reviews=N
             item = {"kind": kind, "id": row.get("id") or fallback, "body": row["body"],
                     "state": row.get("state"), "url": row.get("url"),
                     "author": row.get("author"), "updated_at": row.get("updatedAt")}
+            if kind == "review" and _dict_field(row, "commit").get("oid"):
+                item["head"] = row["commit"]["oid"]
             actionable_review = (kind == "review" and _changes_requested(pr, row) and
                                  not _review_on_other_commit(row, review_head or pr.get("headRefOid")))
             if actionable_review and isinstance(item["id"], str) and item["id"] in inline_reviews:
@@ -1239,6 +1258,8 @@ def publish(runtime, project, task, run, workspace, config):
     store = runtime.store
     approval = store.one("SELECT id,evidence FROM tasks WHERE project=? AND source='system_publish' AND body=? AND state='planning'",
                          (project["id"], run["id"]))
+    if _json_object(dict(run).get("result")).get("human_takeover"):
+        raise RuntimeError("External changes require a new verified candidate")
     if not approval or run["state"] != "awaiting_approval":
         raise RuntimeError("Publishing requires explicit approval or persisted project policy")
     try:
