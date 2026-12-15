@@ -55,7 +55,7 @@ def task_queue(runtime, project, offset):
     return {"project": project, "tasks": rows[:200], "has_more": len(rows) > 200}
 
 
-def run_evidence(store, run, config):
+def run_evidence(store, run, config, task):
     """Count direct provenance only. A simulated guard hit is never a production stop."""
     args = (run["project"], run["id"])
     counts = {row["kind"]: row["n"] for row in store.query(
@@ -80,7 +80,7 @@ def run_evidence(store, run, config):
         fallback = route.get("fallback") if isinstance(route, dict) else None
         if isinstance(fallback, dict):
             call["fallback"] = all(call[k] == fallback.get(k) for k in ("provider", "model", "effort"))
-    task = store.one("SELECT source,state FROM tasks WHERE project=? AND id=?", (run["project"], run["task"]))
+    task = {key: task[key] for key in ("source", "state")} if task else None
     return {"calls": calls, "task_status": task,
             "delivery_policy": {key: config["delivery"].get(key) for key in ("mode", "auto_merge")},
             "learning_trace": {"events": counts, "drafts": drafts, "discovered": len(independent) + len(drafts)}}

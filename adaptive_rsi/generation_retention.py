@@ -136,16 +136,39 @@ def _lifecycle_closed(db, run_id, project, now, checked):
     return True
 
 
+def valid_generation_directory(value, run, run_id):
+    directory = Path(value['directory'])
+    if (not directory.is_absolute() or '..' in directory.parts or
+            not re.fullmatch('[0-9a-f]{32}', directory.name) or
+            directory.parent.name != 'generations' or directory.parent.parent.name != run_id or
+            directory.parent.parent.parent.name != 'runs' or directory.is_symlink() or
+            directory.parent.is_symlink() or directory.parent.parent.is_symlink() or
+            directory.parent.parent.parent.is_symlink() or
+            (run['path'] is not None and directory.parent.parent != Path(run['path']))):
+        return False
+    return True
+
+
+def valid_generation_record(value):
+    if (type(value.get('version')) is not int or value['version'] != 1 or
+            not re.fullmatch('[0-9a-f]{32}', value['generation']) or
+            value['ref'] != 'refs/adaptive-rsi/generations/' + value['generation'] or
+            any(not re.fullmatch('[0-9a-f]{40,64}', value[field]) for field in ('commit', 'parent', 'tree')) or
+            any(not re.fullmatch('[0-9a-f]{64}', value[field]) for field in
+                ('authorization', 'snapshot', 'environment', 'evidence_hash', 'patch_hash')) or
+            not isinstance(value['approval'], str) or not value['approval'] or
+            fingerprint(value['evaluation']) != value['evidence_hash'] or
+            value['evaluation']['decision'] != 'pass' or
+            value['evaluation']['source']['base'] != value['parent'] or
+            value['evaluation']['source']['tree'] != value['tree'] or
+            value['evaluation']['source']['patch_hash'] != value['patch_hash']):
+        return False
+    return True
+
+
 def _record_valid(key, value, parsed, run, run_id, now, retention_days):
     if key.startswith(('delivery-generation:', 'delivery-generation-history:', 'delivery-generation-preparing:')):
-        directory = Path(value['directory'])
-        if (not directory.is_absolute() or '..' in directory.parts or
-                not re.fullmatch('[0-9a-f]{32}', directory.name) or
-                directory.parent.name != 'generations' or directory.parent.parent.name != run_id or
-                directory.parent.parent.parent.name != 'runs' or directory.is_symlink() or
-                directory.parent.is_symlink() or directory.parent.parent.is_symlink() or
-                directory.parent.parent.parent.is_symlink() or
-                (run['path'] is not None and directory.parent.parent != Path(run['path']))):
+        if not valid_generation_directory(value, run, run_id):
             return False
     if key.startswith('delivery-generation-preparing:'):
         if (set(value) != {'version', 'directory', 'created'} or type(value['version']) is not int or
@@ -163,19 +186,7 @@ def _record_valid(key, value, parsed, run, run_id, now, retention_days):
             if parsed.get(proof_key) != {'unpublished': True, 'record': fingerprint(value)}:
                 return False
 
-        if (type(value.get('version')) is not int or value['version'] != 1 or
-                not re.fullmatch('[0-9a-f]{32}', value['generation']) or
-                value['ref'] != 'refs/adaptive-rsi/generations/' + value['generation'] or
-                any(not re.fullmatch('[0-9a-f]{40,64}', value[field]) for field in ('commit', 'parent', 'tree')) or
-                any(not re.fullmatch('[0-9a-f]{64}', value[field]) for field in
-                    ('authorization', 'snapshot', 'environment', 'evidence_hash', 'patch_hash')) or
-                not isinstance(value['approval'], str) or not value['approval'] or
-                fingerprint(value['evaluation']) != value['evidence_hash'] or
-                value['evaluation']['decision'] != 'pass' or
-                value['evaluation']['source']['base'] != value['parent'] or
-                value['evaluation']['source']['tree'] != value['tree'] or
-                value['evaluation']['source']['patch_hash'] != value['patch_hash']):
-            return False
+        return valid_generation_record(value)
     return True
 
 

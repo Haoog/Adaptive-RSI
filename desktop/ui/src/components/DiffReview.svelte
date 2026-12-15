@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { api, openPR } from '../lib/api'
+  import { api, openPR, RequestError } from '../lib/api'
   import { errorText, type Words } from '../lib/i18n'
   import type { Run } from '../lib/tape'
-  import { approval, deliveryLayers, diffFailure, downloadPatch, parseDiff, runPath, type DiffFile } from '../lib/workflows'
+  import { approval, artifactPath, sensitiveReview, verifyPatch, deliveryLayers, diffFailure, downloadPatch, parseDiff, runPath, type DiffFile } from '../lib/workflows'
   let { t, id, project, paused, onClose, onChange }: {
     t: Words, id:string, project:string, paused:boolean, onClose:()=>void, onChange:()=>void
   } = $props()
@@ -14,22 +14,28 @@
   let action = $state(''), note = $state(''), cancelRevision = $state(''), affected = $state(0)
   let request = '', submitted = ''
   let file = $derived(files[selected])
-  let checks = $derived(snapshot?.result.evaluation?.checks || snapshot?.result.checks || {})
+  let checks = $derived(snapshot?.candidate_review?.evaluation?.checks || snapshot?.result.evaluation?.checks || snapshot?.result.checks || {})
   let layers = $derived(snapshot && deliveryLayers(snapshot))
-  let grant = $derived(snapshot && approval(snapshot))
+  let reason = $state(''), reviewedRevision = $state(''), patchVerified = $state(false)
+  let candidate = $derived(snapshot?.candidate_review)
+  let sensitive = $derived(candidate?.kind === 'static_review' || !!snapshot?.result.candidate_static_review)
+  let gate = $derived({snapshotReady: snapshot?.id === id && snapshot?.project === project && !saved,
+    loading, failure, busy, patchVerified, reviewedRevision})
+  let grant = $derived(snapshot && approval(snapshot, gate))
+  let review = $derived(snapshot && sensitiveReview(snapshot, gate, reason))
   let taskState = $derived(snapshot?.task_status?.state || '')
   let mutable = $derived(!!snapshot?.task_status && !snapshot.task_status.source.startsWith('system_') &&
     ['queued','planning','executing','evaluating','awaiting_approval','deferred','blocked','failed','insufficient_evidence','rejected','interrupted','expired','cancelled','obsolete'].includes(taskState))
   let retryable = $derived(['failed','blocked','waiting_budget','interrupted','cancelled','insufficient_evidence','deferred','rejected','expired','obsolete'].includes(taskState))
   const label = (key:string) => t[key as keyof Words] || key
   const pretty = (value:unknown) => JSON.stringify(value,null,2)
-  let encoded = $derived(encodeURIComponent(id))
   async function load() {
     if (loading || busy) return
     loading = true
     snapshot = failure = undefined
     files = []
-    action = error = ''
+    action = error = reason = reviewedRevision = ''
+    patchVerified = false
     saved = false
     limit = 600
     selected = 0
@@ -37,22 +43,30 @@
       const run = await api<Run>(runPath(id))
       if (run.id !== id || run.project !== project) throw Error('runtime_changed')
       snapshot = run
+      const current = run.candidate_review
+      if (!current?.revision || current.run_id !== id) throw Error('patch_changed')
       const [index, patch] = await Promise.all([
-        api<DiffFile[]>('diff-files?id='+encoded).catch(e => {
-          if (e.status === 404) return []
-          throw e
-        }),
-        api<string>('patch?id='+encoded)
+        api<DiffFile[]>(artifactPath('diff-files',id,current.revision)),
+        api<string>(artifactPath('patch',id,current.revision))
       ])
+      if (!patch.trim()) { failure = 'missingArtifact'; return }
+      if (current.patch_hash && (!index.length || !await verifyPatch(patch,current.patch_hash))) {
+        failure = 'evidenceMismatch'
+        return
+      }
       files = parseDiff(patch,index)
-      if (!files.length) failure = 'missingArtifact'
+      if (current.patch_hash && files.length !== index.length) { invalidate(Error('candidate_evidence_mismatch')); return }
+      if (current.patch_hash && files.length) {
+        reviewedRevision = current.revision
+        patchVerified = true
+      }
     } catch (e) { failure = diffFailure(e) }
     finally { loading = false }
   }
   onMount(() => { dialog.showModal(); void load() })
 
   async function prepare(next:string) {
-    if (busy || !snapshot) return
+    if (busy || loading || !snapshot || (next === 'deliver' && !grant)) return
     error = action = ''
     if (next === 'cancel') {
       busy = true
@@ -68,21 +82,24 @@
   }
   async function write() {
     const run = snapshot
-    if (!run || busy || !action || saved) return
+    const authorization = grant, reviewed = review
+    if (!run || busy || loading || !action || saved || (action === 'retry' && sensitive)) return
+    if ((action === 'deliver' && !authorization) || (action === 'static_review' && !reviewed)) return
     busy = true
     error = ''
     const task = run.task
     try {
       if (action === 'deliver') {
-        if (!grant) throw Error(t.reviewAgain)
-        await api('deliver',grant)
+        await api('deliver',authorization!)
+      } else if (action === 'static_review') {
+        await api('retry?revision='+encodeURIComponent(reviewedRevision), reviewed!)
       } else {
         // Task operations act on the latest attempt. A historical run must
         // never silently cancel or revise a newer attempt.
         const latest = await api<{runs:{id:string}[]}>('task-runs?limit=1&project='+encodeURIComponent(project)+'&task='+encodeURIComponent(task))
         const current = await api<Run>(runPath(id))
         if (latest.runs[0]?.id !== id || current.task_status?.state !== taskState ||
-            current.delivery_record?.revision !== run.delivery_record?.revision) throw Error(t.reviewAgain)
+            current.candidate_review?.revision !== run.candidate_review?.revision) throw Error(t.reviewAgain)
         if (action === 'revise') {
           if (submitted !== note) { submitted = note; request = crypto.randomUUID() }
           await api('task/revise',{task,supplement:note,request_id:request})
@@ -93,17 +110,31 @@
       saved = true
       onChange()
       await refreshReceipt()
-    } catch (e) { error = errorText(t,e); action = '' }
+    } catch (e) {
+      if ((action === 'deliver' || action === 'static_review') && e instanceof RequestError &&
+          [404,409,413,428].includes(e.status)) invalidate(e)
+      else error = errorText(t,e)
+      action = ''
+    }
     finally { busy = false }
+  }
+  function invalidate(e:unknown) {
+    failure = diffFailure(e)
+    patchVerified = false
+    reviewedRevision = ''
+    files = []
+    action = ''
   }
   async function refreshReceipt() {
     const updated = await api<Run>(runPath(id))
-    if (updated.project === project && updated.id === id) snapshot = updated
+    if (updated.project !== project || updated.id !== id ||
+        updated.candidate_review?.revision !== candidate?.revision) invalidate(Error('patch_changed'))
+    else snapshot = updated
   }
   async function download() {
     busy = true
-    try { await downloadPatch(id) }
-    catch(e) {error = t[diffFailure(e)]}
+    try { await downloadPatch(id,candidate?.revision || '') }
+    catch(e) {invalidate(e)}
     finally {busy = false}
   }
 </script>
@@ -114,7 +145,7 @@
     <h2>{t.diffReview}　<code>{id}</code></h2>
     <div class="toolbar">
       <button disabled={loading || busy} onclick={load}>↻ {t.refreshChecks}</button>
-      <button disabled={busy || loading} onclick={download}>{t.download} .patch</button>
+      <button disabled={busy || loading || !candidate?.revision} onclick={download}>{t.download} .patch</button>
       <button disabled={busy} aria-label={t.close} onclick={() => dialog.close()}>×</button>
     </div>
   </div>
@@ -145,6 +176,27 @@
     </div>
   {/if}
   {#if snapshot && layers}
+    {#if candidate?.kind === 'replay'}
+      <div class="review-box">
+        <small>{t.baseline}　<code>{candidate.base}</code></small>
+        <small>{t.patchHash}　<code>{candidate.patch_hash}</code></small>
+        <small>{t.replayCommit}　<code>{candidate.commit}</code></small>
+        {#if snapshot.delivery_record?.can_approve}<p>{t.replayPending}</p>{/if}
+      </div>
+    {/if}
+    {#if sensitive}
+      <div class="review-box">
+        <h3>{t.sensitivePaths}</h3>
+        <ul>{#each candidate?.paths || [] as path}<li><code>{path}</code></li>{/each}</ul>
+        <small>{t.patchHash}　<code>{candidate?.patch_hash}</code></small>
+        <p>{t.sensitiveHint}</p>
+        {#if candidate?.can_review && !saved}
+          <textarea bind:value={reason} rows="3" maxlength="2000" placeholder={t.reviewReason}
+            aria-label={t.reviewReason} disabled={busy || loading}></textarea>
+          <button class="primary" disabled={!review} onclick={() => { action = 'static_review'; void write() }}>{t.reviewChecks}</button>
+        {/if}
+      </div>
+    {/if}
     <div class="comparison">
       {#each ['baseline','candidate'] as side}
         <section>
@@ -182,18 +234,23 @@
       <div><small>02　{t.autoMerge}</small>{layers.auto == null ? t.notMeasured : layers.auto ? t.authorized : t.unauthorized}</div>
       <div><small>03　{t.remoteMerged}</small>{layers.merged ? t.merged : t.unconfirmed}</div>
     </div>
-    <small>{t.revision}　<code>{snapshot.delivery_record?.revision || '—'}</code></small>
+    <div class="review-box">
+      <small>{t.revision}　<code>{candidate?.revision || '—'}</code></small>
+      {#if candidate?.kind === 'original' && candidate.patch_hash}
+        <small>{t.patchHash}　<code>{candidate.patch_hash}</code></small>
+      {/if}
+    </div>
     {#if paused}<p>{t.pausedDelivery}</p>{/if}
     {#if saved}<p class="verified" role="status">✓ {t.actionSaved}</p>
     {:else}
       <div class="toolbar">
-        <button class="primary" disabled={!grant || busy || loading} onclick={() => prepare('deliver')}>{t.approvalPR}</button>
+        {#if !sensitive}<button class="primary" disabled={!grant} onclick={() => prepare('deliver')}>{t.approvalPR}</button>{/if}
         <button disabled={!mutable || busy} onclick={() => prepare('revise')}>{t.revise}</button>
-        <button disabled={!retryable || busy} onclick={() => prepare('retry')}>{t.retry}</button>
+        {#if !sensitive}<button disabled={!retryable || busy || loading} onclick={() => prepare('retry')}>{t.retry}</button>{/if}
         <button disabled={busy || !['queued','planning','executing','evaluating','blocked','waiting_budget','deferred','insufficient_evidence','failed','interrupted','awaiting_approval'].includes(taskState)}
           onclick={() => prepare('cancel')}>{t.cancelTask}</button>
       </div>
-      {#if action}
+      {#if action && action !== 'static_review'}
         <div class="review-box">
           {#if action === 'revise'}<textarea bind:value={note} rows="3" maxlength="10000" placeholder={t.supplement} aria-label={t.supplement}></textarea>
           {:else if action === 'cancel'}<p>{t.cancelHint} · {affected}</p>
@@ -201,7 +258,7 @@
           {:else}<p>{t.retry} · {snapshot.task}</p>{/if}
           <div class="toolbar">
             <button disabled={busy} onclick={() => action = ''}>{t.cancel}</button>
-            <button class="primary" disabled={busy || action === 'revise' && !note.trim()} onclick={write}>{t.confirmAction}</button>
+            <button class="primary" disabled={busy || loading || action === 'deliver' && !grant || action === 'revise' && !note.trim()} onclick={write}>{t.confirmAction}</button>
           </div>
         </div>
       {/if}

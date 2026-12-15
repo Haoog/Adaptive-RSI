@@ -16,7 +16,7 @@ from pathlib import Path
 from socketserver import TCPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import __version__, model_center
+from . import __version__, model_center, candidate_artifacts
 from .build import BUILD_ID
 from .dashboard import records
 from .store import StoreBusy, decode_object, decode_evidence
@@ -39,8 +39,6 @@ from .server_validation import (SAFE_ERROR_CODES, SAFE_VALIDATION_MESSAGES, Requ
 
 
 STREAM_HEARTBEAT = 15
-PATCH_PREVIEW_TOO_LARGE = ("Candidate patch exceeds the 2 MiB UI size limit; "
-                           "download it from the run directory instead")
 
 # Every literal /api route dispatched by Handler._do_GET and Handler._do_POST.
 # The OpenAPI document is generated from this catalog; tests.test_server_hardening
@@ -582,6 +580,9 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def api_error(self, exc):
+        if isinstance(exc, candidate_artifacts.CandidateError):
+            self.respond({"error": str(exc), "error_code": exc.code}, exc.status)
+            return
         if isinstance(exc, RequestError):
             payload = {"error": str(exc)}
             code = getattr(exc, "code", None)
@@ -1465,76 +1466,54 @@ class Handler(BaseHTTPRequestHandler):
                 }
                 self.respond(snapshot)
             elif parsed.path == "/api/run":
-                run = store.one("SELECT * FROM runs WHERE id=?", (params.get("id", [""])[0],))
-                if not run:
-                    raise RequestError("Run not found")
-                from .delivery_approval import details as delivery_details
-                from .observation import delivery_window
-                from .review import risk_review_evidence_requests
-                project_exists = store.one('SELECT 1 FROM projects WHERE id=?', (run['project'],))
-                config = runtime.config(run['project'] if project_exists else None)
-                from .graph_engine import summary as graph_summary
-                run.update(graph_summary(store, run["id"]))
-                run["delivery_record"] = delivery_details(store, run, config)
-                run["result"] = decode_evidence(run["result"])
-                run["delivery_observation"] = delivery_window(run["result"], config, time.time(),
-                    store.setting("feedback-polled:" + run["id"]) if run["result"].get("merged_sha") else None)
-                run["risk_review_evidence_requests"] = risk_review_evidence_requests(run["result"].get("risk_review"))
-                run["config"] = decode_object(run["config"])
-                if params.get("tools") == ["1"]:
-                    run.update(store.tool_history(run["id"]), observed_at=time.time())
-                run["stages"] = store.query("SELECT stage,created,data FROM stages WHERE run=? ORDER BY created", (run["id"],))
-                phase_fields = "phase,started,ended,duration" if params.get("tools") == ["1"] else "phase,started,ended"
-                run["phases"] = store.query("SELECT " + phase_fields + " FROM phase_times WHERE run=? ORDER BY id", (run["id"],))
-                from .task_feedback import summary as task_evidence_summary
-                run["evidence_summary"] = task_evidence_summary(store, run["id"])
-                if params.get("desktop") == ["1"]:
-                    from .desktop_workflows import run_evidence, stage_summary
-                    run.update(run_evidence(store, run, config))
-                    for stage in run["stages"]:
-                        stage_summary(stage)
-                else:
-                    for stage in run["stages"]:
-                        stage["decision"] = decode_object(stage.pop("data")).get("decision")
+                with store.snapshot():
+                    candidate = candidate_artifacts.snapshot(runtime, params.get("id", [""])[0])
+                    run = dict(candidate.run)
+                    from .observation import delivery_window
+                    from .review import risk_review_evidence_requests
+                    from .graph_engine import summary as graph_summary
+                    project_exists = store.one('SELECT 1 FROM projects WHERE id=?', (run['project'],))
+                    config = runtime.config(run['project'] if project_exists else None)
+                    run.update(graph_summary(store, run["id"]))
+                    run["delivery_record"] = candidate.delivery_record
+                    run["candidate_review"] = candidate.review()
+                    run["result"] = candidate.project_result()
+                    run["delivery_observation"] = delivery_window(run["result"], config, time.time(),
+                        store.setting("feedback-polled:" + run["id"]) if run["result"].get("merged_sha") else None)
+                    run["risk_review_evidence_requests"] = risk_review_evidence_requests(run["result"].get("risk_review"))
+                    run["config"] = decode_object(run["config"])
+                    if params.get("tools") == ["1"]:
+                        run.update(store.tool_history(run["id"]), observed_at=time.time())
+                    run["stages"] = store.query("SELECT stage,created,data FROM stages WHERE run=? ORDER BY created", (run["id"],))
+                    phase_fields = "phase,started,ended,duration" if params.get("tools") == ["1"] else "phase,started,ended"
+                    run["phases"] = store.query("SELECT " + phase_fields + " FROM phase_times WHERE run=? ORDER BY id", (run["id"],))
+                    from .task_feedback import summary as task_evidence_summary
+                    run["evidence_summary"] = task_evidence_summary(store, run["id"], result=run["result"])
+                    if params.get("desktop") == ["1"]:
+                        from .desktop_workflows import run_evidence, stage_summary
+                        run.update(run_evidence(store, run, config, candidate.task))
+                        for stage in run["stages"]:
+                            stage_summary(stage)
+                    else:
+                        for stage in run["stages"]:
+                            stage["decision"] = decode_object(stage.pop("data")).get("decision")
                 self.respond(run)
-            elif parsed.path == "/api/patch":
-                from .storage_tools import read_patch_preview, run_artifact_path
-                run = store.one("SELECT id,path FROM runs WHERE id=?", (params.get("id", [""])[0],))
-                if not run:
-                    raise RequestError("Run has no artifacts")
-                try:
-                    raw = Path(run["path"] or store.root / "runs" / run["id"]) / "candidate.patch"
-                    if raw.is_symlink():
-                        raise ValueError("Missing patch")
-                    path = run_artifact_path(store, run, "candidate.patch")
-                    if not path.is_file() or path.is_symlink():
-                        raise ValueError("Missing patch")
-                    if "offset" in params:
-                        from .storage_tools import patch_chunk
-                        self.respond(patch_chunk(path, params["offset"][0]))
-                        return
-                    payload = read_patch_preview(path)
-                except (ValueError, OSError, RuntimeError):
-                    raise RequestError("Run has no artifacts in this state directory") from None
-                if payload is None:
-                    raise RequestError(PATCH_PREVIEW_TOO_LARGE, code="patch_too_large")
-                self.respond(payload, content_type="text/plain; charset=utf-8")
-            elif parsed.path == "/api/diff-files":
-                from .storage_tools import read_patch_preview, run_artifact_path
-                run = store.one("SELECT id,path FROM runs WHERE id=?", (params.get("id", [""])[0],))
-                if not run:
-                    raise RequestError("Run not found")
-                raw = Path(run["path"] or store.root / "runs" / run["id"]) / "candidate.patch"
-                if raw.is_symlink():
-                    raise RequestError("Run has no artifacts in this state directory")
-                path = run_artifact_path(store, run, "candidate.patch")
-                if not path.is_file() or path.is_symlink():
-                    raise RequestError("Run has no artifacts in this state directory")
-                files, current, hunk = [], None, False
+            elif parsed.path in ("/api/patch", "/api/diff-files"):
+                from .storage_tools import patch_chunk
                 from .gitops import diff_path
-                payload = read_patch_preview(path)
-                if payload is None:
-                    raise RequestError(PATCH_PREVIEW_TOO_LARGE, code="patch_too_large")
+                chunks = parsed.path == "/api/patch" and "offset" in params
+                revisions = params.get("revision", [None])
+                if len(revisions) != 1:
+                    raise candidate_artifacts.CandidateError("candidate_revision_conflict")
+                candidate, payload = candidate_artifacts.read_patch(
+                    runtime, params.get("id", [""])[0], revisions[0], download=chunks)
+                if chunks:
+                    self.respond(patch_chunk(payload, params["offset"][0], candidate.revision))
+                    return
+                if parsed.path == "/api/patch":
+                    self.respond(payload, content_type="text/plain; charset=utf-8")
+                    return
+                files, current, hunk = [], None, False
                 for number, line in enumerate(payload.decode("utf-8", errors="replace").splitlines(), 1):
                     if line.startswith("diff --git "):
                         current = {"path": None, "line": number, "additions": 0, "deletions": 0}
@@ -1809,6 +1788,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(result)
                 return
             path = urlparse(self.path).path
+            if path == "/api/deliver":
+                # Verify external evidence before taking the dispatch and SQLite write locks.
+                task = runtime.deliver(body["run"], reason=body.get("reason"), revision=body.get("revision"), console=True)
+                self.respond({"id": task})
+                return
             if path == "/api/session/rotate":
                 # 先等会话锁再拿 dispatch_lock。轮换响应需持有会话锁直至新 cookie
                 # 发出；若反向等待，会让第二个轮换请求在 dispatch_lock 内排队，
@@ -1900,14 +1884,16 @@ class Handler(BaseHTTPRequestHandler):
                     runtime.pause(body["project"], body["paused"])
                     result = {"saved": True}
                 elif path == "/api/retry":
-                    review = {"candidate_review": body["candidate_review"]} if "candidate_review" in body else {}
+                    review = {}
+                    if "candidate_review" in body:
+                        revisions = parse_qs(parsed.query, keep_blank_values=True).get("revision", [None])
+                        if len(revisions) != 1 or not body["candidate_review"]:
+                            raise candidate_artifacts.CandidateError("candidate_revision_conflict")
+                        review = {"candidate_review": body["candidate_review"], "review_revision": revisions[0]}
                     runtime.retry(body["task"], body.get("reason"), force=body.get("force", False), **review)
                     result = {"saved": True}
                 elif path == "/api/cancel":
                     result = runtime.cancel_task(body["task"], body.get("cascade", False), body.get("revision"), body.get("reason"))
-                elif path == "/api/deliver":
-                    result = {"id": runtime.deliver(body["run"], reason=body.get("reason"),
-                                                    revision=body.get("revision"), console=True)}
                 elif path == "/api/rollback":
                     runtime.rollback_strategy(body["candidate"])
                     result = {"saved": True}

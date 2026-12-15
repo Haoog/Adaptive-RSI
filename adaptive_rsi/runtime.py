@@ -801,11 +801,14 @@ class Runtime(Maintenance):
         self.wake.set()
         return task
 
-    def retry(self, task, reason=None, force=False, *, candidate_review=None):
+    def retry(self, task, reason=None, force=False, *, candidate_review=None, review_revision=None):
         from .task_lifecycle import intervention_reason
         intervention_reason(reason)
         if type(force) is not bool:
             raise ValueError("force must be a boolean")
+        if candidate_review is not None:
+            from .candidate_artifacts import CandidateError, read_patch
+            reviewed, _ = read_patch(self, candidate_review, review_revision, reviewing=True)
         with self.dispatch_lock, self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM tasks WHERE id=?", (task,)).fetchone()
@@ -817,8 +820,8 @@ class Runtime(Maintenance):
                 raise ValueError("Wait for the active run to finish stopping before retrying or supplementing this task")
             if candidate_review is not None:
                 from .maintenance_evidence import full_sha
-                from .storage_tools import read_patch_preview, run_artifact_path
-                latest = db.execute("SELECT id,path,state,result FROM runs WHERE task=? "
+                from .delivery_approval import records_for
+                latest = db.execute("SELECT * FROM runs WHERE task=? "
                                     "ORDER BY started DESC,rowid DESC LIMIT 1", (task,)).fetchone()
                 outcome = decode_object(latest["result"]) if latest else {}
                 risk = outcome.get("candidate_static_review") or {}
@@ -826,16 +829,9 @@ class Runtime(Maintenance):
                         row["state"] != "blocked" or not reason or not reason.strip() or
                         not isinstance(risk, dict) or not full_sha(risk.get("approval"))):
                     raise ValueError("Review the latest blocked candidate and enter a review reason")
-                try:
-                    path = run_artifact_path(self.store, latest, "candidate.patch")
-                    if path != self.store.root / "runs" / latest["id"] / "candidate.patch":
-                        raise ValueError("Unexpected candidate path")
-                    payload = read_patch_preview(path)
-                    patch = payload.decode("utf-8").removesuffix("\n") if payload is not None else None
-                except (ValueError, OSError, RuntimeError):
-                    raise ValueError("The candidate patch is unavailable") from None
-                if patch is None or fingerprint(patch) != risk.get("patch_hash"):
-                    raise ValueError("The reviewed patch changed or exceeds the preview limit")
+                if (reviewed.run != dict(latest) or reviewed.task != dict(row) or
+                        reviewed.records != records_for(db.execute, latest["id"])):
+                    raise CandidateError("candidate_revision_conflict")
                 db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",
                            ("candidate-risk-approved:" + task, encode({"token": risk["approval"], "state": str(self.store.root)})))
             if force and row["source"] != "system_evolve":
@@ -1032,9 +1028,16 @@ class Runtime(Maintenance):
         return cancel(self, task, cascade, expected, reason)
 
     def deliver(self, run_id, automatic=False, reason=None, revision=None, console=False):
+        verified = None
+        if console or revision is not None:
+            # Do not let callers substitute metadata for a successful content verification.
+            from .candidate_artifacts import read_patch
+            verified, _ = read_patch(self, run_id, revision, approving=True)
         with self.dispatch_lock:
+            if console:
+                self.updates.require_ready()
             try:
-                return self._deliver(run_id, automatic, reason, revision, console)
+                return self._deliver(run_id, automatic, reason, revision, console, verified)
             except IssueSyncCorruptPending as exc:
                 # _deliver 的拒绝随事务一起回滚；损坏进度事件必须在回滚之后用
                 # 独立连接补写，否则阻断没有持久诊断。阻断语义不变：原异常照抛，
@@ -1046,8 +1049,8 @@ class Runtime(Maintenance):
                         "Failed to record corrupt issue sync progress for %s", exc.project)
                 raise
 
-    def _deliver(self, run_id, automatic=False, reason=None, revision=None, console=False):
-        from .delivery_approval import APPROVAL_PREFIX, approval_version, setting
+    def _deliver(self, run_id, automatic=False, reason=None, revision=None, console=False, verified=None):
+        from .delivery_approval import APPROVAL_PREFIX, approval_version, can_approve, records_for, setting
         from .task_lifecycle import intervention_reason
         intervention_reason(reason)
         now = time.time()
@@ -1089,8 +1092,17 @@ class Runtime(Maintenance):
             bound = approval_version(original, source, generation, target, self.config(original['project']))
             if bound:
                 evidence[0]["version_bound"] = True
-            if revision is not None and (not bound or revision != fingerprint(bound)):
-                raise ValueError("Candidate version changed; reopen the task before approving")
+            from .candidate_artifacts import CandidateError
+            if db.execute("SELECT 1 FROM settings WHERE key IN (?,?,?)",
+                          tuple(prefix + run_id for prefix in
+                                ("delivery:", "delivery-push:", "delivery-generation-pr:"))).fetchone():
+                raise CandidateError("candidate_revision_conflict")
+            if console or revision is not None:
+                records = records_for(db.execute, run_id)
+                if (not verified or verified.run_id != run_id or verified.revision != revision
+                        or not can_approve(bound, records, prior, original) or revision != fingerprint(bound)
+                        or records != verified.records or result.get("pr")):
+                    raise CandidateError("candidate_revision_conflict")
             if prior and (prior["state"] in ("planning", "executing", "evaluating") or
                           (automatic and (prior["state"] == "queued" or generation))):
                 return prior["id"]

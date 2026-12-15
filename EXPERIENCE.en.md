@@ -102,7 +102,9 @@ Confirm a rule by recording the practice, reason, actual changed paths, and test
 
 **Inspection observations** in task details shows the latest 50 observations, including the run, time, revision, path, source quote, and waiting or reopening reason. Matching uses the title, problem description, acceptance criteria, and code anchor. Distinct descriptions keep separate tasks.
 
-A candidate touching a sensitive path is blocked before host-run candidate checks. Open the latest blocked run, read the diff, enter a review reason, and select **Confirm review and verify again**. An ordinary retry faces the same gate. Approval is tied to the current state directory, exact patch, baseline, and task inputs. Existing validation and delivery gates still apply. Patches over 2 MiB and sensitive experiment candidates remain blocked.
+A candidate touching a sensitive path is blocked before host-run candidate checks. Open the latest blocked run, read the diff, enter a review reason, and select **Confirm review and verify again**. An ordinary retry faces the same gate. Approval is tied to the current state directory, exact patch, baseline, and task inputs. Existing validation and delivery gates still apply. Patches over 2 MiB and sensitive experiment candidates remain blocked. This review grants no PR publication rights.
+
+Read `candidate_review.revision` from `GET /api/run?id=R`. Use the same `id` and `revision` for `/api/patch`, `/api/diff-files`, and every download chunk with an `offset`. Replay diffs compare the new base to the sealed commit. On 409 or 428, reload the run and review the version and evidence. A 404 indicates an unavailable artifact. A 413 indicates that the preview limit was exceeded. Submit the reviewed revision with `run` to `/api/deliver` when approving publication.
 
 ## Backups and retention
 

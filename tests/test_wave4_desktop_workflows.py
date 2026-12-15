@@ -6,6 +6,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from adaptive_rsi.config import fingerprint
 from adaptive_rsi.store import encode
 from tests import test_discovery_and_sse as http
 from tests.test_runtime import fixture
@@ -133,18 +134,28 @@ class DesktopWorkflows(unittest.TestCase):
         task = self.candidate()
         path = self.store.root / "runs" / "sample" / "candidate.patch"
         path.parent.mkdir(parents=True)
-        self.assertIn("no artifacts", json.load(self.request("/api/diff-files?id=sample"))["error"])
-        path.write_bytes(b"x" * 2100000)
-        self.assertEqual(json.load(self.request("/api/patch?id=sample"))["error_code"], "patch_too_large")
-        chunk = self.read("patch?id=sample&offset=2097152")
-        self.assertEqual(base64.b64decode(chunk["data"]), b"x" * (2100000 - 2097152))
-        path.write_text("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n--- literal\n+++ literal\n")
-        self.assertEqual(self.read("diff-files?id=sample"), [{"path": "a", "line": 1, "additions": 1, "deletions": 1}])
+        def seal(patch):
+            path.write_text(patch + "\n")
+            self.store.execute("UPDATE runs SET result=? WHERE id='sample'", (encode({
+                "patch_hash": fingerprint(patch), "evaluation": {"decision": "pass", "checks": {"candidate": [{"passed": True}]}},
+                "review": {"decision": "pass"}}),))
+            return "&revision=" + self.read("run?id=sample")["candidate_review"]["revision"]
+
+        version = seal("x" * 2099999)
+        path.unlink()
+        self.assertIn("no artifacts", json.load(self.request("/api/diff-files?id=sample" + version))["error"])
+        path.write_bytes(b"x" * 2099999 + b"\n")
+        self.assertEqual(json.load(self.request("/api/patch?id=sample" + version))["error_code"], "patch_too_large")
+        chunk = self.read("patch?id=sample&offset=2097152" + version)
+        self.assertEqual(base64.b64decode(chunk["data"]), b"x" * (2099999 - 2097152) + b"\n")
+        version = seal("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n--- literal\n+++ literal")
+        self.assertEqual(self.read("diff-files?id=sample" + version),
+                         [{"path": "a", "line": 1, "additions": 1, "deletions": 1}])
         run = self.read("run?id=sample&desktop=1&tools=1")
         self.assertEqual(run["learning_trace"], {"events": {}, "drafts": [], "discovered": 0})
         revision = run["delivery_record"]["revision"]
         self.store.execute("UPDATE tasks SET body='changed' WHERE id=?", (task,))
-        self.assertEqual(self.request("/api/deliver", {"run": "sample", "revision": revision}).status, 400)
+        self.assertEqual(self.request("/api/deliver", {"run": "sample", "revision": revision}).status, 409)
         self.assertFalse(self.store.one("SELECT 1 FROM tasks WHERE source='system_publish'"))
         fresh = self.read("run?id=sample&desktop=1")["delivery_record"]["revision"]
         self.assertNotEqual(fresh, revision)

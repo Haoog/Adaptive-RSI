@@ -61,6 +61,10 @@ const configReasonLabels={
  "config_invalid": "设置格式或字段无效，请检查配置后重试。"
 };
 const apiErrors={
+ "candidate_revision_conflict":"候选版本已变化，请重新加载并审阅补丁。",
+ "candidate_revision_required":"候选版本已变化，请重新加载并审阅补丁。",
+ "candidate_evidence_mismatch":"补丁与封存证据不符，请重新加载并核对候选。",
+ "candidate_artifact_missing":"候选补丁不可用。",
   "No pending candidate for this project": "没有匹配的待确认草稿，请刷新后核对。",
   "Invalid draft edits": "请检查规则、依据和验收缺口的内容及长度。",
   "Knowledge exceeds the prompt budget": "知识过长，请缩短规则或依据。",
@@ -760,13 +764,24 @@ function valueReport(value,reason,scope){
  if(value.evidence?.length){const details=el('details'),list=el('ul');details.append(el('summary',t('判断证据')));for(const item of value.evidence)list.append(el('li',item));details.append(list);report.append(details);}}
  if(scope?.length)report.append(el('p',t('计划范围')+' · '+scope.join(', '),'muted'));return report;
 }
+function candidateIdentity(data){
+ return JSON.stringify([data.id,data.candidate_review?.revision,data.candidate_review?.can_review,
+  data.delivery_record?.state,data.delivery_record?.can_approve,data.result?.human_takeover]);
+}
 async function confirmCandidateApproval(data){
+ const candidate=data.candidate_review,delivery=data.delivery_record;
+ if(!candidate?.revision||!candidate.patch_hash||candidate.kind==='static_review'||data.result?.human_takeover||
+    data.state!=='awaiting_approval'||!delivery?.can_approve||delivery.revision!==candidate.revision||
+    delivery.candidate?.patch!==candidate.patch_hash||
+    !(delivery.state==='awaiting_approval'||(delivery.state==='invalidated'&&candidate.kind==='replay'&&
+      candidate.generation&&candidate.generation===delivery.candidate.generation)))return null;
+ const {patch}=await window.RSIExperience.loadDiff(data.id,candidate);
  const content=el('div'),reason=el('textarea'),label=el('label',t('干预原因（可选，保留原文）'));
  reason.maxLength=2000;reason.rows=2;label.append(reason);
  const summary=window.RSIProduct?.approval(data);if(summary)content.append(summary);
- const record=deliveryRecord(data.delivery_record);if(record)content.append(record);
- content.append(label);
- return await uiConfirm(t('这会把待验证改动分支推送到关联 GitHub 仓库，并创建 PR。确认批准？'),content)?{reason:reason.value,revision:data.delivery_record?.revision}:null;
+ const record=deliveryRecord(delivery);if(record)content.append(record);
+ content.append(el('pre',patch),label);
+ return await uiConfirm(t('这会把待验证改动分支推送到关联 GitHub 仓库，并创建 PR。确认批准？'),content)?{reason:reason.value,revision:candidate.revision}:null;
 }
 let navigationHomeProject=typeof history!=='undefined'&&typeof history.state?.rsi_home_project==='string'?history.state.rsi_home_project:null;
 function rememberNavigationHome(){
@@ -909,7 +924,7 @@ function renderTasks(){
   const proof=[];if(latest?.evaluation_decision)proof.push(t('运行检查')+' '+t(statusNames[latest.evaluation_decision]||latest.evaluation_decision));if(latest?.review_decision)proof.push(t('代码评审')+' '+t(statusNames[latest.review_decision]||latest.review_decision));
   for(const [kind,label]of [['release','发布'],['deploy','部署']]){const operation=latest?.automation?.[kind];if(operation)proof.push(t(label)+' '+t(releaseStates[operation.state]||operation.state));}if(proof.length)title.append(el('p',proof.join(' · '),'task-meta'));
 
-  if(['waiting_budget','blocked','failed','interrupted','cancelled','insufficient_evidence','deferred','rejected','expired','obsolete'].includes(task.state))actions.append(listTaskRetryButton(task,'重试',{task:task.id,force:task.source==='system_evolve'}));
+  if(latest?.failure?.code!=='candidate_static_review'&&['waiting_budget','blocked','failed','interrupted','cancelled','insufficient_evidence','deferred','rejected','expired','obsolete'].includes(task.state))actions.append(listTaskRetryButton(task,'重试',{task:task.id,force:task.source==='system_evolve'}));
   // 仅自动退避（有未来 available）的排队任务可提前重试；普通排队任务没有可用操作。
   else if(task.state==='queued'&&task.wait_reason!=='working_hours'&&task.available>Date.now()/1000)actions.append(listTaskRetryButton(task,'立即重试',{task:task.id}));
   actions.append(action(t('查看详情'),()=>showTask(task),'text-button'));
@@ -983,33 +998,47 @@ function deliveryRecord(record){
  return panel;
 }
 function taskOutcome(data){
- const result=data.result,outcome=el('section',undefined,'task-outcome');outcome.append(el('h3',t('这次的结果')));
+ const result=data.result,outcome=el('section',undefined,'task-outcome');outcome.dataset.review=candidateIdentity(data);outcome.append(el('h3',t('这次的结果')));
  outcome.append(el('h4',t('改了什么')),el('p',result.summary||result.reason||t('还没有完成结果。')));
  if(result.value){const reason=el('details',undefined,'outcome-value');reason.open=true;reason.append(el('summary',t('为什么值得做')),valueReport(result.value,result.plan_reason,result.scope));outcome.append(reason);}
  if(result.failure){outcome.append(el('p',failureCopy(result.failure),'form-error'));if(window.RSIProduct)outcome.append(window.RSIProduct.raw({failure:result.failure,reason:result.reason},'查看原始诊断'));}
  if(result.files?.length)outcome.append(el('p',t('修改文件')+' · '+result.files.join(', '),'muted'));
  if(result.candidate_static_review&&data.state==='blocked'){
-  const risk=result.candidate_static_review, panel=el('section',undefined,'detail-section');
-  const reason=el('input'), label=el('label',t('人工复核说明'));reason.maxLength=1000;label.append(reason);
+  const risk=result.candidate_static_review,review=data.candidate_review,panel=el('section',undefined,'detail-section sensitive-review');
+  const reason=el('input'),label=el('label',t('人工复核说明'));reason.maxLength=2000;label.append(reason);
   const error=el('p','','form-error');error.setAttribute('role','status');
+  let verified=false,busy=false;
+  const refreshButton=()=>{approve.disabled=busy||!verified||!reason.value.trim();};
   const approve=action(t('确认已复核并重新验证'),async()=>{
-   if(!reason.value.trim()){error.textContent=t('请填写人工复核说明。');return;}
-   approve.disabled=true;
-   try{await api('retry',{task:data.task,candidate_review:data.id,reason:reason.value.trim()});await refresh();}
-   catch(failure){error.textContent=failure.message;}
-   finally{approve.disabled=false;}
+   if(busy||!verified||!reason.value.trim()||!panel.isConnected)return;
+   busy=true;refreshButton();
+   try{
+    await api('retry?revision='+encodeURIComponent(review.revision),{task:data.task,candidate_review:data.id,reason:reason.value.trim()});
+    await refresh();
+   }catch(failure){error.textContent=failure.message;}
+   finally{verified=false;busy=false;refreshButton();}
+  },'text-button');
+  reason.addEventListener('input',refreshButton);refreshButton();
+  const read=action(t('阅读代码差异'),async()=>{
+   if(busy)return;
+   busy=true;verified=false;refreshButton();error.textContent='';
+   try{
+    await window.RSIExperience.showDiff(data.id,review);
+    verified=review?.kind==='static_review'&&review.can_review&&!!risk.patch_hash&&review.patch_hash===risk.patch_hash;
+   }catch(failure){error.textContent=failure.message;}
+   finally{busy=false;refreshButton();}
   },'text-button');
   panel.append(el('h4',t('等待候选补丁人工复核')),el('p',t('敏感路径发生改动。复核这份补丁后才能执行候选检查。')),
-   el('pre',risk.paths.join('\n')),el('code',risk.patch_hash),
-   action(t('阅读代码差异'),()=>window.RSIExperience.showDiff(data.id),'text-button'),label,approve,error);
+   el('p',t('本次复核仅允许执行检查。创建或更新 PR 需要另行批准。')),
+   el('pre',Array.isArray(review?.paths)?review.paths.join('\n'):''),el('code',risk.patch_hash),read,label,approve,error);
   outcome.append(panel);
  }
- for(const [key,title]of [['evaluation','运行检查'],['review','代码评审']]){const row=el('p');row.append(el('strong',t(title)+' · '),result[key]?badge(result[key].decision):document.createTextNode(t('尚未完成')));outcome.append(row);}
+ for(const [key,title]of [['evaluation','运行检查'],data.candidate_review?.kind==='replay'?['original_review','原始候选代码评审']:['review','代码评审']]){const row=el('p');row.append(el('strong',t(title)+' · '),result[key]?badge(result[key].decision):document.createTextNode(t('尚未完成')));outcome.append(row);}
  const next=result.delivery_status?t(deliveryNames[result.delivery_status]||result.delivery_status):t(statusNames[data.state]||data.state);
  outcome.append(el('p',t('交付状态')+' · '+next));
  for(const panel of [ciAttention(data),deliveryRecord(data.delivery_record),observationPanel(data.delivery_observation)])if(panel)outcome.append(panel);
  const guidance={awaiting_approval:'修改保存在本机；确认后可推送并创建 PR。',pr_open:'可以打开 GitHub 查看合并进度。',merged:'修改已合并；合并后的运行情况会继续复查。',failed:'查看检查结果，解决问题后可以重试。',blocked:'按错误提示调整设置后重试。',insufficient_evidence:'需要补充能证明问题已解决的检查。'}[data.state];
- if(guidance)outcome.append(el('p',t(guidance),'muted'));
+ if(guidance&&!result.candidate_static_review)outcome.append(el('p',t(guidance),'muted'));
  if(result.failure&&result.failure.code!=='candidate_static_review'){const target=['credentials','provider'].includes(result.failure.code)?'models':'settings';outcome.append(el('p',t(failureNext[result.failure.code]||failureNext.execution),'muted'));outcome.append(action(t(target==='models'?'修复模型连接':'检查项目设置'),()=>{closeTaskDetail();showView(target);},'text-button'));}
  if(window.RSIProduct){outcome.append(window.RSIProduct.checkList(result.evaluation?.checks));if(data.state==='awaiting_approval')outcome.append(window.RSIProduct.approval(data));}
  const evidence=data.evidence_summary;
@@ -1110,8 +1139,30 @@ async function showTask(task,restoreView,queueDraft){if(queueDraft===undefined&&
   if(data.result.delivery_status)section.append(el('p',t('交付状态')+' · '+t(deliveryNames[data.result.delivery_status]||data.result.delivery_status)));
   if(data.result.feedback){section.append(el('h3',t('合并后收益反馈')),badge(data.result.feedback.state),el('p',stamp(data.result.feedback.checked_at)+' · '+data.result.feedback.head));}
   const delivery=el('div',undefined,'task-actions');
-  if(data.result.files){delivery.append(action(t('阅读代码差异'),()=>window.RSIExperience?.showDiff(run.id),'text-button'));if(!window.RSIDesktop){const link=el('a',t('查看具体代码修改 ↗'));link.href='/api/patch?id='+run.id;link.target='_blank';link.rel='noreferrer';delivery.append(link);}}
-  let delivering=false;if(run.state==='awaiting_approval')delivery.append(action(t('批准推送并创建 PR'),async(evt)=>{if(delivering)return;const approval=await confirmCandidateApproval(data);if(!approval)return;delivering=true;if(evt?.target)evt.target.disabled=true;try{await api('deliver',{run:run.id,...approval});toast(currentProject()?.paused?t('交付任务已加入；启用项目后执行'):t('交付任务已加入'));closeTaskDetail();await refresh();}finally{delivering=false;if(evt?.target)evt.target.disabled=false;}}));
+  const candidate=data.candidate_review;
+  if(candidate?.revision&&candidate.kind!=='static_review'&&(data.result.files||candidate.patch_hash)){
+   delivery.append(action(t('阅读代码差异'),()=>window.RSIExperience.showDiff(run.id,candidate),'text-button'));
+   if(!window.RSIDesktop){
+    const link=el('a',t('查看具体代码修改 ↗'));
+    link.href='/api/patch?id='+encodeURIComponent(run.id)+'&revision='+encodeURIComponent(candidate.revision);
+    link.target='_blank';link.rel='noreferrer';delivery.append(link);
+   }
+  }
+  if(data.state==='awaiting_approval'&&data.delivery_record?.can_approve&&candidate?.revision){
+   const button=action(t('批准推送并创建 PR'),async()=>{
+    if(button.disabled||!stillCurrent())return;
+    button.disabled=true;
+    try{
+     const approval=await confirmCandidateApproval(data);
+     if(!approval||!stillCurrent()||!button.isConnected)return;
+     await api('deliver',{run:run.id,...approval});
+     toast(currentProject()?.paused?t('交付任务已加入；启用项目后执行'):t('交付任务已加入'));
+     if(stillCurrent())closeTaskDetail();
+     await refresh();
+    }finally{button.disabled=false;}
+   });
+   delivery.append(button);
+  }
   if(data.result.pr){run.pr=data.result.pr;const link=el('a',t('打开 GitHub PR ↗'));if(/^https:\/\/github\.com\//.test(run.pr)){link.href=run.pr;link.target='_blank';link.rel='noreferrer';delivery.append(link);}}
   if(['pr_open','merged'].includes(run.state))delivery.append(action(t('撤销这次修改（先检查再提交）'),async()=>{await api('revert-code',{run:run.id});toast(t('恢复旧版本任务已加入；通过检查后才可交付'));closeTaskDetail();await refresh();}));
   if(index===0)body.insertBefore(delivery,evidence);else section.append(delivery);

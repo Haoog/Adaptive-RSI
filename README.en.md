@@ -68,7 +68,7 @@ Download the desktop installer for your platform from the [latest official GitHu
 
 The [Adaptive RSI desktop](DESKTOP.en.md#adaptive-rsi-desktop) offers read-only model discovery, independent routing for five roles, paused Git project registration and a live execution tape. Start with a preset, then choose the model, effort and fallback for each role. Build it from source and open `/desktop/` on the same authenticated service.
 
-Check the repository, model routes and acceptance commands in the queue. **Run this task once** lets a paused project process a new goal while keeping other tasks and inspections paused. **Review changes** compares baseline, candidate and review evidence. PR approval binds to the displayed revision. Auto-merge permission and remote merge confirmation are shown separately.
+Check the repository, model routes and acceptance commands in the queue. **Run this task once** lets a paused project process a new goal while keeping other tasks and inspections paused. **Review changes** compares baseline, candidate and review evidence. When the base advances, review the replayed patch and its checks before approving PR creation or update. Sensitive-path review authorizes candidate checks only. Auto-merge permission and remote merge confirmation are shown separately.
 
 ### Run your first candidate
 

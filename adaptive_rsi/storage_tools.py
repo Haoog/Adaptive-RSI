@@ -21,8 +21,8 @@ from .store import Store, uid
 
 
 @contextmanager
-def _regular_reader(path):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+def _regular_reader(path, *, dir_fd=None):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     with os.fdopen(fd, "rb") as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise ValueError("Archive source must be a regular file")
@@ -694,24 +694,21 @@ def unavailable_feedback(previous):
 PATCH_PREVIEW_LIMIT = 2 * 1024 * 1024
 
 
-def patch_chunk(path, offset):
-    """Explicit downloads use bounded binary chunks, separate from text previews."""
+def patch_chunk(payload, offset, revision):
+    """Slice the verified bytes. Never reopen a mutable path after verification."""
     import base64
-    if not offset.isdecimal() or len(offset) > 12:
+    if not offset.isdecimal() or len(offset) > 12 or int(offset) > len(payload):
         raise ValueError("Invalid patch offset")
-    with _regular_reader(path) as stream:
-        info = os.fstat(stream.fileno())
-        stream.seek(int(offset))
-        chunk = stream.read(512 * 1024)
-        return {"size": info.st_size, "version": str(info.st_mtime_ns),
-                "data": base64.b64encode(chunk).decode("ascii")}
+    start = int(offset)
+    return {"size": len(payload), "version": revision + ":" + hashlib.sha256(payload).hexdigest(),
+            "data": base64.b64encode(payload[start:start + 512 * 1024]).decode("ascii")}
 
 
-def read_patch_preview(path):
-    """Read a patch for the console; return None when it exceeds the preview limit."""
-    with _regular_reader(path) as stream:
-        payload = stream.read(PATCH_PREVIEW_LIMIT + 1)
-    return payload if len(payload) <= PATCH_PREVIEW_LIMIT else None
+def read_patch_preview(path, *, dir_fd=None, limit=PATCH_PREVIEW_LIMIT):
+    """Read at most one byte beyond the limit through a no-follow descriptor."""
+    with _regular_reader(path, dir_fd=dir_fd) as stream:
+        payload = stream.read(limit + 1)
+    return payload if len(payload) <= limit else None
 
 
 def run_artifact_path(store, run, name=""):

@@ -63,9 +63,13 @@ export function coalesce(refresh: (level:number) => void, delay = 400) {
 }
 
 export type DiffFile = {path:string, line:number, additions:number, deletions:number}
-export function diffFailure(error:unknown):'oversized'|'missingArtifact'|'networkError' {
+export function diffFailure(error:unknown):'oversized'|'missingArtifact'|'networkError'|'reviewAgain'|'evidenceMismatch' {
   if (error instanceof RequestError && [401,403].includes(error.status)) return 'networkError'
   const message = error instanceof Error ? error.message : String(error)
+  if (message === 'candidate_evidence_mismatch') return 'evidenceMismatch'
+  if (message === 'patch_changed' || (error instanceof RequestError && [409,428].includes(error.status))) return 'reviewAgain'
+  if (error instanceof RequestError && error.status === 404) return 'missingArtifact'
+  if (error instanceof RequestError && error.status === 413) return 'oversized'
   if (/patch_too_large|oversized|exceeds .*size limit/i.test(message)) return 'oversized'
   if (/no artifacts|missing (?:patch|artifact)|artifacts? (?:missing|unavailable)|run not found/i.test(message)) return 'missingArtifact'
   return 'networkError'
@@ -104,12 +108,55 @@ export function parseDiff(patch:string, index: DiffFile[] = []) {
 }
 
 export const runPath = (id:string) => 'run?desktop=1&tools=1&id=' + encodeURIComponent(id)
-export function approval(run:Run) {
-  const revision = run.delivery_record?.revision
-  if (run.state !== 'awaiting_approval' || !revision || run.result.human_takeover ||
-      run.task_status?.state !== 'awaiting_approval' || run.delivery_record?.state === 'approved') return null
-  return {run:run.id,revision}
+export type ReviewState = {
+  snapshotReady:boolean, patchVerified:boolean, loading:boolean, busy:boolean, failure?:string,
+  reviewedRevision:string
 }
+function reviewed(run:Run, state?:ReviewState) {
+  const candidate = run.candidate_review
+  return !!(state?.snapshotReady && state.patchVerified && !state.loading && !state.failure && !state.busy &&
+    !run.result.human_takeover && candidate?.run_id === run.id && candidate.patch_hash &&
+    candidate.revision && state.reviewedRevision === candidate.revision)
+}
+
+export function approval(run:Run, state?:ReviewState) {
+  const record = run.delivery_record, candidate = run.candidate_review
+  if (!reviewed(run,state) || !record?.can_approve || !candidate || run.result.candidate_static_review ||
+      !['original','replay'].includes(candidate.kind) ||
+      run.state !== 'awaiting_approval' || run.task_status?.state !== 'awaiting_approval' ||
+      record.revision !== candidate.revision || record.candidate?.patch !== candidate.patch_hash ||
+      run.result.patch_hash !== candidate.patch_hash || run.result.pr || record.receipt) return null
+  if (candidate.kind === 'replay') {
+    const previous = record.approval?.version?.candidate
+    if (!candidate.generation || record.candidate?.generation !== candidate.generation ||
+        !candidate.commit || record.candidate.commit !== candidate.commit ||
+        record.state !== 'invalidated' || !previous || previous.generation === candidate.generation) return null
+  } else if (record.state !== 'awaiting_approval' || record.approval || record.candidate?.generation) return null
+  return {run:run.id,revision:candidate.revision}
+}
+
+export function sensitiveReview(run:Run, state:ReviewState, reason:string) {
+  const candidate = run.candidate_review
+  if (!reviewed(run,state) || !candidate?.can_review || candidate.kind !== 'static_review' ||
+      !candidate.paths?.length || candidate.patch_hash !== run.result.candidate_static_review?.patch_hash ||
+      run.delivery_record || run.state !== 'blocked' || run.task_status?.state !== 'blocked' ||
+      !reason.trim() || reason.length > 2000) return null
+  return {task:run.task,candidate_review:run.id,reason:reason.trim()}
+}
+
+export function artifactPath(route:'patch'|'diff-files', id:string, revision:string) {
+  if (!revision) throw Error('patch_changed')
+  return route+'?id='+encodeURIComponent(id)+'&revision='+encodeURIComponent(revision)
+}
+
+export async function verifyPatch(patch:string, hash?:string) {
+  if (!hash || !patch.trim()) return false
+  // Match fingerprint() on the exact string the pipeline stored, including embedded CRs.
+  const content = JSON.stringify(patch.endsWith('\n') ? patch.slice(0,-1) : patch)
+  const digest = await crypto.subtle.digest('SHA-256',new TextEncoder().encode(content))
+  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2,'0')).join('') === hash
+}
+
 export function deliveryLayers(run:Run) {
   const record = run.delivery_record, result = run.result
   return {
@@ -119,13 +166,14 @@ export function deliveryLayers(run:Run) {
   }
 }
 
-export async function downloadPatch(id:string) {
+export async function patchParts(id:string, revision:string) {
   type Chunk = {size:number,version:string,data:string}
   const parts: BlobPart[] = []
   let offset = 0, total = 0, version = ''
   do {
-    const chunk = await api<Chunk>('patch?id='+encodeURIComponent(id)+'&offset='+offset)
-    if (offset && (total !== chunk.size || version !== chunk.version)) throw Error('patch_changed')
+    const chunk = await api<Chunk>(artifactPath('patch',id,revision)+'&offset='+offset)
+    if (!Number.isSafeInteger(chunk.size) || !chunk.version?.startsWith(revision + ':') || (offset &&
+        (total !== chunk.size || version !== chunk.version))) throw Error('patch_changed')
     version = chunk.version
     total = chunk.size
     const part = Uint8Array.from(atob(chunk.data), s => s.charCodeAt(0))
@@ -133,6 +181,11 @@ export async function downloadPatch(id:string) {
     parts.push(part)
     offset += part.length
   } while (offset < total)
+  return parts
+}
+
+export async function downloadPatch(id:string, revision:string) {
+  const parts = await patchParts(id,revision)
   const url = URL.createObjectURL(new Blob(parts,{type:'application/octet-stream'}))
   const link = document.createElement('a')
   link.href = url

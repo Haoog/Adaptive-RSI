@@ -14,6 +14,13 @@ const {chromium} = require('playwright');
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(url);
     await waitForPausedProject(page);
+    const reads=[];
+    await page.route('**/api/run?id=*fixture',route=>route.fulfill({json:{candidate_review:{
+      revision:'exact-version',run_id:new URL(route.request().url()).searchParams.get('id')}}}));
+    page.on('request',request=>{
+      const url=new URL(request.url());
+      if(['/api/patch','/api/diff-files'].includes(url.pathname))reads.push(url.searchParams.get('revision'));
+    });
     const patch = 'diff --git a/first.py b/first.py\n--- a/first.py\n+++ b/first.py\n@@ -1 +1 @@\n-old\n+new\ndiff --git a/second.py b/second.py\n--- a/second.py\n+++ b/second.py\n@@ -1 +1 @@\n-other\n+UNIQUE-SECOND-MATCH';
     await page.route('**/api/patch?*', route=>route.fulfill({status:200,contentType:'text/plain',body:patch}));
     await page.route('**/api/diff-files?*', route=>route.fulfill({status:200,contentType:'application/json',body:JSON.stringify([{path:'first.py',line:1,additions:1,deletions:1},{path:'second.py',line:7,additions:1,deletions:1}])}));
@@ -57,6 +64,7 @@ const {chromium} = require('playwright');
     assert.equal(layout.maxHeight,'none');
     assert.ok(layout.firstBottom<=layout.secondTop,JSON.stringify(layout));
 
+    assert.deepEqual(reads,Array(6).fill('exact-version'));
     assert.deepEqual(errors, []);
     console.log('Mobile diff folding, lazy files and wrapped large-text location passed.');
   } catch (error) {

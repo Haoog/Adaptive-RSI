@@ -492,7 +492,7 @@ class ExperienceTest(unittest.TestCase):
             for key in local_keys:
                 self.assertIsNone(restored.store.setting(key))
             with patch.object(Path, "read_bytes", side_effect=AssertionError("private artifact read")):
-                self.assertEqual(self.patch_response(restored.store, imported)[0], 400)
+                self.assertEqual(self.patch_response(restored.store, imported)[0], 404)
             restored.pause(self.project, False)
             from adaptive_rsi.delivery import tick
             receipt = remote["automation:" + run["id"] + ":deploy"]
@@ -600,7 +600,7 @@ class ExperienceTest(unittest.TestCase):
                 self.store.execute("UPDATE runs SET path=? WHERE id=?", (str(location), run["id"]))
                 current = {**run, "path": str(location)}
                 with patch.object(Path, "read_bytes", side_effect=AssertionError("foreign patch read")), patch.object(Path, "read_text", side_effect=AssertionError("foreign acceptance read")):
-                    self.assertEqual(self.patch_response(self.store, current)[0], 400)
+                    self.assertEqual(self.patch_response(self.store, current)[0], 404)
                     with patch("adaptive_rsi.delivery.baseline") as baseline, patch.object(self.runtime.evaluator, "evaluate") as evaluate:
                         feedback(self.runtime, self.runtime.project(self.project), current, dict(outcome), self.runtime.config(self.project), time.time())
                     baseline.assert_not_called()
@@ -834,9 +834,9 @@ class ExperienceTest(unittest.TestCase):
         patch_path = directory / "candidate.patch"
         patch_path.unlink()
         patch_path.symlink_to(patch_path.name)
-        self.assertEqual(self.patch_response(self.store, run)[0], 400)
+        self.assertEqual(self.patch_response(self.store, run)[0], 404)
         with patch.object(Path, "resolve", side_effect=RuntimeError("Symlink loop")):
-            self.assertEqual(self.patch_response(self.store, run)[0], 400)
+            self.assertEqual(self.patch_response(self.store, run)[0], 404)
 
     def test_feedback_with_local_evidence_still_verifies_inside_own_run(self):
         from adaptive_rsi.delivery import feedback

@@ -259,7 +259,7 @@ function paint(){for(const [id,box] of boxes)box.checked=ids().has(id);}
    if(!current())return;
    const description=preview.tasks.map(item=>{
     const candidate=preview.candidates?.find(value=>value.task===item.id);
-    const detail=candidate?'\n  '+t('风险')+': '+t(reviewNames[candidate.risk]||candidate.risk||'未知')+
+    const detail=candidate?'\n  '+(candidate.revision||'—')+' · '+(candidate.patch_hash||'—')+'\n  '+t('风险')+': '+t(reviewNames[candidate.risk]||candidate.risk||'未知')+
      '\n  '+t('涉及文件')+': '+(candidate.files.join(', ')||t('未知'))+(candidate.files_truncated?' …':''):'';
     return item.title+' · '+t(statusNames[item.state]||item.state)+detail;
    }).join('\n');

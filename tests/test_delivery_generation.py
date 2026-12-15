@@ -661,14 +661,14 @@ class ReapprovedGenerationTest(GenerationFixture):
     def test_new_approval_after_push_intent_requires_reconciliation(self):
         self.store.put_setting('delivery-push:' + self.run['id'], self.push_binding())
         self.store.execute("UPDATE tasks SET state='blocked',fingerprint='retired-publish' WHERE id=?", (self.approval,))
-        new_approval = self.runtime.deliver(self.run['id'], automatic=False)
-        self.assertNotEqual(new_approval, self.approval)
-        self.store.execute("UPDATE tasks SET state='planning' WHERE id=?", (new_approval,))
+        with self.assertRaisesRegex(ValueError, 'Candidate version changed'):
+            self.runtime.deliver(self.run['id'], automatic=False)
+        self.assertIsNone(self.store.one("SELECT id FROM tasks WHERE fingerprint=?", ("publish:" + self.run["id"],)))
         self.restart()
         with self.assertRaisesRegex(generations.GenerationError, 'authorization changed'):
             self.recover()
         with patch.object(delivery, 'checked') as remote, patch.object(delivery, 'github_git') as push:
-            with self.assertRaises(generations.GenerationError):
+            with self.assertRaisesRegex(RuntimeError, 'Publishing requires explicit approval'):
                 self.publish()
         remote.assert_not_called()
         push.assert_not_called()
