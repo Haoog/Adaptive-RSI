@@ -898,10 +898,13 @@ class Store:
             raise ValueError("Relationship audit limit must be 1..1000")
         result = {}
         truncated = {}
-        for name, sql in checks.items():
-            rows = self.query(sql + " LIMIT ?", (limit + 1,))
-            result[name] = [row[next(iter(row))] for row in rows[:limit]]
-            truncated[name] = len(rows) > limit
+        from .storage_tools import evidence_ownership_checks
+        with self.snapshot() as db:
+            checks.update(evidence_ownership_checks(db))
+            for name, sql in checks.items():
+                rows = self.query(sql + " LIMIT ?", (limit + 1,))
+                result[name] = [row[next(iter(row))] for row in rows[:limit]]
+                truncated[name] = len(rows) > limit
         result["_truncated"] = truncated
         result["_limit"] = limit
         return result

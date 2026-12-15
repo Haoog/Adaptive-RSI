@@ -10,6 +10,7 @@ import zlib
 from pathlib import Path
 import os
 import stat
+from collections import Counter
 from contextlib import ExitStack
 
 
@@ -561,9 +562,17 @@ def _remove_run_artifacts(store, run_id, project, directory, stored=None, snapsh
     return True
 
 
+def sleep_backlog(store, project):
+    # Event sequence numbers are global and retention may have removed arbitrary rows.
+    return store.one("SELECT count(*) AS n FROM events WHERE project=? AND seq>coalesce("
+                     "(SELECT last_event_seq FROM sleep_consolidation_cursor WHERE project=?),0)",
+                     (project, project))["n"]
+
+
 def run_sleep_consolidation(store, project, *, busy_check=None, resource_ok=None, paused=False,
-                            budget_ok=True, max_events=200):
-    """Replay a bounded prefix. Drafts and diagnoses are idempotent if interrupted before checkpoint."""
+                            budget_ok=True, max_events=1000, batch_size=200, max_batches=5,
+                            time_budget_seconds=5.0):
+    """Commit short prefixes independently. An explicit max_events still caps the whole pass."""
     from .knowledge import Knowledge
     from .learning import learn_recent
     from .maintenance_evidence import main_head
@@ -573,6 +582,11 @@ def run_sleep_consolidation(store, project, *, busy_check=None, resource_ok=None
 
     if type(max_events) is not int or not 1 <= max_events <= 1000:
         raise ValueError("Choose between 1 and 1000 events")
+    if (type(batch_size) is not int or not 1 <= batch_size <= 200 or
+            type(max_batches) is not int or not 1 <= max_batches <= 20 or
+            type(time_budget_seconds) not in (int, float) or not 0 <= time_budget_seconds <= 60):
+        raise ValueError("Invalid sleep consolidation limits")
+    deadline = time.monotonic() + time_budget_seconds
     identifier = project["id"] if isinstance(project, dict) else project
     project = store.one("SELECT * FROM projects WHERE id=?", (identifier,))
     if not project:
@@ -584,6 +598,8 @@ def run_sleep_consolidation(store, project, *, busy_check=None, resource_ok=None
 
     def interrupted():
         nonlocal stopped
+        if time.monotonic() >= deadline:
+            stopped = True
         if not stopped:
             busy = busy_check() if callable(busy_check) else busy_check
             stopped = bool(paused or not budget_ok or busy or
@@ -599,14 +615,22 @@ def run_sleep_consolidation(store, project, *, busy_check=None, resource_ok=None
         if interrupted():
             raise Cancelled("Foreground work takes priority")
 
-    yielded = {"status": "yielded", "last_event_seq": start}
+    def writer_checkpoint():
+        # No extra connection or disk/memory probe while consolidate holds
+        # BEGIN IMMEDIATE. Check full admission on both sides of the batch.
+        if time.monotonic() >= deadline or (busy_check() if callable(busy_check) else busy_check):
+            raise Cancelled("Sleep interrupted")
+
     knowledge = Knowledge(store)
+    since = current["last_run_at"] if current else 0
+    last_run = current["last_run_at"] if current else None
+    brief = {"events": 0, "batches": 0}
+    sessions = set()
+    totals = Counter()
+    status = "yielded"
     try:
         checkpoint()
         with operation_cancellation(interrupted):
-            events = store.query("SELECT seq,run,kind FROM events WHERE project=? AND seq>? ORDER BY seq LIMIT ?",
-                                 (identifier, start, max_events))
-            end = events[-1]["seq"] if events else start
             try:
                 head = main_head(project)
             except Cancelled:
@@ -614,48 +638,69 @@ def run_sleep_consolidation(store, project, *, busy_check=None, resource_ok=None
             except (ValueError, RuntimeError):
                 head = None
             changed = head and head != previous.get("main_head")
-            if not events and not changed:
-                return {"status": "idle", "last_event_seq": start}
-            checkpoint()
-            since = current["last_run_at"] if current else 0
-            runs = list(dict.fromkeys(e["run"] for e in events if e["run"]))
-            for i in range(0, len(runs), 64):
+            while brief["batches"] < max_batches and brief["events"] < max_events:
                 checkpoint()
-                learn_recent(store, project, 64, run_ids=runs[i:i+64], checkpoint=checkpoint)
-            cases = list(observed_peers(store, identifier, runs, checkpoint))
-            checkpoint()
-            if cases:
-                diagnose_traces(store, identifier, cases, checkpoint=checkpoint)
-            if changed:
-                knowledge.refresh_main(project, head, checkpoint, interrupted)
-            checkpoint()
-            counts = knowledge.consolidate(identifier, checkpoint=checkpoint)
-            checkpoint()
-            # Include committed work from an interrupted pass exactly once in the next brief.
-            drafts = [r["id"] for r in store.query("SELECT id FROM learning_candidates WHERE project=? "
-                      "AND created>? AND status='pending' ORDER BY created", (identifier, since))]
-            diagnoses = store.one("SELECT count(*) AS n FROM trace_diagnoses WHERE project=? AND created>?",
-                                  (identifier, since))["n"]
-            changes = store.query("SELECT knowledge_id,kind FROM knowledge_events WHERE project=? AND created>? "
-                                  "AND kind IN ('invalidated','compressed','superseded') ORDER BY seq", (identifier, since))
-            brief = {"main_head": head or previous.get("main_head"), "events": len(events), "sessions": len(runs),
-                     "new_evidence": {"drafts": len(drafts), "diagnoses": diagnoses},
-                     "disputes": len({c["knowledge_id"] for c in changes if c["kind"] == "invalidated"}),
-                     "consolidation": counts,
-                     "reversible_changes": changes + [{"draft_id": d, "kind": "pending"} for d in drafts]}
-            with store.connect() as db:
-                db.execute("BEGIN IMMEDIATE")
+                size = min(batch_size, max_events - brief["events"])
+                events = store.query("SELECT seq,run FROM events WHERE project=? AND seq>? ORDER BY seq LIMIT ?",
+                                     (identifier, start, size))
+                if not events and not changed:
+                    if not brief["batches"]:
+                        status = "idle"
+                    break
+                end = events[-1]["seq"] if events else start
+                runs = list(dict.fromkeys(e["run"] for e in events if e["run"]))
+                for i in range(0, len(runs), 64):
+                    checkpoint()
+                    learn_recent(store, project, 64, run_ids=runs[i:i+64], checkpoint=checkpoint)
+                cases = list(observed_peers(store, identifier, runs, checkpoint))
                 checkpoint()
-                if not db.execute("INSERT INTO sleep_consolidation_cursor VALUES (?,?,?,'completed',?) "
-                                  "ON CONFLICT(project) DO UPDATE SET last_event_seq=excluded.last_event_seq,"
-                                  "last_run_at=excluded.last_run_at,status=excluded.status,summary_json=excluded.summary_json "
-                                  "WHERE last_event_seq=? AND last_run_at=?",
-                                  (identifier, end, time.time(), encode(brief), start,
-                                   current["last_run_at"] if current else None)).rowcount:
-                    return yielded
-            return {"status": "completed", "last_event_seq": end, **brief}
+                if cases:
+                    diagnose_traces(store, identifier, cases, checkpoint=checkpoint)
+                if changed:
+                    knowledge.refresh_main(project, head, checkpoint, interrupted)
+                    changed = False
+                checkpoint()
+                totals.update(knowledge.consolidate(identifier, checkpoint=writer_checkpoint))
+                sessions.update(runs)
+                checkpoint()
+                # Include previously interrupted work once. The saved brief covers all committed
+                # batches of this pass, even when foreground work interrupts the next one.
+                drafts = store.query("SELECT id,count(*) OVER () AS total FROM learning_candidates WHERE project=? "
+                                     "AND created>? AND status='pending' ORDER BY created,id LIMIT 200", (identifier, since))
+                draft_count = drafts[0]["total"] if drafts else 0
+                diagnoses = store.one("SELECT count(*) AS n FROM trace_diagnoses WHERE project=? AND created>?",
+                                      (identifier, since))["n"]
+                scope = (" FROM knowledge_events WHERE project=? AND created>? "
+                         "AND kind IN ('invalidated','compressed','superseded')")
+                changes = store.query("SELECT knowledge_id,kind" + scope + " ORDER BY seq LIMIT 200", (identifier, since))
+                counts = store.one("SELECT count(*) AS total,count(DISTINCT CASE WHEN kind='invalidated' THEN "
+                                   "knowledge_id END) AS disputes" + scope, (identifier, since))
+                updated = {"main_head": head or previous.get("main_head"), "events": brief["events"] + len(events),
+                           "batches": brief["batches"] + 1, "sessions": len(sessions),
+                           "new_evidence": {"drafts": draft_count, "diagnoses": diagnoses},
+                           "disputes": counts["disputes"],
+                           "changes_truncated": counts["total"] > len(changes) or draft_count > len(drafts),
+                           "consolidation": dict(totals),
+                           "reversible_changes": changes + [{"draft_id": d["id"], "kind": "pending"} for d in drafts]}
+                payload = encode(updated)
+                checkpoint()
+                with store.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    writer_checkpoint()
+                    now = time.time()
+                    if not db.execute("INSERT INTO sleep_consolidation_cursor VALUES (?,?,?,'completed',?) "
+                                      "ON CONFLICT(project) DO UPDATE SET last_event_seq=excluded.last_event_seq,"
+                                      "last_run_at=excluded.last_run_at,status=excluded.status,summary_json=excluded.summary_json "
+                                      "WHERE last_event_seq=? AND last_run_at=?",
+                                      (identifier, end, now, payload, start, last_run)).rowcount:
+                        break
+                start, last_run, brief, status = end, now, updated, "completed"
+                if len(events) < size and not store.one(
+                        "SELECT 1 FROM events WHERE project=? AND seq>? LIMIT 1", (identifier, end)):
+                    break
     except Cancelled:
-        return yielded
+        pass
+    return {"status": status, "last_event_seq": start, "backlog": sleep_backlog(store, identifier), **brief}
 
 
 class Maintenance:

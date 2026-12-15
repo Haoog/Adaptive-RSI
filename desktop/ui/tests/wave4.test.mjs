@@ -5,7 +5,7 @@ import { api, follow, RequestError, localPathsAllowed, runtimeInfo } from '../bu
 import { errorText, languages } from '../build/tests/i18n.js'
 import { fillMatrix, gateways } from '../build/tests/models.js'
 import { approval, artifactPath, patchParts, sensitiveReview, verifyPatch, coalesce, deliveryLayers, diffFailure, goalBody, inboxTarget, parseDiff, refreshLevel, waitReasons } from '../build/tests/workflows.js'
-import { capabilities, discoverModels, needsRefresh, taskWrites } from '../build/tests/workflows.js'
+import { capabilities, discoverModels, needsRefresh, queueWindow, taskWrites } from '../build/tests/workflows.js'
 
 test('preview failures distinguish missing artifacts, limits and authentication', () => {
   assert.equal(diffFailure(new RequestError(400,'patch_too_large')), 'oversized')
@@ -259,4 +259,23 @@ test('all new workflow strings have Chinese and English copy and the same produc
     assert.equal(words.brand,'Adaptive RSI')
     assert.doesNotMatch(Object.values(words).join(' '),/Vernier|刻度/)
   }
+})
+
+test('queue refresh replaces one head without replaying or moving a pinned traversal', () => {
+  const window = queueWindow()
+  const page = (ids, next_cursor) => ({tasks:ids.map(id => ({id})), has_more:!!next_cursor, next_cursor})
+  assert.equal(window.headQuery(), '')
+  window.receive(page(['a','b'], 'frozen+1'))
+  assert.equal(window.next(), '&cursor=frozen%2B1')
+  assert.equal(window.headQuery(), '&head=1')
+  window.receive(page(['new','a'], 'live1'))
+  window.receive(page(['fresh','b'], 'live2'))
+  const rows = window.receive(page(['c','d'], 'frozen2'), true)
+  assert.deepEqual(rows.tasks.map(t => t.id), ['fresh','b','a','c','d'])
+  assert.equal(window.next(), '&cursor=frozen2')
+  assert.equal(window.receive(page(['e'], null), true).more, false)
+  assert.equal(window.next(), null)
+  const legacy = queueWindow()
+  legacy.receive({tasks:[{id:'one'}], has_more:true})
+  assert.equal(legacy.next(), '&offset=1')
 })

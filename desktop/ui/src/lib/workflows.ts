@@ -10,7 +10,39 @@ export type Readiness = {
 }
 export type Task = { id:string, title:string, source:string, state:string, reasons:string[], run_once:boolean,
   dependency?:string, run?:string, available:number }
-export type Queue = { project:string, tasks:Task[], has_more:boolean }
+export type Queue = { project:string, tasks:Task[], has_more:boolean, next_cursor?:string|null }
+
+// Keep a single live head over a pinned traversal. A burst of refreshes
+// replaces the overlay without growing the list or advancing the cursor.
+export function queueWindow() {
+  let pinned = false, offset = 0
+  let page: Queue | undefined, head: Task[] = []
+  const loaded = new Map<string, Task>()
+  function display() {
+    const rows = new Map(head.map(row => [row.id, row]))
+    for (const [id, row] of loaded) if (!rows.has(id)) rows.set(id, row)
+    return {tasks: Array.from(rows.values()), more: !!page?.has_more}
+  }
+  return {
+    headQuery: () => pinned ? '&head=1' : '',
+    receive(data: Queue, append = false) {
+      if (pinned && !append) {
+        head = data.tasks
+      } else {
+        if (!append) { loaded.clear(); offset = 0 }
+        page = data
+        offset += data.tasks.length
+        for (const row of data.tasks) loaded.set(row.id, row)
+      }
+      return display()
+    },
+    next() {
+      if (!page?.has_more) return null
+      pinned = true
+      return page.next_cursor ? '&cursor=' + encodeURIComponent(page.next_cursor) : '&offset=' + offset
+    }
+  }
+}
 
 export function capabilities(names?:unknown) {
   const flags = new Set(Array.isArray(names) ? names : [])

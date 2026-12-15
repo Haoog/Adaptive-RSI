@@ -1,14 +1,14 @@
 <script lang="ts">
-  import { api } from '../lib/api'
+  import { api, RequestError } from '../lib/api'
   import { errorText, type Words } from '../lib/i18n'
-  import { waitReasons, type Features, type Readiness, type Queue, type Task } from '../lib/workflows'
+  import { queueWindow, waitReasons, type Features, type Readiness, type Queue, type Task } from '../lib/workflows'
   let {t, features, discoveryReady, project, revision, configRevision, active, paused, live, focus, onModel, onGoal, onTask}: {
     features:Features, discoveryReady:boolean,
     t:Words, project:string, revision:number, configRevision:string, active:boolean, paused:boolean, live:boolean, focus:string,
     onModel:()=>void, onGoal:()=>void, onTask:(task:Task)=>void
   } = $props()
   let tasks = $state<Task[]>([]), report = $state<Readiness>()
-  let error = $state(''), queueError = $state(''), refresh = $state(0), pages = $state(1)
+  let error = $state(''), queueError = $state(''), refresh = $state(0), loading = $state(false)
   let more = $state(false), expanded = $state<boolean>(), checking = $state(true)
   let models = $derived(report?.items.filter(r => r.code === 'model') || [])
   let modelsReady = $derived(models.length > 0 && models.every(r => r.ready))
@@ -32,34 +32,46 @@
   $effect(() => {
     if (focus) expanded = true
   })
+  let pages = $derived.by(() => { project; refresh; return queueWindow() })
   $effect(() => {
-    revision; refresh
-    const limit = pages, path = 'desktop/queue'+query
-    let stale = false
-    async function read() {
-      const rows = new Map<string, Task>()
-      for (let i=0; i<limit; i++) {
-        const page = await api<Queue>(path+'&offset='+i*200)
-        if (stale) return
-        for (const row of page.tasks) rows.set(row.id,row)
-        if (!page.has_more || i === limit-1) {
-          tasks = Array.from(rows.values())
-          if (!tasks.length && !active && !more) expanded = true
-          more = page.has_more
-          queueError = ''
-          break
-        }
-      }
-    }
-    let retry:ReturnType<typeof setTimeout>
-    void read().catch(e => {
+    pages
+    loading = more = false
+    tasks = []
+  })
+  function show(result: {tasks:Task[], more:boolean}) {
+    tasks = result.tasks
+    more = result.more
+    queueError = ''
+    if (!tasks.length && !active) expanded = true
+  }
+  $effect(() => {
+    revision
+    const window = pages
+    let stale = false, retry:ReturnType<typeof setTimeout>
+    api<Queue>('desktop/queue'+query+window.headQuery()).then(page => {
+      if (!stale) show(window.receive(page))
+    }).catch(e => {
       if (!stale) {
         queueError = errorText(t,e)
         retry = setTimeout(() => refresh++, 15000)
       }
     })
-    return () => {stale = true; clearTimeout(retry)}
+    return () => { stale = true; clearTimeout(retry) }
   })
+  async function loadMore() {
+    if (loading) return
+    const window = pages, next = window.next()
+    if (!next) return
+    loading = true
+    try {
+      const page = await api<Queue>('desktop/queue'+query+next)
+      if (window === pages) show(window.receive(page, true))
+    } catch (e) {
+      if (window !== pages) return
+      if (e instanceof RequestError && e.status === 400) refresh++
+      else queueError = errorText(t,e)
+    } finally { if (window === pages) loading = false }
+  }
   const label = (key:string) => t[key as keyof Words] || key
 </script>
 <section class="cockpit instrument">
@@ -104,6 +116,6 @@
         </button>
       {:else}{#if !queueError}<p>{t.noTasks} <button onclick={onGoal}>{t.enterGoal} ↗</button></p>{/if}{/each}
     </div>
-    {#if more}<button onclick={() => pages++}>{t.loadMore}</button>{/if}
+    {#if more}<button disabled={loading} onclick={loadMore}>{loading ? t.wait : t.loadMore}</button>{/if}
   {/if}
 </section>

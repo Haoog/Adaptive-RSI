@@ -20,7 +20,9 @@
       .catch(e => { if (!stale) problem = errorText(t,e) })
     return () => { stale = true }
   })
-  let data = $state<{graph:Graph, learning:Learning}>()
+  type WindowGraph = Graph & {learning?:Learning, totals:{pending:number,active:number}, next_offset?:number}
+  let data = $state<{graph:WindowGraph, learning:Learning}>()
+  let offsets = $state([0])
   let selected = $state(''), loadError = $state(''), problem = $state(''), saved = $state(false)
   let editing = $state(false), busy = $state(false), reason = $state(''), retry = $state(0)
   let edits = $state<Edits>({rule:'', reason:'', validation_gap:''})
@@ -35,11 +37,18 @@
   $effect(() => { resetSelection(initial) })
   $effect(() => {
     revision; retry
-    const query = '?project=' + encodeURIComponent(project)
+    const query = new URLSearchParams({project})
+    if (selected && !selected.startsWith('candidate:')) {
+      query.set('focus', selected)
+      query.set('offset', String(offsets.at(-1)))
+    }
     let stale = false
-    Promise.all([api<Graph>('observatory/lineage' + query), api<Learning>('observatory/learning' + query)])
-      .then(([graph,learning]) => { if (!stale) { data = {graph,learning}; loadError = '' } })
-      .catch(e => { if (!stale) loadError = errorText(t,e) })
+    api<WindowGraph>('observatory/lineage?' + query).then(graph => {
+      if (!stale) {
+        data = {graph, learning:graph.learning ?? {learning_candidates:[], project_knowledge:[], guardrail_assets:[]}}
+        loadError = ''
+      }
+    }).catch(e => { if (!stale) loadError = errorText(t,e) })
     return () => { stale = true }
   })
   function select(id: string) {
@@ -47,6 +56,7 @@
   }
   function resetSelection(id: string) {
     selected = id
+    offsets = [0]
     editing = saved = false
     reason = problem = ''
   }
@@ -69,6 +79,9 @@
 <section class="instrument film" class:inspecting={!!vertex}>
   <div class="heading"><h2>{t.filmHint}</h2><small>{t.chain}</small></div>
   {#if loadError}<p role="alert">{loadError} <button onclick={() => retry++}>{t.retry}</button></p>{/if}
+  {#if selected && !vertex && !selected.startsWith('candidate:')}
+    <button disabled={busy} onclick={() => select('')}>{t.close}</button>
+  {/if}
   {#if selected.startsWith('candidate:')}
     <section class="policy-focus" aria-label={t.policy_ready}>
       <div class="heading"><b>{t.policy_ready} · {selected.slice(10)}</b><button disabled={busy} onclick={() => select('')}>{t.close}</button></div>
@@ -148,8 +161,16 @@
         </div>
       {:else}<p class="empty-state">{t.filmEmpty}</p>{/if}
     </div>
-    <div class="legend"><span>{t.pending_learning} &nbsp;{data.learning.learning_candidates.filter(n => n.status === 'pending').length}</span>
-      <span>{t.guardrails} &nbsp;{data.learning.guardrail_assets.filter(n => n.status === 'active').length}</span></div>
+    <div class="legend"><span>{t.pending_learning} &nbsp;{data.graph.totals?.pending ?? '—'}</span>
+      <span>{t.guardrails} &nbsp;{data.graph.totals?.active ?? '—'}</span>
+      {#if offsets.length > 1}
+        <button disabled={busy} onclick={() => offsets = offsets.slice(0,-1)}>← {offsets.length - 1}</button>
+      {/if}
+      {#if data.graph.next_offset}
+        {@const next = data.graph.next_offset}
+        <button disabled={busy || next <= offsets[offsets.length - 1]} onclick={() => offsets = [...offsets,next]}>{t.loadMore} →</button>
+      {/if}
+    </div>
   {:else if !loadError}<p>{t.loading}</p>{/if}
 </section>
 {#if vertex}

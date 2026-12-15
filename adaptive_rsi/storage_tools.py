@@ -257,7 +257,7 @@ def _validate_recovery_schema(db, version):
     if version > 2:
         raise ValueError("Backup schema is newer than this runtime")
     try:
-        validate_history(db)
+        validate_history(db, recovery=True)
     except RuntimeError as exc:
         raise ValueError(str(exc)) from exc
     tables = ["projects", "tasks", "runs", "settings"]
@@ -266,6 +266,134 @@ def _validate_recovery_schema(db, version):
                    "phase_times", "remote_waits", "task_completions", "schema_migrations"]
     for table in tables:
         db.execute("SELECT * FROM " + table + " LIMIT 0")
+
+
+def evidence_ownership_checks(db):
+    """Return the same read-only violations for diagnostics and legacy/current backups.
+
+    Use the physical schema here. Recovery separately requires every journal
+    claimed by the ledger. In particular, v19 samples have no decision_id.
+    """
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    checks = {}
+
+    def check(table, invalid, *, key="id", scoped=True):
+        if table not in tables:
+            return
+        if scoped:
+            invalid = "NOT EXISTS (SELECT 1 FROM projects p WHERE p.id=x.project) OR " + invalid
+        checks["invalid_" + table] = f"SELECT x.{key} FROM {table} x WHERE " + invalid
+
+    def missing(table, column, extra=""):
+        return (f"NOT EXISTS (SELECT 1 FROM {table} p WHERE p.id=x.{column} AND p.project=x.project"
+                + extra + ")")
+
+    def optional(table, column, extra=""):
+        return f"(x.{column} IS NOT NULL AND " + missing(table, column, extra) + ")"
+
+    def invalid_origin(column):
+        # These top-level identities are read by run_evidence and the learning
+        # pipeline. Nested review prose and external commit hashes are opaque.
+        task = f"json_extract(x.{column},'$.task_id')"
+        run = f"json_extract(x.{column},'$.run_id')"
+        return f"""CASE WHEN json_valid(x.{column}) THEN
+            ({task} IS NOT NULL AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id={task} AND t.project=x.project))
+            OR ({run} IS NOT NULL AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id={run} AND r.project=x.project
+                AND ({task} IS NULL OR r.task={task}))) END"""
+
+    check("project_knowledge", optional("project_knowledge", "supersedes", " AND p.id<>x.id")
+          + " OR " + optional("maintenance_rules", "legacy_rule_id") + " OR " + invalid_origin("provenance_json"))
+    check("learning_candidates", optional("project_knowledge", "knowledge_id") + " OR " + invalid_origin("evidence_json"))
+    check("guardrail_assets", missing("project_knowledge", "knowledge_id"))
+    check("knowledge_events", missing("project_knowledge", "knowledge_id") + " OR "
+          + optional("tasks", "task_id") + " OR "
+          + optional("runs", "run_id", " AND (x.task_id IS NULL OR p.task=x.task_id)") + """
+          OR CASE WHEN json_valid(x.evidence_json) THEN
+            (json_extract(x.evidence_json,'$.asset') IS NOT NULL AND NOT EXISTS (
+              SELECT 1 FROM guardrail_assets a WHERE a.id=json_extract(x.evidence_json,'$.asset')
+              AND a.project=x.project AND a.knowledge_id=x.knowledge_id))
+            OR (x.kind IN ('prevented_regression','guardrail_reviewed')
+                AND json_extract(x.evidence_json,'$.hit_seq') IS NOT NULL AND NOT EXISTS (
+              SELECT 1 FROM knowledge_events e WHERE e.seq=json_extract(x.evidence_json,'$.hit_seq')
+              AND e.project=x.project AND e.knowledge_id=x.knowledge_id AND e.kind='guardrail_hit'))
+            OR (x.kind='recorded' AND json_extract(x.evidence_json,'$.candidate') IS NOT NULL AND NOT EXISTS (
+              SELECT 1 FROM learning_candidates d WHERE d.id=json_extract(x.evidence_json,'$.candidate')
+              AND d.project=x.project AND d.knowledge_id=x.knowledge_id))
+          END""", key="seq")
+    check("shadow_observations", optional("tasks", "task"))
+
+    # ExecutionGraph prefixes isolated branches with exactly "experiment/".
+    # A replay can reuse a parent across branches, never across run IDs.
+    standalone = "(x.run<>'' AND x.branch GLOB 'experiment/?*' AND x.node NOT IN ('delivery_auth','delivery_receipt'))"
+    check("graph_checkpoints", f"""
+          (NOT EXISTS (SELECT 1 FROM runs r WHERE r.id=x.run) AND NOT {standalone})
+          OR CASE WHEN json_valid(x.parent_ids_json) THEN
+             json_type(x.parent_ids_json)<>'array' OR EXISTS (
+               SELECT 1 FROM json_each(x.parent_ids_json) j LEFT JOIN graph_checkpoints p ON p.seq=j.value
+               WHERE j.type<>'integer' OR p.seq IS NULL OR p.seq>=x.seq OR p.run<>x.run
+                  OR (x.status<>'reused' AND p.branch<>x.branch))
+          ELSE 1 END""", key="seq", scoped=False)
+    check("graph_interrupts", f"""
+          ({missing("runs", "run")} AND NOT ({standalone} AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id=x.run)))
+          OR (x.head<>0 AND NOT EXISTS (SELECT 1 FROM graph_checkpoints c
+              WHERE c.seq=x.head AND c.run=x.run AND c.branch=x.branch))""")
+    check("session_entries", """
+          NOT EXISTS (SELECT 1 FROM runs r WHERE r.id=x.run)
+          OR (x.parent_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM session_entries p
+              WHERE p.id=x.parent_id AND p.run=x.run AND p.rowid<x.rowid))""", scoped=False)
+    # Worktree leases contain paths and a baseline SHA, no scheduler foreign IDs.
+    check("trace_diagnoses", optional("runs", "run_id"))
+    policy = " AND p.kind=x.kind AND p.id<>x.id"
+    check("pareto_policies", optional("pareto_policies", "parent_id", policy) + " OR "
+          + optional("pareto_policies", "rollback_parent", policy))
+    check("routing_decisions", missing("runs", "run_id") + """
+          OR CASE WHEN json_valid(x.excluded_json) THEN
+            (json_extract(x.excluded_json,'$.policy_id') IS NOT NULL AND NOT EXISTS (
+              SELECT 1 FROM pareto_policies p WHERE p.id=json_extract(x.excluded_json,'$.policy_id')
+              AND p.project=x.project AND p.kind='routing'))
+            OR (json_extract(x.excluded_json,'$.parent_decision') IS NOT NULL AND NOT EXISTS (
+              SELECT 1 FROM routing_decisions d WHERE d.id=json_extract(x.excluded_json,'$.parent_decision')
+              AND d.project=x.project AND d.run_id=x.run_id AND d.role=x.role AND d.id<>x.id))
+          END""")
+    # Retention can legitimately remove the last consumed event. The high-water
+    # mark is durable, and a surviving event must belong to the same project.
+    check("sleep_consolidation_cursor", """
+          x.last_event_seq>coalesce((SELECT seq FROM sqlite_sequence WHERE name='events'),0)
+          OR EXISTS (SELECT 1 FROM events e WHERE e.seq=x.last_event_seq AND e.project IS NOT x.project)""",
+          key="project")
+    attempt = "(" + missing("tasks", "task") + " OR " + missing("runs", "run", " AND p.task=x.task") + ")"
+    check("hypothesis_runs", attempt)
+    check("memory_exposures", attempt + """
+          OR (x.item_kind IN ('knowledge','repository_fact','failure_pattern','maintenance_rule','verification_asset')
+              AND NOT EXISTS (SELECT 1 FROM project_knowledge k WHERE k.id=x.item_id AND k.project=x.project))
+          OR (x.item_kind='guardrail' AND NOT EXISTS (
+              SELECT 1 FROM guardrail_assets a WHERE a.id=x.item_id AND a.project=x.project))""")
+    # Independent randomized samples may use two external labels. Never let
+    # the flag hide a real task/run collision or a live routing decision.
+    independent = """(x.is_eval_pool=1 AND x.run<>'' AND x.task<>''
+          AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id=x.run)
+          AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id=x.task))"""
+    difficulty = "(" + attempt + " AND NOT " + independent + ")"
+    if any(r[1] == "decision_id" for r in db.execute("PRAGMA table_info(routing_difficulty_observations)")):
+        difficulty += " OR " + optional("routing_decisions", "decision_id", " AND p.run_id=x.run AND x.is_eval_pool=0")
+    check("routing_difficulty_observations", difficulty)
+    check("call_settlements", """
+          NOT EXISTS (SELECT 1 FROM calls c WHERE c.id=x.call_id AND c.project=x.project
+                      AND c.run=x.run AND c.role=x.role)
+          OR NOT (EXISTS (SELECT 1 FROM runs r JOIN tasks t ON t.id=r.task AND t.project=r.project
+                         WHERE r.id=x.run AND r.project=x.project AND r.task=x.task)
+              OR (x.task IS NULL AND x.role='probe' AND x.run GLOB 'model-test-?*'
+                  AND x.run NOT GLOB '*[^a-zA-Z0-9_.-]*'
+                  AND (x.project='model-center' OR EXISTS (SELECT 1 FROM projects p WHERE p.id=x.project))
+                  AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id=x.run)))""", key="call_id", scoped=False)
+    check("settlement_receipts", """
+          CASE WHEN json_valid(x.receipt) THEN
+              json_extract(x.receipt,'$.request_id') IS NOT x.request_id OR NOT EXISTS (
+              SELECT 1 FROM call_settlements s WHERE s.call_id=json_extract(x.receipt,'$.call_id')
+              AND s.task=json_extract(x.receipt,'$.task') AND s.run=json_extract(x.receipt,'$.run')
+              AND s.resolution=json_extract(x.receipt,'$.resolution'))
+          ELSE 1 END""", key="request_id", scoped=False)
+    return checks
 
 
 def _validate_ownership(db):
@@ -277,6 +405,7 @@ def _validate_ownership(db):
     when the snapshot actually contains them.
     """
     checks = (
+        ("tasks", "SELECT t.id FROM tasks t LEFT JOIN projects p ON p.id=t.project WHERE p.id IS NULL"),
         ("projects", "SELECT r.id FROM runs r LEFT JOIN projects p ON p.id=r.project WHERE p.id IS NULL"),
         ("tasks", "SELECT r.id FROM runs r JOIN tasks t ON t.id=r.task WHERE r.project IS NOT t.project"),
         ("tasks", "SELECT r.id FROM runs r LEFT JOIN tasks t ON t.id=r.task WHERE r.task IS NOT NULL AND t.id IS NULL"),
@@ -289,7 +418,10 @@ def _validate_ownership(db):
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
             continue
         if db.execute(sql + " LIMIT 1").fetchone():
-            raise ValueError("Backup contains invalid record ownership")
+            raise ValueError(f"Backup contains invalid record ownership ({table})")
+    for name, sql in evidence_ownership_checks(db).items():
+        if db.execute(sql + " LIMIT 1").fetchone():
+            raise ValueError(f"Backup contains invalid record ownership ({name})")
 
 
 def _validate_snapshot(db):
@@ -300,9 +432,9 @@ def _validate_snapshot(db):
     if version > 2:
         raise ValueError("Backup schema is newer than this runtime")
     _validate_recovery_schema(db, version)
+    _validate_ownership(db)
     if db.execute("PRAGMA foreign_key_check").fetchone():
         raise ValueError("Backup contains invalid relationships")
-    _validate_ownership(db)
     return version
 
 
@@ -314,6 +446,7 @@ def verify_backup(path, deadline=None):
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         if deadline is not None:
             db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+        db.execute("BEGIN")
         version = _validate_snapshot(db)
     return {"valid": True, "schema_version": version, "bytes": path.stat().st_size}
 
@@ -415,6 +548,7 @@ def restore(source, destination):
     # Normalize existing ancestors only; the final component must be claimed without following links.
     destination = destination.parent.resolve() / destination.name
     with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("BEGIN")  # Pin the exact snapshot validated below through backup().
         _validate_snapshot(db)
         created = _create_directories(destination)
         if destination not in created:  # Never write into a directory this process did not exclusively create.

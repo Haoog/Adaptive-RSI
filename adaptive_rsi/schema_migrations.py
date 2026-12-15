@@ -158,11 +158,22 @@ MIGRATION_TRACES = {
          "inspection_observations_recent" in indexes),
     15: ("project knowledge, history, learning drafts and guardrail indexes",
          lambda db, tables, indexes:
-         {"project_knowledge", "knowledge_events", "learning_candidates", "guardrail_assets"} <= tables and
+         all(set(columns.split()) <= set(_columns(db, table)) for table, columns in {
+             "project_knowledge": "id project branch kind title content scope_json provenance_json validity_json "
+                                  "risk_level status supersedes legacy_rule_id hit_count proven_count last_verified_at "
+                                  "consolidated created updated",
+             "knowledge_events": "seq project knowledge_id kind task_id run_id commit_sha evidence_json created",
+             "learning_candidates": "id project branch category commit_sha paths_json rule reason validation_gap "
+                                    "evidence_json status knowledge_id decided_by created updated",
+             "guardrail_assets": "id project knowledge_id name kind tier spec_json evidence_json false_positives "
+                                 "true_catches confirmed_by status created updated",
+         }.items()) and
          {"knowledge_lookup", "knowledge_sweep", "knowledge_scope", "knowledge_history",
           "knowledge_by_run", "learning_pending", "active_guardrails"} <= indexes),
     16: ("isolated shadow observations with recent and cohort indexes",
-         lambda db, tables, indexes: "shadow_observations" in tables and
+         lambda db, tables, indexes: set("id project task role cohort context_json input_digest created "
+                                         "finished results_json verdict_json".split()) <=
+         set(_columns(db, "shadow_observations")) and
          {"shadow_recent", "shadow_cohort"} <= indexes),
     17: ("execution graph, session and worktree journals with lookup indexes",
          lambda db, tables, indexes:
@@ -314,12 +325,19 @@ def heal(db):
     return tuple(healed)
 
 
-def validate_history(db):
+def validate_history(db, *, recovery=False):
     if not has_ledger(db):
         return False
     _, applied = _history(db)
     if applied and set(range(1, max(applied) + 1)) != applied:
         raise RuntimeError("Database migration history has a gap")
+    if recovery:
+        # Never silently skip a missing journal by treating a damaged current
+        # snapshot as an old one. Only require effects its own ledger claims.
+        tables, indexes = _tables(db), _indexes(db)
+        for version in sorted(applied):
+            if version >= 15 and version in EVIDENCE and not _effect_visible(db, version, tables, indexes):
+                raise RuntimeError(f"Database migration {version} is incomplete: {EVIDENCE[version][0]}")
     return 3 in applied
 
 
@@ -442,3 +460,32 @@ def apply(db):
             # （例如另一进程的 heal 补账）。迁移体已执行，不回滚、不重放。
             LOGGER.warning("Migration %d ledger row was written by another opener; keeping its checksum",
                            version)
+
+    # Derived indexes are rebuildable on existing stores. They are not part
+    # of the historical migration checksums or a prerequisite for recovery.
+    tables, indexes = _tables(db), _indexes(db)
+    for name, table, keys in (
+        ("lineage_events", "knowledge_events", "(project,seq) WHERE kind NOT IN ('injected','recorded')"),
+        ("lineage_state", "knowledge_events", "(project,knowledge_id,kind,seq)"),
+        ("lineage_task", "knowledge_events", "(project,task_id,seq) WHERE task_id IS NOT NULL"),
+        ("lineage_commit", "knowledge_events", "(project,commit_sha,seq) WHERE kind='recorded'"),
+        ("lineage_guard", "knowledge_events",
+         "(project,CASE WHEN json_valid(evidence_json) THEN json_extract(evidence_json,'$.asset') END,seq) "
+         "WHERE kind NOT IN ('injected','recorded')"),
+        ("lineage_hits", "knowledge_events",
+         "(project,CASE WHEN json_valid(evidence_json) THEN json_extract(evidence_json,'$.hit_seq') END,seq) "
+         "WHERE kind IN ('prevented_regression','guardrail_reviewed')"),
+        ("lineage_proof", "knowledge_events", "(project,kind,seq) WHERE kind='prevented_regression'"),
+        ("lineage_candidate", "knowledge_events",
+         "(project,CASE WHEN json_valid(evidence_json) THEN json_extract(evidence_json,'$.candidate') END,seq) "
+         "WHERE kind='recorded'"),
+        ("lineage_facts", "project_knowledge", "(project,created,id)"),
+        ("lineage_drafts", "learning_candidates", "(project,created,id)"),
+        ("lineage_guards", "guardrail_assets", "(project,created,id)"),
+        ("lineage_policies", "pareto_policies", "(project,created,id)"),
+        ("lineage_parent", "pareto_policies", "(project,parent_id)"),
+        ("lineage_rollback", "pareto_policies", "(project,rollback_parent)"),
+        ("sleep_changes", "knowledge_events", "(project,created) WHERE kind IN ('invalidated','compressed','superseded')"),
+    ):
+        if table in tables and name not in indexes:
+            db.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {table}{keys}")

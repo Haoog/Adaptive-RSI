@@ -979,7 +979,7 @@ class Handler(BaseHTTPRequestHandler):
                                  "/api/observatory/repo-map", "/api/observatory/learning"):
                 from .observatory import read
                 # The lineage and decision ledgers share one authenticated project snapshot.
-                params = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True, max_num_fields=1)
+                params = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True, max_num_fields=4)
                 self.respond(read(runtime, parsed.path.rsplit("/", 1)[1], params))
             elif parsed.path == "/api/usage":
                 from .usage_report import report
@@ -1389,12 +1389,21 @@ class Handler(BaseHTTPRequestHandler):
             elif parsed.path in ("/api/desktop/queue", "/api/observatory/inbox"):
                 from .desktop_workflows import task_queue
                 from .observatory import _priorities
-                project = params.get("project", [""])[0]
+                params = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
+                allowed = {"project", "offset"}
+                if parsed.path == "/api/desktop/queue":
+                    allowed.update(("cursor", "head"))
+                if set(params) - allowed or not params.get("project") or any(len(v) != 1 for v in params.values()):
+                    raise RequestError("Invalid pagination")
+                project = params["project"][0]
                 raw_offset = params.get("offset", ["0"])[0]
                 if not re.fullmatch("[0-9]{1,9}", raw_offset):
                     raise RequestError("Invalid offset")
                 if parsed.path == "/api/desktop/queue":
-                    self.respond(task_queue(runtime, project, int(raw_offset)))
+                    if "head" in params and params["head"] != ["1"]:
+                        raise RequestError("Invalid queue head")
+                    self.respond(task_queue(runtime, project, int(raw_offset), params.get("cursor", [None])[0],
+                                            head_only="head" in params))
                 else:
                     with store.snapshot():
                         runtime.project(project)
