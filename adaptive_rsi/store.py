@@ -18,6 +18,26 @@ from zoneinfo import ZoneInfoNotFoundError
 from . import settlement
 
 
+class CallLimitExceeded(RuntimeError):
+    """An explicitly bounded host operation exhausted its provider requests."""
+
+
+_CALL_CEILING = contextvars.ContextVar("rsi_call_ceiling", default=None)
+
+
+@contextlib.contextmanager
+def bounded_calls(run, ceiling):
+    """Scope an absolute reservation ceiling to this operation, including native tool turns."""
+    prior = _CALL_CEILING.get()
+    if prior and prior[0] == run:
+        ceiling = min(ceiling, prior[1])
+    token = _CALL_CEILING.set((run, ceiling))
+    try:
+        yield
+    finally:
+        _CALL_CEILING.reset(token)
+
+
 # /api/state 单次请求会执行十几条查询；8 个复用连接足以覆盖线程池的并发峰值，
 # 池满时新借出的连接用完直接关闭，不阻塞调用方。
 POOL_SIZE = 8
@@ -1777,6 +1797,11 @@ class Store:
                               (run, project, run, role)).fetchone()
             if hold:
                 raise settlement.SettlementError("settlement_unknown", "Reconcile the model request before retrying.")
+            ceiling = _CALL_CEILING.get()
+            if ceiling and ceiling[0] == run:
+                used = db.execute("SELECT calls FROM runs WHERE id=?", (run,)).fetchone()
+                if not used or used[0] >= ceiling[1]:
+                    raise CallLimitExceeded("Host search call budget exhausted")
             call = uid()
             db.execute("INSERT INTO calls(id,project,run,role,model,effort,state,created,provider,unit_price,unit,"
                        "input_price,output_price,cache_read_price,cache_write_price,price_basis) "

@@ -80,7 +80,7 @@ class SearchTest(unittest.TestCase):
         self.assertFalse(verify_counterexample(code, lambda _: {})["veto"])
         for candidate, reference, reason in ((ok, ok, "non_discriminating"), (fail, fail, "non_discriminating"),
                 (lambda _: {"environment_error": True}, ok, "environment_error"),
-                (fail, lambda _: {"error": "timeout"}, "environment_error")):
+                (fail, lambda _: {"error": "timeout"}, "timeout")):
             self.assertEqual(verify_counterexample(code, candidate, run_on_reference=reference),
                              {"veto": False, "reason": reason})
 

@@ -27,7 +27,7 @@ Autonomous coding tools can treat every suggestion as work and deliver changes w
 - Evaluate behavior, configuration, and UI changes with isolated new regression tests that fail on the baseline and pass on the candidate, frozen regression checks, and code review; unsupported runners, high-risk, and performance tasks use independent acceptance.
 - Create PRs, merge, release, or deploy only after project-level authorization.
 
-Project inspection and Issue sync default to hourly. Both can be customized, paused, or inherited from shared settings. There are no call-count, run-duration, or finding quotas; tokens and available cost estimates are recorded for usage reporting.
+Project inspection and Issue sync default to hourly. Both can be customized, paused, or inherited from shared settings. Ordinary tasks have no global call-count, run-duration or finding quotas. Usage reports record tokens and available cost estimates. [Dual search, cross-model counterexample review and paired solver trials](RELIABILITY.en.md#policy-archive-and-idle-consolidation) allow up to 32 provider requests per run or arm.
 
 ## Workflow
 

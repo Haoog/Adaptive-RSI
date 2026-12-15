@@ -188,8 +188,11 @@ class SolverLifecycleTest(LiveProject):
                          ["track"]["run"]["solver_policy"], snap)
         result = json.loads(run["result"])
         if policy.hypothesis_limit == 2:
-            self.assertEqual(result["hypothesis_search"], {"branch": "A", "gate": {
-                "decision": "stop_budget", "reason": "missing_h2"}})
+            search = result["hypothesis_search"]
+            self.assertEqual(search["branch"], "A")
+            self.assertEqual(search["gate"]["decision"], "stop")
+            self.assertEqual(search["gate"]["reason"], "passed")
+            self.assertEqual(search["gate"]["source"], "host")
             self.assertEqual(self.store.query("SELECT branch_label FROM hypothesis_runs WHERE run=?", (run["id"],)),
                              [{"branch_label": "A"}])
         else:
