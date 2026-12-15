@@ -126,10 +126,19 @@ async function checkMachineSwitch(browser,url){
   await Promise.all([page.waitForEvent('load'),page.evaluate(()=>window.finishConnect())]);
   await page.waitForFunction(()=>Boolean(state));
   await page.getByRole('button',{name:remote.name}).click();
+  await address.fill(sshAddress);
   await mode.selectOption({label:'SSH 隧道'});
+  assert.equal(await address.inputValue(),sshAddress);
   assert.equal(await address.getAttribute('placeholder'),'http://127.0.0.1:6090/?token=…');
   await mode.selectOption({label:'HTTPS'});
+  assert.equal(await address.inputValue(),sshAddress);
   assert.equal(await address.getAttribute('placeholder'),'https://rsi.example.com/?token=…');
+  await connect.click();
+  await dialog.getByRole('alert').filter({hasText:'请输入 HTTPS 认证地址。'}).waitFor();
+  assert.deepEqual(await connectCalls(),[]);
+  await dialog.getByRole('button',{name:'关闭'}).click();
+  await page.getByRole('button',{name:remote.name}).click();
+  assert.equal(await address.inputValue(),'');
   await mode.selectOption({label:'SSH 隧道'});
   const rejectedAddresses=[remote.scope,'http://localhost:6090','http://127.1:6090','http://2130706433:6090',
    'http://127.0.0.1.example.com:6090','http://127.0.0.1@rsi.example.com','http://127.0.0.1','http://127.0.0.1:0'];

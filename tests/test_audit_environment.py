@@ -488,9 +488,10 @@ class TestFirstToolScopeTest(unittest.TestCase):
             for path in ['docs/guide.md', 'adaptive_rsi/auth_sessions.py', 'test_app.py']:
                 with self.assertRaises(ValueError):
                     tool.execute('write_file', {'path': path, 'content': 'x = 1\n'})
-            self.assertEqual(tool.execute('write_file', {'path': 'tests/test_regression.py',
-                                                        'content': 'def test_add():\n    assert True\n'}),
-                             {'written': 'tests/test_regression.py'})
+            response = tool.execute('write_file', {'path': 'tests/test_regression.py',
+                                                   'content': 'def test_add():\n    assert True\n'})
+            self.assertEqual(response['written'], 'tests/test_regression.py')
+            self.assertTrue(response['diagnostics']['ok'])
             self.assertTrue((repo / 'tests' / 'test_regression.py').is_file())
             # 命令沙箱的 writable 直接取自 scope，工作区根目录不得在其中。
             writable = [tool.path(item) for item in tool.scope]

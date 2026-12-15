@@ -81,6 +81,31 @@ Codex 已加载的插件元数据仍需刷新 marketplace 并重启 Codex。成�
 
 纯机械版本 PR 只有在六个改动文件逐字匹配独立重建的发布补丁时，普通 CI 才走版本元数据检查；源码、工作流、分类器或生成脚本有变化均走完整普通 CI。该路径减少重复源码检查，自动合并版本 PR 仍必须通过 `release-verify.yml` 对最终提交的全量 Python、浏览器、桌面构建、smoke 和 provenance 门禁。耗时缓存只影响工作线程分配；无效记录回退完整发现，缓存不能跳过测试。
 
+## macOS 公证候选验收
+
+1. 获得独立授权后，在隔离的 macOS ARM64 发布环境从指定提交构建。准备 Xcode 命令行工具（含 `notarytool` 和 `stapler`）、本仓库桌面构建依赖、批准的 `Developer ID Application` 签名身份和私钥，以及 Apple 公证权限与网络。通过受控凭据注入为现有 Tauri 构建设置 `APPLE_SIGNING_IDENTITY`，并完整设置其中一组公证变量：`APPLE_ID` / `APPLE_PASSWORD`（App 专用密码）/ `APPLE_TEAM_ID`，或 `APPLE_API_KEY` / `APPLE_API_ISSUER` / `APPLE_API_KEY_PATH`。`npm run --prefix desktop build` 为该构建启用 hardened runtime。更新包仍由独立的 Tauri 更新密钥签署。凭据只留在经授权的构建及公证环境。
+2. 对 Tauri 构建的 `.app` 执行 `xcrun stapler validate "$APP"`，确认应用已公证并附有票据。用 Finder 或 `ditto` 把已附票据的应用复制到仅包含分发内容的候选暂存目录，可在其中加入指向 `/Applications` 的快捷入口。下列示例仅限已获授权的发布环境，`STAGING` 指该暂存目录，`DMG` 指独立候选目录中的全新绝对路径，`NOTARY_PROFILE` 指已配置并获准使用的公证凭据配置名称。每一步成功后再继续，尤其要确认 Apple 返回 `Accepted` 后才附票据。最终生成 SHA-256 并锁定候选字节。若同时验证更新包，应在应用签名及附票据完成后生成归档和更新签名，再独立验证清单、签名及版本。
+
+   ```sh
+   hdiutil create -srcfolder "$STAGING" -format UDZO "$DMG"
+   codesign --sign "$APPLE_SIGNING_IDENTITY" --timestamp "$DMG"
+   xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
+   # 确认 Accepted 后执行
+   xcrun stapler staple "$DMG"
+   shasum -a 256 "$DMG" > "$DMG.sha256"
+   ```
+
+3. 在具备 `stapler` 且 Gatekeeper 已启用的 macOS ARM64 验证机上，以可信来源提供的预期 Team ID 和同一候选的绝对路径运行以下命令。验证机无需签名身份、私钥或公证账号。该预检检查 DMG 与应用的 Developer ID Application 签名及团队、已附票据、Gatekeeper 判定和包内引擎文件。DMG 以只读方式临时挂载，预检不执行其中的程序。任一检查失败即退出非零；成功输出仍标记 `first_launch: unverified`。Apple 的票据或信任评估可能访问网络。
+
+   ```sh
+   shasum -a 256 "$DMG"
+   python3 -B scripts/package_desktop.py verify-dmg --image "$DMG" --notarized-team-id "$TEAM_ID"
+   ```
+
+4. 在另一台干净的受支持 macOS ARM64 机器或全新 VM 快照上，用浏览器从经批准的测试分发入口下载同一份候选 DMG，将 SHA-256 与锁定的值对照，并用 `xattr -p com.apple.quarantine "$DMG"` 确认下载隔离属性存在。测试账户应没有旧安装、旧应用数据或 Gatekeeper 放行记录，也没有预先启动的 Adaptive RSI 服务。保持 Gatekeeper 默认保护，从 Finder 挂载 DMG、拖入「应用程序」、弹出 DMG，再从「应用程序」双击打开。可接受 macOS 正常的首次打开确认；若系统要求在设置里额外放行，记为失败。验证主窗口正常加载、「本机」服务健康、应用和引擎版本均匹配预期、项目保持暂停，且通过菜单栏「退出」能停止自带服务。记录源提交、最终 DMG 的 SHA-256、公证提交状态或 ID、macOS 版本与构建号、架构和每项结果，排除凭据及运行时会话信息。记录后恢复测试快照或使用下一台干净机器重试。
+
+这套验收使用独立的候选目录。当前 `release-verify.yml` 的 GitHub 发布资产仍使用 `-adhoc.dmg` 命名及原有门禁。将公证候选接入正式资产、执行真实公证、发布到 GitHub 或部署到 AWS，都需要各自的授权。mock 通过只证明检查顺序、失败处理及兼容性；真实签名、票据和干净 Mac 首启要分别保留结果。
+
 ## 桌面平台支持矩阵
 
 `scripts/package_desktop.py` 中的 `SUPPORTED_TARGETS` 是唯一来源；`python3 -B scripts/package_desktop.py --print-support-matrix` 输出同一矩阵的 JSON 且不触发构建。打包入口按当前 `system`/`machine` 校验目标，未支持的组合以清晰错误退出（退出码 2 或 `ValueError`），不会静默产出资产。表中「已验证」表示存在可复核的构建或校验证据，「部分」表示只覆盖部分环节，仍需人工确认。

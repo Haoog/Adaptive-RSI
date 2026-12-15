@@ -154,7 +154,7 @@ if(window.__TAURI_INTERNALS__){
     :t('连接服务器时粘贴 HTTPS 认证地址。账号和项目保留在运行机器，关闭客户端不会停止服务器任务。');
    input.placeholder=sshTunnel?'http://127.0.0.1:6090/?token=…':'https://rsi.example.com/?token=…';
   }
-  mode.onchange=()=>{if(mode.disabled)return;input.value='';showConnectionError('');updateConnectionMode();};
+  mode.onchange=()=>{if(mode.disabled)return;showConnectionError('');updateConnectionMode();};
   async function change(args){
    if(connect.disabled)return;
    changing=true;

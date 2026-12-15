@@ -3,6 +3,12 @@ import json
 import re
 from urllib.parse import urlsplit
 
+from .engine_adapters import CLAUDE_TOKEN, PI_TOKEN, ENGINES, engine_for
+
+
+class WriteNotEnabled(ValueError):
+    code = "write_not_enabled"
+
 
 class InvalidDeploymentHealth(ValueError):
     # Health URL cannot supply a usable origin or port.
@@ -14,6 +20,10 @@ BUILTIN_PROVIDERS = [
     {"id": "opencode", "name": "OpenCode", "protocol": "opencode", "base_url": "", "env_key": ""},
     {"id": "ollama", "name": "Ollama", "protocol": "ollama", "base_url": "http://127.0.0.1:11434", "env_key": ""},
     {"id": "lmstudio", "name": "LM Studio", "protocol": "chat_completions", "base_url": "http://127.0.0.1:1234/v1", "env_key": ""},
+    {"id": "claude_code", "name": "Claude Code CLI", "protocol": "claude_code", "base_url": "",
+     "env_key": CLAUDE_TOKEN, "credential": "env"},
+    {"id": "pi", "name": "pi CLI", "protocol": "pi", "base_url": "",
+     "env_key": PI_TOKEN, "credential": "env"},
 ]
 
 DEFAULTS = {
@@ -22,6 +32,7 @@ DEFAULTS = {
     "schedule": {"light_minutes": 60, "issues_minutes": 60, "deep_minutes": 60,
                  "weight": 1, "working_hours": [0, 24], "timezone": "Asia/Shanghai"},
     "providers": [],
+    "cli_writes": {"claude_code": False, "pi": False},
     "models": {
         "analysis": {"provider": "openai", "model": "gpt-6.1-sol", "effort": "high", "fallback": None},
         "planning": {"provider": "openai", "model": "gpt-6.1-sol", "effort": "high", "fallback": None},
@@ -60,7 +71,8 @@ DEFAULTS = {
     "environment": {"seed_paths": [], "setup": [], "max_seed_mb": 1024},
     "evolution": {"enabled": True, "every_completed": 5, "auto_promote": True,
                   "min_cases_per_split": 3, "repeats": 2, "max_calls": 0,
-                  "max_cost_ratio": 1.25, "max_holdout_uses": 3, "ablation_cases": 1,
+                  "max_cost_ratio": 1.25, "max_holdout_uses": 3, "ablation_cases": 0,
+                  "allow_synthetic_promotion": False,
                   "monitor_tasks": 5, "archive_limit": 50},
 }
 
@@ -163,7 +175,7 @@ def _validate(config, *, _ignore_invalid_health_urls=False):
         raise ValueError("Invalid command timeout: command_seconds must be 60..86400")
     if any(not 0 <= config['limits'][key] <= 1048576 for key in ('min_free_disk_mb', 'min_available_memory_mb')):
         raise ValueError('Resource admission thresholds must be 0..1048576 MiB')
-    providers = {"openai", "ollama", "lmstudio", "opencode"}
+    providers = {p["id"] for p in BUILTIN_PROVIDERS}
     if len(config["providers"]) > 100:
         raise ValueError("Too many model providers")
     for provider in config["providers"]:
@@ -184,7 +196,10 @@ def _validate(config, *, _ignore_invalid_health_urls=False):
             raise ValueError("Provider requires a short display name")
         if provider["env_key"] and not re.fullmatch(r"[A-Z_][A-Z0-9_]*", provider["env_key"]):
             raise ValueError("env_key must be an environment variable name, not a secret")
-        if provider.get("protocol", "codex") not in ["codex", "responses", "chat_completions", "anthropic", "gemini", "ollama"]:
+        if provider["env_key"] in (CLAUDE_TOKEN, PI_TOKEN):
+            raise ValueError("CLI credentials are reserved for their own CLI")
+        adapter = ENGINES.get(provider.get("protocol", "codex"))
+        if not adapter or not adapter.configurable:
             raise ValueError("Unsupported model protocol")
         mode = provider.get("credential", "env")
         if mode not in ["env", "keychain", "session", "file", "none"]:
@@ -194,6 +209,7 @@ def _validate(config, *, _ignore_invalid_health_urls=False):
                 raise ValueError("Stored credentials require a reference, not an environment variable or key")
         elif provider.get("secret_ref"):
             raise ValueError("Unexpected credential reference")
+    engines = {p["id"]: engine_for(p.get("protocol", "codex")) for p in BUILTIN_PROVIDERS + config["providers"]}
     for role, route in config["models"].items():
         for item in [route, route.get("fallback")]:
             if item is None:
@@ -205,7 +221,14 @@ def _validate(config, *, _ignore_invalid_health_urls=False):
                 raise ValueError("Unknown model provider for " + role)
             if item is not route and item.get("fallback") is not None:
                 raise ValueError("Nested fallback routes are not supported")
-            if item.get("provider") == "opencode":
+            adapter = engines[item.get("provider", "openai")]
+            if role not in adapter.roles(config):
+                raise WriteNotEnabled("write_not_enabled: " + adapter.protocol + " / " + role)
+            if adapter.protocol in ("claude_code", "pi") and item.get("effort") != "default":
+                raise ValueError("default_effort_required: " + adapter.protocol)
+            if adapter.protocol == "pi" and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", item["model"]):
+                raise ValueError("pi requires a plain Anthropic model ID")
+            if adapter.protocol == "opencode":
                 if "/" not in item["model"]:
                     raise ValueError("OpenCode model requires provider/model")
                 if not isinstance(item.get("effort"), str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", item["effort"]):
@@ -338,6 +361,7 @@ def _validate(config, *, _ignore_invalid_health_urls=False):
             raise ValueError("Invalid check arguments")
         relative_path(check.get("cwd", "."))
     evo = config["evolution"]
+    # 保留旧配置的加载范围；付费试验准入在 evolution 中另行检查晋升可行性。
     for key in ["every_completed", "min_cases_per_split", "repeats",
                 "max_holdout_uses", "monitor_tasks", "archive_limit"]:
         if not 1 <= evo[key] <= 1000:
@@ -382,6 +406,18 @@ def fingerprint(value):
 
 def compatibility(config):
     evidence = {key: config[key] for key in ["models", "providers", "review", "sandbox", "checks", "environment"]}
+    # 提案模型只生成候选，不参与生产执行。检查覆盖范围则直接影响证据。
+    evidence["models"] = {role: model for role, model in config["models"].items() if role != "evolution"}
+    evidence["detected_checks"] = check_detection_enabled(config)
     if config.get("validation", {}).get("controls"):
         evidence["validation"] = config["validation"]
     return fingerprint(evidence)
+
+
+def check_detection_enabled(config):
+    return config.get("detected_checks", True)
+
+
+def check_compatibility(config):
+    return fingerprint({"config": compatibility(config),
+                        "detected_checks": check_detection_enabled(config)})

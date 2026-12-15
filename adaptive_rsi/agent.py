@@ -7,6 +7,7 @@ import shutil
 import time
 from pathlib import Path
 
+from .engine_adapters import EngineError, engine_for
 from .process import Cancelled, Sandbox, capture_cancel, run_process
 
 
@@ -20,6 +21,7 @@ REVIEW_AREAS = ["correctness", "security", "maintainability", "architecture", "t
 VERDICT = {"type": "string", "enum": ["pass", "fail", "insufficient_evidence"]}
 SCHEMAS = {
     "probe": object_schema({"summary": TEXT}),
+    "delegation": object_schema({"conclusion": TEXT, "evidence_refs": STRINGS, "uncertainties": STRINGS}),
     "analysis": object_schema({"findings": {"type": "array", "items": object_schema({
         "title": TEXT, "body": TEXT, "path": TEXT, "quote": TEXT,
         "acceptance": STRINGS, "priority": {"type": "integer"}})}}),
@@ -243,6 +245,8 @@ def model_capabilities(model, protocol="", override=None):
         result.update(max_output_tokens=min(result["max_output_tokens"], 32768),
                       efforts=["default", "low", "medium", "high", "xhigh", "max"],
                       source="inferred_family", confidence="heuristic", evidence="heuristic")
+    if protocol in ("claude_code", "pi"):
+        result["efforts"] = ["default"]
     if override is not None:
         limits = normalize_capability_override(override)
         context_tokens = limits.get("context_tokens", result["context_tokens"])
@@ -362,13 +366,24 @@ class CodexAgent:
     def __init__(self, store):
         self.store = store
 
+    def delegation_runner(self, project, run, config, budget, cancel=None):
+        """Each child gets one request, a fresh empty sandbox and a projected evidence packet."""
+        import tempfile
+        from .delegation import DelegationRunner
+        def transport(role, snapshot, capabilities, limit, cancelled):
+            route = config["models"]["review" if role == "reviewer" else "analysis"]
+            child = {**config, "models": {"delegation": {**route, "fallback": None}}}
+            prompt = ("Act as a read-only " + role + ". Use only this frozen evidence. "
+                      "Report conclusion, evidence_refs and uncertainties.\n" + json.dumps(snapshot))
+            protected = [p["path"] for p in self.store.query("SELECT path FROM projects WHERE path IS NOT NULL")]
+            with tempfile.TemporaryDirectory(dir=self.store.root) as workspace:
+                response = self.invoke("delegation", prompt, workspace, project, run, child, cancelled, protected)
+            return {**response, "usage": 1}
+        return DelegationRunner(run, budget, transport, cancel)
+
     @staticmethod
     def available(provider):
-        protocol = provider.get("protocol", "codex")
-        if protocol in ["codex", "codex_login", "opencode"]:
-            return bool(shutil.which("opencode" if protocol == "opencode" else "codex") or
-                        platform.system() == "Linux" and shutil.which("docker"))
-        return True
+        return engine_for(provider.get("protocol", "codex")).available()
 
     def invoke(self, role, prompt, workspace, project, run, config, cancel=None, protected=()):
         from .provider_health import ModelFailure, ProviderHealth, error_code, provider_text_code
@@ -376,8 +391,24 @@ class CodexAgent:
         health = ProviderHealth(self.store)
         primary = config["models"][role]
         routes = [primary] + ([primary["fallback"]] if primary.get("fallback") else [])
+        # Reject a forbidden primary or fallback even before a health cooldown
+        # can redirect execution. Frozen runs may predate config validation.
+        from .config import BUILTIN_PROVIDERS
+        providers = {p["id"]: p for p in [*BUILTIN_PROVIDERS, *config["providers"]]}
+        for route in routes:
+            provider = providers.get(route.get("provider", "openai"))
+            if provider:
+                engine_for(provider.get("protocol", "codex")).require_role(role, config)
+        if role in ("implementation", "implementer") and hasattr(self.store, "connect"):
+            from .graph_engine import ExecutionGraph
+            ExecutionGraph(self.store, run, project).ensure_writable()
+        from .adaptive_routing import assigned_calls, before_invoke, fallback_assignment
+        decision = None
+        if hasattr(self.store, "catalog_entry"):
+            routes, decision = before_invoke(self.store, health, project, run, role, prompt, config, providers,
+                                             routes, with_decision=True)
         workspace_before = (workspace_signature(workspace, config["limits"]["max_output_mb"] * 1024 * 1024)
-                            if role == "implementation" and len(routes) > 1 else None)
+                            if role in ("implementation", "implementer") and len(routes) > 1 else None)
         primary_failure = None
         for index, route in enumerate(routes):
             provider_id = route.get("provider", "openai")
@@ -385,7 +416,8 @@ class CodexAgent:
             try:
                 attempt = health.require(config, provider_id, project, route["model"])
                 effective = {**config, "models": {**config["models"], role: {**route, "fallback": None}}}
-                result = self._invoke(role, prompt, workspace, project, run, effective, cancel, protected)
+                with assigned_calls(decision):
+                    result = self._invoke(role, prompt, workspace, project, run, effective, cancel, protected)
             except Exception as exc:
                 exc.provider_id = provider_id
                 exc.role = role
@@ -408,11 +440,26 @@ class CodexAgent:
                     unavailable = True
                 can_fallback = (index + 1 < len(routes) and unavailable and
                                 getattr(exc, "fallback_allowed", True))
+                unknown_request = (can_fallback and code in ("timeout", "connection") and not getattr(exc, "local_admission", False)
+                                   and getattr(exc, "request_outcome", None) is None and hasattr(self.store, "one")
+                                   and self.store.one("SELECT 1 FROM calls WHERE project=? AND run=? AND role=? "
+                                                      "AND provider=? AND remote_attempt=1 AND state='failed' "
+                                                      "AND usage_known=0", (project, run, role, provider_id)))
+                if can_fallback and (unknown_request or getattr(exc, "request_outcome", None) == "unknown" or
+                                     getattr(exc, "possibly_billed", False) or getattr(exc, "retry_may_duplicate", False)
+                                     or getattr(exc, "settlement_unknown", False) or getattr(exc, "workspace_written", False)):
+                    # Preserve local cooldown diagnostics without reserving or sending a second call.
+                    backup = routes[index + 1].get("provider", "openai")
+                    state = health.status(config, backup, project)
+                    if state.get("retry_at", 0) > time.time():
+                        exc.fallback_admission = "rate_limit"
+                    raise
                 if can_fallback and workspace_before is not None and \
                         workspace_signature(workspace, config["limits"]["max_output_mb"] * 1024 * 1024) != workspace_before:
                     raise ModelFailure("Primary implementation failed after changing the workspace; fallback refused to prevent mixing partial edits",
                                        "execution") from None
                 if can_fallback:
+                    decision = fallback_assignment(self.store, decision, routes[index + 1], code or "provider_unavailable")
                     primary_failure = exc
                     self.store.event("fallback", "Primary provider unavailable; using configured fallback", project, run)
                     continue
@@ -438,13 +485,13 @@ class CodexAgent:
         route = config["models"][role]
         from .config import BUILTIN_PROVIDERS
         provider = next((p for p in [*config["providers"], *BUILTIN_PROVIDERS] if p["id"] == route.get("provider", "openai")), None)
-        if provider and provider.get("protocol") == "opencode":
-            from .opencode import OpenCodeAgent
-            return OpenCodeAgent(self.store).invoke(role, prompt, workspace, project, run, config, route, cancel, protected)
-        if provider and provider.get("protocol", "codex") not in ["codex", "codex_login"]:
-            from .native import NativeAgent
-            return NativeAgent(self.store).invoke(role, prompt, workspace, project, run,
-                                                 config, route, provider, cancel, protected)
+        if not provider:
+            raise EngineError("unknown_provider", str(route.get("provider")))
+        adapter = engine_for(provider.get("protocol", "codex"))
+        adapter.require_role(role, config)
+        return adapter.invoke(self, role, prompt, workspace, project, run, config, route, provider, cancel, protected)
+
+    def _invoke_codex(self, role, prompt, workspace, project, run, config, route, provider, cancel, protected):
         binary = shutil.which("codex")
         container = platform.system() != "Darwin" or config["sandbox"]["backend"] == "docker"
         if not binary and not container:
@@ -477,7 +524,7 @@ class CodexAgent:
             mode = "workspace-write" if role == "implementation" else "read-only"
             argv = [binary, "-a", "never", "exec", "--ignore-user-config", "--ignore-rules",
                     "--ephemeral", "--model", route["model"]] + provider_args
-            if role == "probe":
+            if role in ("probe", "delegation"):
                 argv += ["--skip-git-repo-check"]
             if secret:
                 argv += ["-c", 'shell_environment_policy.exclude=["RSI_PROVIDER_API_KEY"]']

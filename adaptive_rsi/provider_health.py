@@ -120,7 +120,10 @@ def cli_failure(backend, result):
 
 
 def connection_key(config, provider_id, project, model=None, root=None):
-    provider = next((p for p in config["providers"] if p["id"] == provider_id), {"id": provider_id})
+    from .config import BUILTIN_PROVIDERS
+    # Scope CLI OAuth health to the credential epoch, like HTTP credentials.
+    providers = list(config["providers"]) + [p for p in BUILTIN_PROVIDERS if p.get("env_key")]
+    provider = next((p for p in providers if p["id"] == provider_id), {"id": provider_id})
     fields = {k: v for k, v in provider.items() if k != "name"}
     if root is not None:
         from .credentials import Credentials

@@ -806,32 +806,59 @@ window.RSIExperience = (() => {
       const revisions = el("details");
       revisions.append(el("summary", t("需求修订记录")));
       function appendRevisions(items) {
-      for (const revision of items) {
-        const item = el("details");
-        item.append(el("summary", stamp(revision.created) + " · " + revision.supplement));
-        let loaded = false, loading = false;
-        item.addEventListener("toggle", () => {
-          if (!item.open || loaded || loading) return;
-          loading = true;
-          safe(async () => {
+        for (const revision of items) {
+          const item = el("details");
+          const summary = el("summary", stamp(revision.created) + " · " + revision.supplement);
+          const status = el("div", undefined, "muted");
+          status.setAttribute("role", "status");
+          const content = el("div");
+          const retry = action(t("重试加载修订详情"), loadRevision, "text-button");
+          retry.hidden = true;
+          item.append(summary, status, content, retry);
+          let loaded = false, loading = false;
+          const active = () => current() && item.isConnected;
+          async function loadRevision() {
+            if (!item.open || loaded || loading || !active()) return;
+            loading = true;
+            retry.setAttribute("aria-disabled", "true");
+            status.textContent = "";
+            status.className = "muted";
+            const timer = setTimeout(() => {
+              if (active()) status.textContent = t("正在加载修订详情…");
+            }, 350);
             try {
-              const detail = await api("task-revision?id=" + encodeURIComponent(revision.id) + "&project=" + encodeURIComponent(task.project));
-              if (!current()) return;
-              if (!detail.snapshot_available) item.append(el("p", t("旧修订缺少修改后快照，保留原始补充记录。")));
+              const detail = await api("task-revision?id=" + encodeURIComponent(revision.id) + "&project=" + encodeURIComponent(task.project), undefined, {current: active});
+              if (!active()) return;
+              if (!detail.snapshot_available) content.append(el("p", t("旧修订缺少修改后快照，保留原始补充记录。")));
               else {
-                item.append(el("p", t("旧候选已失效，后续运行将重新验证。")));
-                if (detail.diff !== null) item.append(el("pre", detail.diff));
-                else item.append(el("p", t("差异行数较多，请对照完整的修改前后内容。")));
+                content.append(el("p", t("旧候选已失效，后续运行将重新验证。")));
+                if (detail.diff !== null) content.append(el("pre", detail.diff));
+                else content.append(el("p", t("差异行数较多，请对照完整的修改前后内容。")));
                 for (const [label, value] of [["修改前需求", detail.previous_body], ["修改后需求", detail.after_body]]) {
-                  const raw = el("details");raw.append(el("summary", t(label)), el("pre", value));item.append(raw);
+                  const raw = el("details");raw.append(el("summary", t(label)), el("pre", value));content.append(raw);
                 }
               }
               loaded = true;
-            } finally { loading = false; }
+              status.className = "sr-only";
+              status.textContent = t("修订详情已加载。");
+              if (document.activeElement === retry) summary.focus();
+              retry.hidden = true;
+            } catch {
+              if (!active()) return;
+              status.className = "form-error";
+              status.textContent = t("修订详情加载失败。");
+              retry.hidden = false;
+            } finally {
+              clearTimeout(timer);
+              loading = false;
+              if (active()) retry.removeAttribute("aria-disabled");
+            }
+          }
+          item.addEventListener("toggle", () => {
+            if (retry.hidden) void loadRevision();
           });
-        });
-        revisions.append(item);
-      }
+          revisions.append(item);
+        }
       }
       appendRevisions(metadata.revisions);
       let revisionBefore = metadata.revisions_next_before, revisionsLoading = false;
@@ -1360,18 +1387,29 @@ window.RSIExperience = (() => {
         field.value = saved.url;
         field.className = "rotate-url";
         field.setAttribute("aria-label", t("新的认证链接"));
+        const status = el("div");
+        status.setAttribute("role", "status");
+        let copying = false;
         const copy = action(t("复制链接"), async () => {
+          if (copying) return;
+          copying = true;
+          status.textContent = "";
+          let copied = false;
           try {
             await navigator.clipboard.writeText(saved.url);
-            copy.textContent = t("已复制");
+            copied = true;
           } catch {
+            if (!rotated.open) return;
+            field.focus();
             field.select();
-            document.execCommand("copy");
-            copy.textContent = t("已复制");
+            try { copied = document.execCommand("copy") === true; } catch { /* Keep the link selected. */ }
+          } finally {
+            copying = false;
           }
+          if (rotated.open) status.textContent = copied ? t("已复制") : t("无法自动复制。请手动复制已选中的链接。");
         }, "text-button");
         const note = el("p", t("已轮换。请立即保存新的认证链接，旧链接已失效："));
-        rotated.append(note, field, copy);
+        rotated.append(note, field, copy, status);
         field.focus();
         field.select();
       } finally {
@@ -2030,26 +2068,49 @@ window.RSIProduct = (() => {
     const host=$('checks-editor');if(!host)return;
     let checks;try{checks=JSON.parse($('checks-json').value||'[]');}catch{return;}
     host.replaceChildren();
-    checks.forEach((check,index)=>{
-      const card=el('fieldset',undefined,'check-editor-row');card.append(el('legend',t('固定检查')+' '+(index+1)));
+    checks.forEach(check=>{
+      const card=el('fieldset',undefined,'check-editor-row');card.append(el('legend'));
       for(const [key,label,value] of [['name','检查名称',check.name||''],['cwd','运行目录',check.cwd??'.']]){
         const wrap=el('label',t(label)),input=el('input');input.value=value;input.dataset.checkField=key;
-        input.setAttribute('aria-label',t(label)+' '+(index+1));wrap.append(input);card.append(wrap);
+        wrap.append(input);card.append(wrap);
         input.addEventListener('input',syncEditor);
       }
       const args=el('div',undefined,'check-arguments');
       const addArgument=value=>{
         const row=el('div',undefined,'check-argument'),label=el('label'),input=el('textarea');
-        const number=args.children.length,title=number===0?'执行程序':'独立参数';
-        label.append(el('span',t(title)+' '+(number||'')));input.value=value;input.rows=2;input.spellcheck=false;input.dataset.checkArg='';input.setAttribute('aria-label',t(title)+' '+(index+1)+' / '+(number+1));
-        label.append(input);row.append(label);input.addEventListener('input',syncEditor);
-        if(number)row.append(action(t('删除参数'),()=>{row.remove();syncEditor();},'text-button'));args.append(row);
+        label.append(el('span'),input);input.value=value;input.rows=2;input.spellcheck=false;input.dataset.checkArg='';
+        row.append(label);input.addEventListener('input',syncEditor);
+        if(args.children.length)row.append(action(t('删除参数'),()=>{
+          const next=row.nextElementSibling||row.previousElementSibling;
+          row.remove();numberChecks(host);syncEditor();next.querySelector('textarea').focus();
+        },'text-button'));
+        args.append(row);
       };
       for(const argument of check.argv||[''])addArgument(argument);
-      card.append(args,action(t('添加参数'),()=>{addArgument('');syncEditor();args.lastElementChild.querySelector('textarea').focus();},'button'));
-      card.append(action(t('删除检查'),()=>{card.remove();syncEditor();},'text-button'));host.append(card);
+      card.append(args,action(t('添加参数'),()=>{addArgument('');numberChecks(host);syncEditor();args.lastElementChild.querySelector('textarea').focus();},'button'));
+      card.append(action(t('删除检查'),()=>{
+        const next=card.nextElementSibling||card.previousElementSibling;
+        card.remove();numberChecks(host);syncEditor();
+        if(next)next.querySelector('input').focus();
+        else {renderEditor();$('checks-add').focus();}
+      },'text-button'));host.append(card);
     });
+    numberChecks(host);
     if(!checks.length)host.append(el('p',t('未指定固定检查，将按项目自动识别；识别不到时会阻塞交付。'),'muted'));
+  }
+  function numberChecks(host) {
+    [...host.querySelectorAll('fieldset')].forEach((card,index)=>{
+      const checkNumber=index+1;
+      card.querySelector('legend').textContent=t('固定检查')+' '+checkNumber;
+      for(const [key,label] of [['name','检查名称'],['cwd','运行目录']]){
+        card.querySelector('[data-check-field="'+key+'"]').setAttribute('aria-label',t(label)+' '+checkNumber);
+      }
+      [...card.querySelectorAll('.check-argument')].forEach((row,number)=>{
+        const title=number===0?t('执行程序'):t('独立参数');
+        row.querySelector('span').textContent=number ? title+' '+number : title;
+        row.querySelector('textarea').setAttribute('aria-label',number ? title+' '+checkNumber+' / '+number : title+' '+checkNumber);
+      });
+    });
   }
   function syncEditor() {
     const checks=[...$('checks-editor').querySelectorAll('fieldset')].map(card=>{

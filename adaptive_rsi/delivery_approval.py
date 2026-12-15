@@ -89,6 +89,10 @@ def details(store, run, config):
         event = store.one("SELECT created FROM events WHERE run=? AND kind='pr' ORDER BY seq LIMIT 1", (run_id,))
         receipt = {**receipt, "pr": result["pr"], "merged_sha": result.get("merged_sha"),
                    "time": event['created'] if event else None}
+        for key in ("pr_versions", "remote_merged", "merged_initial_candidate", "merged_verified_candidate", "includes_external_changes",
+                    "human_takeover", "merge_target_verified"):
+            if key in result:
+                receipt[key] = result[key]
     elif records.get("delivery-push") or records.get("delivery-generation-pr"):
         state = "reconciliation"
     elif approval and (run["state"] != "awaiting_approval" or approval.get("version") != current):

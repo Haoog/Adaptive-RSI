@@ -1,6 +1,7 @@
 export function buildConfig(versionSource, env, platform) {
   const version = versionSource.match(/__version__ = "([^"]+)"/)[1];
-  const config = {version};
+  const frontendDist = env.RSI_DESKTOP_UI === 'classic' ? '../../adaptive_rsi/web' : '../ui/dist';
+  const config = {version, build: {frontendDist}};
   const updaterPublicKey = env.RSI_UPDATER_PUBLIC_KEY;
   if (updaterPublicKey) {
     if (!env.TAURI_SIGNING_PRIVATE_KEY) throw new Error('Signed updater builds require TAURI_SIGNING_PRIVATE_KEY');

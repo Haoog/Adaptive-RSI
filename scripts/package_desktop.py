@@ -29,6 +29,7 @@ FULL_BUILD_FILES = {
     "scripts/package_desktop.py",
     "scripts/sbom.py",
     "scripts/test_updater_signing.py",
+    "scripts/upgrade_harness.py",
 }
 
 # Explicit desktop platform support matrix. This is the single source of truth
@@ -203,29 +204,70 @@ def smoke_bundled_engine(binary, timeout=30):
                     stream.close()
 
 
-def verify_macos_dmg(image, mountpoint):
-    """Verify the disk image, app signature and bundled engine inside it."""
+def developer_id_requirement(team_id):
+    if not re.fullmatch(r"[A-Z0-9]{10}", team_id):
+        raise ValueError("Expected a 10-character Apple Team ID")
+    # Apple's Developer ID intermediate and Developer ID Application leaf markers.
+    return ('anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists '
+            'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists '
+            f'and certificate leaf[subject.OU] = "{team_id}"')
+
+
+def verify_macos_dmg(image, mountpoint, *, notarized_team_id=None):
+    """Check the existing CI bundle or assess a final notarized release candidate."""
+    requirement = (developer_id_requirement(notarized_team_id)
+                   if notarized_team_id is not None else None)
     image = Path(image)
     mountpoint = Path(mountpoint)
     if not image.is_file() or image.is_symlink():
         raise ValueError("Expected a regular macOS disk image")
     mountpoint.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["hdiutil", "verify", str(image)], check=True)
-    subprocess.run(
-        ["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", str(mountpoint), str(image)],
-        check=True,
-    )
+    hdiutil = "hdiutil"
+    codesign = "codesign"
+    attach_options = ["-nobrowse", "-readonly"]
+    if requirement:
+        require_supported_target()
+        image = image.resolve()
+        hdiutil = "/usr/bin/hdiutil"
+        codesign = "/usr/bin/codesign"
+        attach_options.append("-noautoopen")
+        status = subprocess.check_output(["/usr/sbin/spctl", "--status"],
+                                         stderr=subprocess.STDOUT, text=True, timeout=30)
+        if status.strip() != "assessments enabled":
+            raise ValueError("Gatekeeper assessments must be enabled")
+        subprocess.run([codesign, "--verify", "--strict", "-R", requirement, str(image)],
+                       check=True, stdout=sys.stderr, timeout=120)
+        subprocess.run(["/usr/bin/xcrun", "stapler", "validate", str(image)],
+                       check=True, stdout=sys.stderr, timeout=120)
+        subprocess.run(["/usr/sbin/spctl", "--assess", "--type", "open", "--context",
+                        "context:primary-signature", str(image)],
+                       check=True, stdout=sys.stderr, timeout=120)
+    subprocess.run([hdiutil, "verify", str(image)], check=True, stdout=sys.stderr)
+    subprocess.run([hdiutil, "attach", *attach_options, "-mountpoint", str(mountpoint), str(image)],
+                   check=True, stdout=sys.stderr)
     try:
         apps = sorted(path for path in mountpoint.glob("*.app") if path.is_dir() and not path.is_symlink())
         if len(apps) != 1:
             raise ValueError("Expected exactly one app in the macOS disk image")
         app = apps[0]
         engine = app / "Contents/MacOS/adaptive-rsi-engine"
-        subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
+        subprocess.run([codesign, "--verify", "--deep", "--strict", str(app)], check=True, timeout=120)
+        if requirement:
+            app_requirement = requirement + ' and identifier "io.adaptive-rsi.desktop"'
+            subprocess.run([codesign, "--verify", "--strict", "-R", app_requirement, str(app)],
+                           check=True, stdout=sys.stderr, timeout=120)
+            subprocess.run(["/usr/bin/xcrun", "stapler", "validate", str(app)],
+                           check=True, stdout=sys.stderr, timeout=120)
+            subprocess.run(["/usr/sbin/spctl", "--assess", "--type", "execute", str(app)],
+                           check=True, stdout=sys.stderr, timeout=120)
+            if not engine.is_file() or engine.is_symlink():
+                raise ValueError("Expected one regular bundled engine executable")
+            return {"app": app.name, "assessment": "notarized-preflight",
+                    "team_id": notarized_team_id, "first_launch": "unverified"}
         version = subprocess.check_output([str(engine), "--version"], text=True, timeout=30).strip()
         return {"app": app.name, "engine_version": version}
     finally:
-        subprocess.run(["hdiutil", "detach", str(mountpoint)], check=True)
+        subprocess.run([hdiutil, "detach", str(mountpoint)], check=True, stdout=sys.stderr)
 
 
 def package_desktop(bundle_dir=BUNDLE_DIR, output_dir=OUTPUT_DIR, version=None,
@@ -358,9 +400,13 @@ def main():
     parser.add_argument("--event", default="pull_request")
     parser.add_argument("binary", nargs="?")
     parser.add_argument("--image")
+    parser.add_argument("--notarized-team-id", metavar="TEAM_ID",
+                        help="verify-dmg only: require Developer ID, stapled tickets and Gatekeeper acceptance")
     parser.add_argument("--print-support-matrix", action="store_true",
                         help="print the desktop platform support matrix as JSON and exit")
     args = parser.parse_args()
+    if args.notarized_team_id is not None and (args.action != "verify-dmg" or args.print_support_matrix):
+        parser.error("--notarized-team-id requires verify-dmg")
     if args.print_support_matrix:
         print(json.dumps(support_matrix(), ensure_ascii=False))
         return
@@ -373,8 +419,13 @@ def main():
     elif args.action == "verify-dmg":
         if not args.image:
             parser.error("verify-dmg requires --image")
-        with tempfile.TemporaryDirectory(prefix="rsi-dmg-verify-") as directory:
-            print(json.dumps(verify_macos_dmg(args.image, Path(directory) / "mount"), ensure_ascii=False))
+        try:
+            with tempfile.TemporaryDirectory(prefix="rsi-dmg-verify-") as directory:
+                result = verify_macos_dmg(args.image, Path(directory) / "mount",
+                                          notarized_team_id=args.notarized_team_id)
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            parser.exit(1, f"DMG verification failed: {error}\n")
+        print(json.dumps(result, ensure_ascii=False))
     else:
         status = support_status(platform.system(), platform.machine())
         if not status["supported"]:

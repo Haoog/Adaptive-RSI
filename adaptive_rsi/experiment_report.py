@@ -1,14 +1,14 @@
 """Descriptive comparisons preserve unknown usage and independent case families."""
 import math
 
-from .evolution import CONCLUSIVE_DECISIONS, arm_decision
+from .evolution import CONCLUSIVE_DECISIONS, arm_decision, paired_summary
 
 
 def measurement(value):
     return value if type(value) in (int, float) and 0 <= value <= 10**15 and math.isfinite(value) else None
 
 
-def comparison(trials):
+def comparison(trials, repeats=None):
     complete = []
     cohorts = {}
     for row in trials:
@@ -25,9 +25,7 @@ def comparison(trials):
         stratum = row.get('stratum')
         size = stratum[1] if isinstance(stratum, list) and len(stratum) == 2 and isinstance(stratum[1], str) else 'unknown'
         key = tuple(row.get(key) if isinstance(row.get(key), str) else 'unknown' for key in ('source', 'split')) + (size,)
-        families = cohorts.setdefault(key, {})
-        outcome = 'no_change' if no_change else decisions if conclusive else None
-        families.setdefault(row['case'], set()).add(outcome)
+        cohorts.setdefault(key, []).append(row)
     totals = {}
     for variant in ('stable', 'candidate'):
         tokens = [measurement(row[variant].get('tokens')) if row[variant].get('usage_known') is True else None for row in complete]
@@ -39,20 +37,13 @@ def comparison(trials):
     token_ratio = totals['candidate']['tokens'] / totals['stable']['tokens'] if token_known and totals['stable']['tokens'] > 0 else None
     latency_ratio = totals['candidate']['seconds'] / totals['stable']['seconds'] if latency_known and totals['stable']['seconds'] > 0 else None
     rows = []
-    for (source, split, size), families in sorted(cohorts.items()):
-        wins = losses = ties = 0
-        for family in families.values():
-            if 'no_change' in family:
-                continue
-            if ('pass', 'fail') in family:
-                losses += 1
-            elif None not in family:
-                wins += ('fail', 'pass') in family
-                ties += ('fail', 'pass') not in family
-        counted = wins + losses + ties
+    for (source, split, size), group in sorted(cohorts.items()):
+        summary = paired_summary(group, repeats)
+        counts = {name: summary[name] for name in
+                  ('wins', 'consistent_wins', 'partial_wins', 'any_improvement', 'losses', 'ties')}
+        counted = counts['any_improvement'] + counts['losses'] + counts['ties']
         if counted:
-            rows.append({'source': source, 'split': split, 'size': size, 'families': counted,
-                         'wins': wins, 'losses': losses, 'ties': ties})
+            rows.append({'source': source, 'split': split, 'size': size, 'families': counted, **counts})
     return {'unit': 'tokens_not_currency', 'trials': len(complete), 'incomplete_trials': len(trials) - len(complete),
             'totals': totals, 'token_ratio': token_ratio, 'latency_ratio': latency_ratio,
             'cost_state': 'unknown_usage' if not token_known else 'zero_baseline' if token_ratio is None else 'known',

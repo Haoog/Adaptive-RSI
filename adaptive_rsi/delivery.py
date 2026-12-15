@@ -3,8 +3,10 @@ import html
 import hashlib
 import re
 import time
+from datetime import datetime
 from pathlib import Path
 
+from .adaptive_routing import observe_terminal
 from .config import fingerprint, merge
 from .delivery_approval import (APPROVAL_PREFIX, RUN_FIELDS, TASK_FIELDS, approval_version, authority,
                                 setting, verification_contract)
@@ -184,11 +186,129 @@ def baseline(runtime, project, config):
 # 稳定 502/504（GraphQL 网关约 10 秒上限），且满页无法证明没有下一页；受跟踪
 # PR 数量很小，逐条精确读（实测 PR #450 为 0.67 秒/9.7KB）比一次失败的批量读更可靠。
 PR_FIELDS = ("url,state,headRefOid,headRefName,headRepository,headRepositoryOwner,baseRefOid,baseRefName,"
-             "mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,mergeCommit,isDraft,comments,reviews")
+             "mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,mergeCommit,mergedAt,isDraft,comments,reviews")
+
+
+def pr_versions(outcome, policy, original=None):
+    """Keep B0 and A0 immutable when the system advances its published head."""
+    versions = _dict_field(outcome, "pr_versions")
+    if not versions:
+        initial = original if isinstance(original, dict) and original.get("head") and original.get("base") else policy
+        versions = {"base_sha": initial["base"], "initial_candidate_sha": initial["head"],
+                    "agent_revised_sha": None, "external_head_sha": None, "external_heads": [],
+                    "merge_sha": None, "post_merge_outcome": None}
+        outcome["pr_versions"] = versions
+    if policy["head"] != versions.get("initial_candidate_sha"):
+        versions["agent_revised_sha"] = policy["head"]
+    return versions
+
+
+def _observe_takeover(store, run, outcome, policy, pr, now, sealed_target):
+    """Classify the final head independently of how many open snapshots we saw."""
+    versions = pr_versions(outcome, policy)
+    head = pr.get("headRefOid")
+    external = isinstance(head, str) and bool(head) and head != policy["head"]
+    state = pr.get("state")
+    merged = state == "MERGED"
+    target_matches = sealed_target and pr.get("baseRefName", policy["branch"]) == policy["branch"]
+    if state in ("OPEN", "MERGED", "CLOSED"):
+        outcome["remote_merged"] = merged
+    if merged:
+        oid = _dict_field(pr, "mergeCommit").get("oid")
+        versions["merge_sha"] = oid if isinstance(oid, str) and oid else None
+        outcome.update(merge_target_verified=bool(target_matches),
+                       merged_initial_candidate=bool(target_matches and head == versions.get("initial_candidate_sha")),
+                       merged_verified_candidate=bool(target_matches and head == policy["head"]),
+                       includes_external_changes=external if head else None)
+    if external or (head and head == versions.get("agent_revised_sha")):
+        # A successful retry is meaningful only on the head that supplied the check.
+        passed = [str(c.get("name") or c.get("context"))[:200] for c in pr.get("statusCheckRollup") or []
+                  if isinstance(c, dict) and (c.get("name") or c.get("context"))
+                  and (c.get("conclusion") or c.get("state")) == "SUCCESS"]
+        if passed:
+            outcome["revision_checks"] = {"head": head, "passed": passed[:32]}
+        else:
+            outcome.pop("revision_checks", None)
+    if external:
+        observed = head[:64]
+        history = versions.get("external_heads")
+        history = history if isinstance(history, list) else []
+        if not history or history[-1] != observed:
+            versions["external_heads"] = [*history[-31:], observed]
+        versions["external_head_sha"] = observed
+        outcome["human_takeover"] = True
+        outcome["delivery_stale"] = stale_reason(pr, policy)
+        # Takeovers bypass actionable PR feedback. Keep bounded, version-bound observations
+        # for offline learning without generating a replan, close or merge intent.
+        requests = [{"id": r.get("id"), "head": policy["head"], "state": r["state"], "body": r["body"][:800]}
+                    for r in pr.get("reviews") or [] if isinstance(r, dict) and isinstance(r.get("body"), str)
+                    and _dict_field(r, "commit").get("oid") == policy["head"] and _feedback_author(r)
+                    and not _automated_feedback(r) and not _INLINE_SECRET.search(r["body"]) and _changes_requested(pr, r)]
+        if requests:
+            outcome["takeover_reviews"] = requests[-8:]
+    if not outcome.get("human_takeover"):
+        return False
+    # A restored head stays read-only until closure. At merge time only the
+    # actual final head determines whether the verified candidate landed.
+    if merged and head == policy["head"]:
+        return False
+    _clear_ci_inconclusive(outcome)
+    details = delivery_checks(pr)
+    if details:
+        outcome["delivery_checks"] = details
+    else:
+        outcome.pop("delivery_checks", None)
+    outcome.update(delivery_status="human_takeover", close_pending=False)
+    target = run["state"]
+    task_state = None
+    if merged:
+        outcome["merged_by_local"] = False
+        _record_github_merge_time(outcome, pr)
+        if versions["merge_sha"] and head:
+            outcome.update(merged_sha=versions["merge_sha"], merged_at=now, delivery_status="unverified_merge")
+            target, task_state = "unverified_merge", "blocked"
+        else:
+            outcome["delivery_status"] = "merge_sha_pending"
+    elif state == "CLOSED":
+        outcome["delivery_status"] = "closed"
+        target, task_state = "pr_closed", "pr_closed"
+    encoded = encode(outcome)
+    with store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        live = db.execute("SELECT state,result FROM runs WHERE id=?", (run["id"],)).fetchone()
+        if not live or live["state"] != run["state"]:
+            return True
+        if live["result"] != encoded or target != run["state"]:
+            db.execute("UPDATE runs SET state=?,result=? WHERE id=?", (target, encoded, run["id"]))
+            observe_terminal(store, run["project"], run["id"], "rejected" if target == "pr_closed" else "takeover", db=db)
+        db.execute("DELETE FROM settings WHERE key=?", ("merge-intent:" + run["id"],))
+        if task_state or run["state"] == "superseded":
+            # A prior automatic retry may already have queued the old task.
+            # A newer attempt owns its state and is never rewritten here.
+            db.execute("UPDATE tasks SET state=?,updated=? WHERE id=? AND state IN ('pr_open','queued') "
+                       "AND NOT EXISTS (SELECT 1 FROM runs WHERE task=? AND (started>? OR (started=? AND id>?)))",
+                       (task_state or "blocked", now, run["task"], run["task"],
+                        run["started"], run["started"], run["id"]))
+    store.remote_wait(run["id"], None, now)
+    return True
+
+
+def _record_github_merge_time(outcome, pr):
+    value = pr.get("mergedAt")
+    if not isinstance(value, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z", value):
+        return
+    try:
+        outcome["github_merged_at"] = datetime.fromisoformat(value[:-1] + "+00:00").timestamp()
+    except ValueError:
+        pass
 
 
 def pr_view(repo, url):
-    return json.loads(checked(["gh", "pr", "view", url, "--repo", repo, "--json", PR_FIELDS]))
+    try:
+        return json.loads(checked(["gh", "pr", "view", url, "--repo", repo, "--json", PR_FIELDS]))
+    except (ProcessError, OSError, ValueError):
+        raise RuntimeError("GitHub PR snapshot unavailable") from None
 
 
 def _pr_feedback_prefix(project, task):
@@ -200,35 +320,251 @@ BOT_LOGINS = {"github-actions", "dependabot", "renovate", "copilot-pull-request-
               "copilot", "codex", "chatgpt-codex-connector"}
 
 
-def record_pr_feedback(store, run, url, pr, actionable_ci=True):
+INLINE_REVIEW_LIMIT = 4
+INLINE_PAGE_LIMIT = 3
+INLINE_PAGE_SIZE = 20
+INLINE_COMMENT_LIMIT = 12
+INLINE_READ_SECONDS = 12
+_INLINE_REVIEW_QUERY = """
+query($id: ID!) {
+  node(id: $id) {
+    ... on PullRequestReview {
+      id url state author { __typename login } commit { oid }
+      pullRequest { url state headRefOid reviewDecision }
+    }
+  }
+}
+"""
+_INLINE_SECRET = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]+)\b"
+    r"|(\b(?:bearer\s+|[\w-]{0,64}(?:api[_-]?key|token|password|secret)['\"]?\s*[=:]\s*['\"]?))[^\s,;]+"
+    r"|https?://[^\s/]+@", re.I
+)
+_INLINE_RETRY = {"unavailable", "identity_mismatch"}
+_INLINE_DEFERRED = _INLINE_RETRY | {"review_limit"}
+_INLINE_NON_ACTIONABLE = _INLINE_DEFERRED | {"ineligible", "commit_mismatch"}
+_INLINE_COMPLETE = {"complete", "filtered_or_limited", "ineligible", "commit_mismatch", "commit_unavailable"}
+
+
+def _feedback_author(row):
+    login = _dict_field(row, "author").get("login")
+    return login.lower() if isinstance(login, str) else ""
+
+
+def _automated_feedback(row):
+    author = _dict_field(row, "author")
+    login = _feedback_author(row)
+    return (login.endswith("[bot]") or login in BOT_LOGINS or author.get("is_bot") is True or
+            author.get("isBot") is True or author.get("__typename") not in (None, "User") or
+            author.get("type") not in (None, "User") or "<!-- gh-aw-agentic-workflow:" in row["body"])
+
+
+def _changes_requested(pr, row):
+    if row.get("state") != "CHANGES_REQUESTED" or pr.get("reviewDecision") == "APPROVED":
+        return False
+    login, submitted = _feedback_author(row), row.get("submittedAt")
+    return not (login and isinstance(submitted, str) and any(
+        isinstance(other, dict) and other.get("state") == "APPROVED" and
+        _feedback_author(other) == login and isinstance(other.get("submittedAt"), str) and
+        other["submittedAt"] > submitted for other in pr.get("reviews") or []))
+
+
+def _inline_comment(row, head, login, review_id, pr_api_url):
+    body, path, comment_id = row.get("body"), row.get("path"), row.get("id")
+    author = _dict_field(row, "user")
+    if (author.get("type") != "User" or _feedback_author({"author": author}) != login or
+            row.get("pull_request_url") != pr_api_url or row.get("pull_request_review_id") != review_id or
+            row.get("original_commit_id") != head or not isinstance(body, str) or
+            not isinstance(path, str) or not path or len(path) > 1024 or
+            any(part in ("", ".", "..") for part in path.split("/")) or
+            re.search(r"[\\\x00-\x1f\x7f]", path) or _INLINE_SECRET.search(path) or
+            type(comment_id) is not int or not 0 < comment_id < 2**63 or
+            _automated_feedback({"author": author, "body": body})):
+        return None
+    text = _INLINE_SECRET.sub(lambda match: (match[1] or "") + "[redacted]", body)
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text).strip()
+    if not text:
+        return None
+    item = {"id": comment_id, "path": path, "body": text[:2000]}
+    for field in ("line", "original_line"):
+        value = row.get(field)
+        if type(value) is int and 0 < value <= 2**31 - 1:
+            item[field] = value
+    if len(text) > 2000:
+        item["truncated"] = True
+    return item
+
+
+def _read_inline_review(review, url, head, deadline, cancel):
+    """Resolve the review node to its REST ID and page the review-specific endpoint."""
+    from .discovery import _github_response
+
+    def read(args):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError("Inline review read budget exhausted")
+        return checked(["gh", "api", "--hostname", "github.com", *args], timeout=min(4, remaining), cancel=cancel)
+
+    login = _feedback_author(review)
+    try:
+        response = json.loads(read(["graphql", "-f", "query=" + _INLINE_REVIEW_QUERY, "-f", "id=" + review["id"]]))
+        node = _dict_field(_dict_field(response, "data"), "node")
+        if not isinstance(response, dict) or response.get("errors") or node.get("id") != review["id"]:
+            return {"status": "unavailable"}
+        review_url = node.get("url")
+        match = re.fullmatch(re.escape(url) + r"#pullrequestreview-([1-9][0-9]{0,18})", review_url or "")
+        if not match:
+            return {"status": "identity_mismatch"}
+        review_id = int(match[1])
+        if review_id >= 2**63:
+            return {"status": "identity_mismatch"}
+        linked_pr = _dict_field(node, "pullRequest")
+        if (linked_pr.get("url") != url or linked_pr.get("state") != "OPEN" or
+                linked_pr.get("headRefOid") != head):
+            return {"status": "identity_mismatch"}
+        if (node.get("state") != "CHANGES_REQUESTED" or linked_pr.get("reviewDecision") == "APPROVED" or
+                _dict_field(node, "author").get("__typename") != "User" or _feedback_author(node) != login):
+            return {"status": "ineligible"}
+        oid = _dict_field(node, "commit").get("oid")
+        if oid != head:
+            known_head = _dict_field(review, "commit").get("oid") == head
+            if not isinstance(oid, str) or not re.fullmatch(r"[a-f0-9]{40}", oid):
+                return {"status": "unavailable" if known_head else "commit_unavailable"}
+            return {"status": "identity_mismatch" if known_head else "commit_mismatch"}
+        owner, repository, _, number = url.split("/", 3)[3].split("/")
+        pr_path = f"repos/{owner}/{repository}/pulls/{number}"
+        endpoint = f"{pr_path}/reviews/{review_id}/comments"
+        comments = {}
+        omitted = False
+        for page in range(1, INLINE_PAGE_LIMIT + 1):
+            raw, headers, status = _github_response(read(["--include", "--method", "GET", endpoint,
+                                                         "-f", "per_page=" + str(INLINE_PAGE_SIZE),
+                                                         "-f", "page=" + str(page)]))
+            rows = json.loads(raw)
+            if status != 200 or not isinstance(rows, list) or len(rows) > INLINE_PAGE_SIZE:
+                return {"status": "unavailable"}
+            for row in rows:
+                if not isinstance(row, dict):
+                    return {"status": "unavailable"}
+                item = _inline_comment(row, head, login, review_id, "https://api.github.com/" + pr_path)
+                if item is None:
+                    omitted = True
+                elif item["id"] in comments or len(comments) < INLINE_COMMENT_LIMIT:
+                    comments[item["id"]] = item
+                else:
+                    omitted = True
+            has_next = re.search(r';\s*rel="next"', headers.get("link", ""), re.I)
+            if not has_next:
+                return {"status": "filtered_or_limited" if omitted else "complete",
+                        "comments": list(comments.values())}
+        return {"status": "filtered_or_limited", "comments": list(comments.values())}
+    except (ProcessError, OSError, ValueError, TypeError):
+        # CLI stderr, GraphQL errors and response fragments can contain credentials.
+        return {"status": "unavailable"}
+
+
+def _review_feedback_key(run, review_id):
+    prefix = _pr_feedback_prefix(run["project"], run["task"])
+    return prefix + hashlib.sha256(encode(["review", review_id]).encode("utf-8")).hexdigest()
+
+
+def _inline_feedback_key(run, url, review_id):
+    identity = encode(["inline", run["id"], url, review_id]).encode("utf-8")
+    return _pr_feedback_prefix(run["project"], run["task"]) + hashlib.sha256(identity).hexdigest()
+
+
+def _review_on_other_commit(row, head):
+    oid = _dict_field(row, "commit").get("oid")
+    return (isinstance(head, str) and isinstance(oid, str) and
+            bool(re.fullmatch(r"[a-f0-9]{40}", oid)) and oid != head)
+
+
+def _inline_review_evidence(store, run, pr, url, repo, head, cancel, now):
+    if pr.get("state") != "OPEN" or pr.get("reviewDecision") == "APPROVED":
+        return {}
+    matched = (pr.get("url") == url and pr.get("headRefOid") == head and
+               re.fullmatch(r"[a-f0-9]{40}", head) and
+               re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) and
+               re.fullmatch(r"https://github\.com/" + re.escape(repo) + r"/pull/[1-9][0-9]{0,18}", url, re.I))
+    results, pending = {}, {}
+    for row in reversed(pr.get("reviews") or []):
+        if (not isinstance(row, dict) or not isinstance(row.get("body"), str) or
+                _review_on_other_commit(row, head) or not _feedback_author(row) or
+                _automated_feedback(row) or not _changes_requested(pr, row)):
+            continue
+        review_id = row.get("id")
+        if (not isinstance(review_id, str) or not re.fullmatch(r"[A-Za-z0-9_+=/-]{1,128}", review_id) or
+                review_id in results or review_id in pending):
+            continue
+        if store.setting("handled:" + _review_feedback_key(run, review_id)) is not None:
+            continue
+        known_head = _dict_field(row, "commit").get("oid") == head
+        if not matched:
+            status = "identity_mismatch" if known_head and pr.get("headRefOid") == head else "tracking_identity_unavailable"
+            results[review_id] = {"status": status}
+            continue
+        key = _inline_feedback_key(run, url, review_id)
+        saved = _dict_field(store.setting(key), "inline_review")
+        status = saved.get("status")
+        if (saved.get("head") == head and status in _INLINE_COMPLETE and
+                not (known_head and status in {"commit_mismatch", "commit_unavailable"})):
+            results[review_id] = saved
+            continue
+        # Retry the least recently attempted reviews first. Successful reads remain
+        # available to the next round and no longer use the network budget.
+        last_attempt = store.setting("inline-review-attempt:" + key)
+        attempted_at = None
+        if isinstance(last_attempt, dict) and last_attempt.get("head") == head:
+            attempted_at = last_attempt.get("at")
+        pending[review_id] = (row, attempted_at if type(attempted_at) in (int, float) else float("-inf"))
+    deadline = time.monotonic() + INLINE_READ_SECONDS
+    for index, (review_id, (row, _)) in enumerate(sorted(pending.items(), key=lambda item: item[1][1])):
+        if index >= INLINE_REVIEW_LIMIT or time.monotonic() >= deadline:
+            results[review_id] = {"status": "review_limit"}
+            continue
+        result = _read_inline_review(row, url, head, deadline, cancel)
+        if result["status"] in _INLINE_RETRY:
+            store.put_setting("inline-review-attempt:" + _inline_feedback_key(run, url, review_id),
+                              {"head": head, "at": now})
+        results[review_id] = {**result, "head": head} if result["status"] in _INLINE_COMPLETE else result
+    return results
+
+
+def record_pr_feedback(store, run, url, pr, actionable_ci=True, inline_reviews=None, review_head=None):
     """Append distinct observations without changing task state or run evidence."""
     observations = []
+    inline_reviews = inline_reviews or {}
     for field, kind in (("comments", "comment"), ("reviews", "review")):
         for row in pr.get(field) or []:
-            if isinstance(row, dict) and isinstance(row.get("body"), str):
-                author = row.get("author") or {}
-                login = author.get("login", "").lower() if isinstance(author, dict) else ""
-                # 自动账号的评论与评审都不能驱动重排，否则一个自动评审机器人
-                # 就能反复关掉交付 PR；人类反馈照常处理。
-                if (login.endswith("[bot]") or login in BOT_LOGINS or
-                        "<!-- gh-aw-agentic-workflow:" in row["body"]):
-                    continue
-                fallback = row.get("url") or encode([author, row.get("createdAt"), row.get("submittedAt"), row.get("commit")])
-                observations.append({"kind": kind, "id": row.get("id") or fallback, "body": row["body"],
-                                     "state": row.get("state"), "url": row.get("url"),
-                                     "author": row.get("author"), "updated_at": row.get("updatedAt")})
+            if not isinstance(row, dict) or not isinstance(row.get("body"), str) or _automated_feedback(row):
+                continue
+            author = row.get("author") or {}
+            fallback = row.get("url") or encode([author, row.get("createdAt"), row.get("submittedAt"), row.get("commit")])
+            item = {"kind": kind, "id": row.get("id") or fallback, "body": row["body"],
+                    "state": row.get("state"), "url": row.get("url"),
+                    "author": row.get("author"), "updated_at": row.get("updatedAt")}
+            if kind == "review" and _dict_field(row, "commit").get("oid"):
+                item["head"] = row["commit"]["oid"]
+            actionable_review = (kind == "review" and _changes_requested(pr, row) and
+                                 not _review_on_other_commit(row, review_head or pr.get("headRefOid")))
+            if actionable_review and isinstance(item["id"], str) and item["id"] in inline_reviews:
+                item["inline_review"] = inline_reviews[item["id"]]
+                actionable_review = item["inline_review"]["status"] not in _INLINE_NON_ACTIONABLE
+            observations.append((item, actionable_review))
     for row in pr.get("statusCheckRollup") or []:
         if not isinstance(row, dict) or (row.get("conclusion") or row.get("state")) not in CHECK_TERMINAL_STATES:
             continue
         if not (row.get("name") or row.get("context")):
             continue
-        observations.append({"kind": "ci", "name": row.get("name") or row.get("context"),
-                             "state": row.get("conclusion") or row.get("state"),
-                             "url": row.get("detailsUrl") or row.get("targetUrl"),
-                             "head": pr.get("headRefOid")})
+        observations.append(({"kind": "ci", "name": row.get("name") or row.get("context"),
+                              "state": row.get("conclusion") or row.get("state"),
+                              "url": row.get("detailsUrl") or row.get("targetUrl"),
+                              "head": pr.get("headRefOid")}, False))
     prefix = _pr_feedback_prefix(run["project"], run["task"])
     actionable = []
-    for item in observations:
+    # Keep enriched reviews inside the existing planning context window when other feedback is plentiful.
+    observations.sort(key=lambda observation: "inline_review" in observation[0])
+    for item, actionable_review in observations:
         # CI 身份按运行区分：同一个 PR 反复观测不会重排，新一轮尝试仍能重排一次。
         # 非 CI 身份用 GitHub 稳定键（review/comment id，退化到 url 或提交时间戳），
         # 不纳入 body/updated_at：评审者编辑同一条评审不产生新信号，
@@ -237,17 +573,22 @@ def record_pr_feedback(store, run, url, pr, actionable_ci=True):
             identity_data = ["ci", run["id"], item["name"], item["state"]]
         else:
             identity_data = [item["kind"], item["id"]]
-        identity = prefix + hashlib.sha256(encode(identity_data).encode("utf-8")).hexdigest()
+        identity = (_review_feedback_key(run, item["id"]) if item["kind"] == "review" else
+                    prefix + hashlib.sha256(encode(identity_data).encode("utf-8")).hexdigest())
         item.update(run=run["id"], pr=url)
         payload = encode(item)
-        key = prefix + hashlib.sha256(payload.encode("utf-8")).hexdigest()
-        store.execute("INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)", (key, payload))
+        if "inline_review" in item:
+            # A retry updates the evidence for this review rather than leaving an obsolete gap in the prompt.
+            key = _inline_feedback_key(run, url, item["id"])
+            store.execute("INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                          (key, payload))
+        else:
+            key = prefix + hashlib.sha256(payload.encode("utf-8")).hexdigest()
+            store.execute("INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)", (key, payload))
         # 只有客观信号才重排：可归因的失败检查，或仍未被后续批准覆盖的修改请求。
         # 未决结论（取消/作废/启动失败）只作为后续规划的上下文，绝不触发重排与关 PR。
         # 普通评论（包括「LGTM」这类赞许）同样只作为上下文。
-        if ((item["kind"] == "ci" and actionable_ci and item["state"] in CHECK_FAILURE_STATES) or
-                (item["kind"] == "review" and item.get("state") == "CHANGES_REQUESTED" and
-                 pr.get("reviewDecision") != "APPROVED")):
+        if (item["kind"] == "ci" and actionable_ci and item["state"] in CHECK_FAILURE_STATES) or actionable_review:
             actionable.append(identity)
     return actionable
 
@@ -256,7 +597,8 @@ def pr_feedback_context(store, project, task):
     prefix = _pr_feedback_prefix(project, task)
     rows = store.query("SELECT value FROM settings WHERE key>=? AND key<? ORDER BY rowid DESC LIMIT 20", (prefix, prefix + "~"))
     result = []
-    for row in reversed(rows):
+    inline_text_remaining = 16000
+    for row in rows:
         try:
             item = json.loads(row["value"])
         except (TypeError, ValueError):
@@ -266,8 +608,23 @@ def pr_feedback_context(store, project, task):
         if isinstance(item.get("body"), str) and len(item["body"]) > 4000:
             item["body"] = item["body"][:4000]
             item["truncated"] = True
+        inline = _dict_field(item, "inline_review")
+        if isinstance(inline.get("comments"), list):
+            comments = []
+            for comment in inline["comments"]:
+                if (not isinstance(comment, dict) or not isinstance(comment.get("path"), str) or
+                        not isinstance(comment.get("body"), str)):
+                    inline["context_limited"] = True
+                    continue
+                cost = len(comment["path"]) + len(comment["body"])
+                if cost > inline_text_remaining:
+                    inline["context_limited"] = True
+                    break
+                inline_text_remaining -= cost
+                comments.append(comment)
+            inline["comments"] = comments
         result.append(item)
-    return result
+    return list(reversed(result))
 
 
 _PROTECTION_CACHE = {}
@@ -419,7 +776,7 @@ def _observe_ci_inconclusive(outcome, pr, head, now, details):
 
 def merge_gate(pr, head, base):
     if pr["headRefOid"] != head:
-        return "stale"
+        return "human_takeover" if pr["headRefOid"] else "waiting"
     if pr["baseRefOid"] != base:
         # 目标分支前进不等于候选失败：保留同一 PR，先更新分支再重跑检查。
         return "behind"
@@ -726,6 +1083,9 @@ def update_behind(runtime, project, run, outcome, policy, repo, now, pr, cancell
         newer = store.one("SELECT 1 FROM runs WHERE task=? AND (started>? OR (started=? AND id>?))",
                           (run["task"], run["started"], run["started"], run["id"]))
         fresh = pr_view(repo, outcome["pr"])
+        if (fresh.get("headRefOid") not in (policy["head"], intent["new_policy"]["head"]) and
+                _observe_takeover(store, run, outcome, policy, fresh, now, True)):
+            return "human_takeover"
         if (not live_run or live_run["state"] != "pr_open" or not task or task["state"] != "pr_open" or newer or
                 _json_object(live_run["result"]).get("pr") != outcome["pr"] or
                 not _dict_field(_json_object(live_run["config"]), "delivery").get("auto_merge") or
@@ -760,9 +1120,13 @@ def update_behind(runtime, project, run, outcome, policy, repo, now, pr, cancell
             return "waiting"
     # Do not assume a successful process exit or an exception reveals remote state.
     fresh = pr_view(repo, outcome["pr"])
-    _, pending = _reconcile_branch_update(store, run, policy, repo, fresh)
+    updated, pending = _reconcile_branch_update(store, run, policy, repo, fresh)
     if pending:
+        if (fresh.get("headRefOid") not in (policy["head"], intent["new_policy"]["head"]) and
+                _observe_takeover(store, run, outcome, policy, fresh, now, True)):
+            return "human_takeover"
         return "waiting"
+    pr_versions(outcome, updated)
     outcome.pop("delivery_update_blocked", None)
     outcome.pop("rebase_attempts", None)
     outcome.pop("rebase_retry_at", None)
@@ -896,6 +1260,8 @@ def publish(runtime, project, task, run, workspace, config):
     store = runtime.store
     approval = store.one("SELECT id,evidence FROM tasks WHERE project=? AND source='system_publish' AND body=? AND state='planning'",
                          (project["id"], run["id"]))
+    if _json_object(dict(run).get("result")).get("human_takeover"):
+        raise RuntimeError("External changes require a new verified candidate")
     if not approval or run["state"] != "awaiting_approval":
         raise RuntimeError("Publishing requires explicit approval or persisted project policy")
     try:
@@ -913,6 +1279,8 @@ def publish(runtime, project, task, run, workspace, config):
         raise RuntimeError("Publishing source identity does not match the approved run")
 
     def authorize_write():
+        from .graph_engine import ExecutionGraph
+        ExecutionGraph(store, run["id"], project["id"]).ensure_writable()
         live = runtime.config(project["id"])
         job = store.one("SELECT * FROM runs WHERE task=? AND ended IS NULL", (approval["id"],))
         pending = store.one("SELECT * FROM tasks WHERE id=?", (approval["id"],))
@@ -1118,6 +1486,7 @@ def publish(runtime, project, task, run, workspace, config):
             if not isinstance(receipt, dict):
                 receipt = {}
             receipt["pr"] = url
+            pr_versions(receipt, binding)
             state = "superseded" if original["state"] == "superseded" else "pr_open"
             if state == "superseded":
                 receipt.update(replanned=True, close_pending=True)
@@ -1252,6 +1621,8 @@ def _supersede_pr(store, run, outcome, task_state, now, feedback_keys=None):
                        (task_state, now, run["task"], run["task"], run["started"], run["started"], run["id"]))
             # 转为关闭流程：此前记录的自动合并意图随之作废，同事务内清理。
             db.execute("DELETE FROM settings WHERE key=?", ("merge-intent:" + run["id"],))
+            if feedback_keys:
+                observe_terminal(store, run["project"], run["id"], "rework", db=db)
             for key in feedback_keys or []:
                 db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)", ("handled:" + key, encode(now)))
     return bool(changed)
@@ -1266,8 +1637,10 @@ CLOSE_RETRY_MAX = 3600
 
 # 关闭意图只在未放弃时参与轮询；终态行退出查询，不再触碰远端。
 _CLOSE_PENDING = ("(r.state='superseded' AND json_valid(r.result) "
-                  "AND json_extract(r.result,'$.close_pending')=1 "
-                  "AND coalesce(json_extract(r.result,'$.close_abandoned'),'')='')")
+                  "AND ((json_extract(r.result,'$.close_pending')=1 "
+                  "AND coalesce(json_extract(r.result,'$.close_abandoned'),'')='') "
+                  "OR (json_extract(r.result,'$.human_takeover')=1 AND "
+                  "json_extract(r.result,'$.delivery_status') IN ('human_takeover','merge_sha_pending'))))")
 
 
 def _write_retry_delay(attempts):
@@ -1307,9 +1680,24 @@ def _close_superseded_pr(store, run, outcome, repo, pr, cancelled, now, generati
     """
     # A failed/lost response leaves the intent durable. Always observe remote state
     # before retrying, including manual closes and merges while the worker was down.
+    # Some callers refresh the PR after detaching the task. Recheck that
+    # snapshot as well so a push during the replan cannot trigger a close.
+    policy = store.setting("delivery:" + run["id"])
+    if not isinstance(policy, dict) or not all(policy.get(key) for key in ("head", "branch", "base")):
+        return False
+    if pr.get("headRefOid") and pr["headRefOid"] != policy["head"]:
+        sealed = store.setting("run-baseline:" + run["id"]) == {
+            "repository": repo, "branch": policy["branch"], "sha": policy["base"]}
+        if _observe_takeover(store, {**run, "state": "superseded"}, outcome, policy, pr, now, sealed):
+            return False
     if outcome.get('generation_replan') and (
             not generation_admitted or not generation_admitted(pr)):
         return
+    if pr["state"] == "MERGED" and not outcome.get("remote_merged"):
+        # A new merge may have appeared between the gate and the close read.
+        sealed = outcome.get("generation_replan") or store.setting("run-baseline:" + run["id"]) == {
+            "repository": repo, "branch": policy["branch"], "sha": policy["base"]}
+        _observe_takeover(store, {**run, "state": "superseded"}, outcome, policy, pr, now, sealed)
     if pr["state"] == "OPEN":
         if cancelled():
             return
@@ -1354,6 +1742,7 @@ def _close_superseded_pr(store, run, outcome, repo, pr, cancelled, now, generati
         if isinstance(oid, str) and oid:
             outcome["merged_sha"] = oid
             outcome["merged_at"] = now
+            _record_github_merge_time(outcome, pr)
             outcome["delivery_status"] = "merged"
             outcome["close_pending"] = False
             state = "merged"
@@ -1373,8 +1762,10 @@ def _close_superseded_pr(store, run, outcome, repo, pr, cancelled, now, generati
                        "AND NOT EXISTS (SELECT 1 FROM runs WHERE task=? AND "
                        "(started>? OR (started=? AND id>?)))",
                        (now, run["task"], run["task"], run["started"], run["started"], run["id"]))
-            db.execute("UPDATE runs SET state=?,result=? WHERE id=? AND state='superseded'",
-                       (state, encode(outcome), run["id"]))
+            changed = db.execute("UPDATE runs SET state=?,result=? WHERE id=? AND state='superseded'",
+                                 (state, encode(outcome), run["id"])).rowcount
+            if changed and state == "merged":
+                observe_terminal(store, run["project"], run["id"], "merged", db=db)
         if previous not in ("merged", "merge_sha_pending"):
             store.event("delivery_merged_after_supersede",
                         "Superseded PR was already merged; merge evidence recorded",
@@ -1578,7 +1969,7 @@ def _recover_superseded_receipt(runtime, project, run, config, now):
         return
     records = json.loads(checked(['gh', 'pr', 'list', '--repo', repo, '--state', 'all',
         '--head', branch, '--limit', '100', '--json',
-        'url,state,headRefOid,headRefName,headRepository,headRepositoryOwner,baseRefName,mergeCommit']))
+        'url,state,headRefOid,headRefName,headRepository,headRepositoryOwner,baseRefName,mergeCommit,mergedAt']))
     if not isinstance(records, list) or len(records) >= 100:
         raise ValueError('Incomplete PR recovery response')
     matches = []
@@ -1646,6 +2037,9 @@ def _recover_superseded_receipt(runtime, project, run, config, now):
             outcome['delivery_recovery_checked'] = True
             pr = matches[0]
             outcome.update(pr=pr['url'], replanned=True, close_pending=pr['state'] == 'OPEN')
+            original = setting(db, "delivery-candidate:" + run["id"])
+            versions = pr_versions(outcome, {"head": head, "base": published_base}, original)
+            outcome["remote_merged"] = pr["state"] == "MERGED"
             if pr['state'] != 'OPEN':
                 outcome['close_status'] = pr['state'].lower()
             if pr['state'] == 'MERGED':
@@ -1654,9 +2048,13 @@ def _recover_superseded_receipt(runtime, project, run, config, now):
                 previous_status = outcome.get('delivery_status')
                 merge_commit = pr.get('mergeCommit')
                 oid = merge_commit.get('oid') if isinstance(merge_commit, dict) else None
-                outcome.update(delivery_status='merged', merged_at=now, close_pending=False)
+                outcome.update(delivery_status='merged', merged_at=now, close_pending=False, remote_merged=True,
+                               merge_target_verified=True, merged_verified_candidate=True, includes_external_changes=False,
+                               merged_initial_candidate=head == versions["initial_candidate_sha"])
+                versions["merge_sha"] = oid if isinstance(oid, str) and oid else None
                 if isinstance(oid, str) and oid:
                     outcome['merged_sha'] = oid
+                    _record_github_merge_time(outcome, pr)
                     # 合并提交已经落在主线上：与正常合并路径一致把运行推进到 merged，
                     # 让 tick 的 feedback()/advance() 接手合并后重验与发布推进。
                     # 停在 superseded 会退出后续扫描，同一段代码从此没有验证回执
@@ -1675,7 +2073,10 @@ def _recover_superseded_receipt(runtime, project, run, config, now):
                                (now, run['task'], run['task']))
             db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', ('delivery:' + run['id'], encode(
                 {'head': head, 'base': published_base, 'branch': base_branch, 'repository': repo})))
-        db.execute("UPDATE runs SET state=?,result=? WHERE id=? AND state='superseded'", (state, encode(outcome), run['id']))
+        changed = db.execute("UPDATE runs SET state=?,result=? WHERE id=? AND state='superseded'",
+                             (state, encode(outcome), run["id"])).rowcount
+        if changed and state == "merged":
+            observe_terminal(store, run["project"], run["id"], "merged", db=db)
 
 
 def schedule(runtime, now=None):
@@ -1725,6 +2126,9 @@ def _finish_merge(runtime, project, run, outcome, config, now, active_run, track
              (lambda: runtime.is_cancelled(active)) if active else None,
              shared=shared)
     from .release import advance
+    from .telemetry import merge_attribution
+    if isinstance(outcome.get("pr_versions"), dict):
+        outcome["pr_versions"]["post_merge_outcome"] = merge_attribution(outcome)["postmerge_state"]
     outcome["automation"] = advance(runtime, project, run, outcome, tracking_cancelled)
     _persist_result(store, run, outcome)
 
@@ -1899,21 +2303,53 @@ def tick(runtime, now=None, project_id=None, active_run=None):
                 pr = pr_view(repo, pr_url)
             if run["state"] in ["pr_open", "superseded"] and pr is None:
                 continue
+            if pr is not None:
+                # First reconcile a journaled push. Feedback, retries and close
+                # intents must never act on an externally updated head.
+                if not outcome.get("pr_versions"):
+                    pr_versions(outcome, policy, store.setting("delivery-candidate:" + run["id"]))
+                update_intent = store.setting("delivery-update:" + run["id"])
+                if run["state"] == "pr_open" and isinstance(update_intent, dict):
+                    policy, pending_update = _reconcile_branch_update(store, run, policy, repo, pr)
+                    if not pending_update:
+                        outcome.pop("delivery_update_blocked", None)
+                    identity = store.setting("run-baseline:" + run["id"])
+                    sealed_target = identity == {"repository": repo, "branch": policy["branch"], "sha": policy["base"]}
+                    if (pending_update and pr.get("state") == "OPEN" and
+                            pr.get("headRefOid") in (policy["head"], _dict_field(update_intent, "new_policy").get("head"))
+                            and not _update_pr_identity(pr, repo, policy["branch"], update_intent.get("head_branch"),
+                                                        policy["head"])):
+                        _clear_ci_inconclusive(outcome)
+                        outcome["delivery_status"] = "waiting"
+                        _persist_result(store, run, outcome)
+                        continue
+                if _observe_takeover(store, run, outcome, policy, pr, now, sealed_target):
+                    continue
             feedback_keys = []
+            inline_pending = False
             if run["state"] == "pr_open":
-                try:
-                    # Preserve old CI observations as context, but do not replan on
-                    # checks that will be rerun after updating a behind branch.
-                    feedback_keys = record_pr_feedback(store, run, pr_url, pr,
-                        actionable_ci=not (pr.get("headRefOid") == policy["head"] and
-                                           pr.get("baseRefOid") is not None and
-                                           pr["baseRefOid"] != policy["base"]))
-                except Exception as exc:
-                    store.event("pr_feedback_error", str(exc), project["id"], run["id"])
                 task = store.one("SELECT state FROM tasks WHERE id=?", (run["task"],))
                 newer = store.one("SELECT 1 FROM runs WHERE task=? AND "
                                   "(started>? OR (started=? AND id>?))",
                                   (run["task"], run["started"], run["started"], run["id"]))
+                try:
+                    inline_reviews = {}
+                    if task and task["state"] == "pr_open" and not newer and not tracking_cancelled():
+                        inline_reviews = _inline_review_evidence(store, run, pr, pr_url, repo, policy["head"],
+                                                                 tracking_cancelled, now)
+                        inline_pending = any(item["status"] in _INLINE_DEFERRED for item in inline_reviews.values())
+                    # Checks on a behind branch will be rerun after updating it.
+                    feedback_keys = record_pr_feedback(store, run, pr_url, pr,
+                        actionable_ci=not (pr.get("headRefOid") == policy["head"] and
+                                           pr.get("baseRefOid") is not None and
+                                           pr["baseRefOid"] != policy["base"]), inline_reviews=inline_reviews,
+                        review_head=policy["head"])
+                except Cancelled:
+                    raise
+                except Exception:
+                    # A partial evidence write must not allow an automated close or merge.
+                    inline_pending = bool(pr.get("reviews"))
+                    store.event("pr_feedback_error", "PR feedback could not be recorded", project["id"], run["id"])
                 if not task or task["state"] != "pr_open" or newer:
                     # Also recover older databases where a requeue preceded a failed close.
                     if _supersede_pr(store, run, outcome, task["state"] if task else "blocked", now):
@@ -1944,19 +2380,6 @@ def tick(runtime, now=None, project_id=None, active_run=None):
                                   active_run, tracking_cancelled, tick_baselines)
                 continue
             if run["state"] == "pr_open":
-                update_intent = store.setting("delivery-update:" + run["id"])
-                if isinstance(update_intent, dict):
-                    policy, pending_update = _reconcile_branch_update(store, run, policy, repo, pr)
-                    if not pending_update:
-                        outcome.pop("delivery_update_blocked", None)
-                    if pending_update and pr.get("state") == "OPEN" and not _update_pr_identity(
-                            pr, repo, policy["branch"], update_intent.get("head_branch"), policy["head"]):
-                        _clear_ci_inconclusive(outcome)
-                        outcome["delivery_status"] = "waiting"
-                        _persist_result(store, run, outcome)
-                        continue
-                    identity = store.setting("run-baseline:" + run["id"])
-                    sealed_target = identity == {"repository": repo, "branch": policy["branch"], "sha": policy["base"]}
                 gate = merge_gate(pr, policy["head"], policy["base"])
                 if pr.get("baseRefName", policy["branch"]) != policy["branch"] or (
                         config["delivery"]["base_branch"] and config["delivery"]["base_branch"] != policy["branch"]):
@@ -1998,6 +2421,7 @@ def tick(runtime, now=None, project_id=None, active_run=None):
                             target_state = "merged"
                             outcome["merged_sha"] = merged_oid
                             outcome["merged_at"] = now
+                            _record_github_merge_time(outcome, pr)
                             outcome["delivery_status"] = "merged"
                         else:
                             # mergeCommit oid 缺失（merge-queue/GC）时保持 pr_open 重试，
@@ -2020,6 +2444,8 @@ def tick(runtime, now=None, project_id=None, active_run=None):
                             from .delivery_generation import record_verified_merge
                             record_verified_merge(db, run, policy, pr)
                         db.execute("UPDATE runs SET state=?,result=? WHERE id=?", (target_state, encode(outcome), run["id"]))
+                        if target_state == "merged":
+                            observe_terminal(store, project["id"], run["id"], "merged", db=db)
                     run["state"] = target_state
                     if target_state == "unverified_merge":
                         _update_pr_task(store, run, "blocked", now)
@@ -2045,18 +2471,24 @@ def tick(runtime, now=None, project_id=None, active_run=None):
                                     if not isinstance(result, dict):
                                         result = {}
                                     result["reverted_by"] = run["id"]
+                                    if isinstance(result.get("pr_versions"), dict):
+                                        result["pr_versions"]["post_merge_outcome"] = "reverted"
                                     prior_feedback = result.get("feedback")
                                     if not isinstance(prior_feedback, dict):
                                         prior_feedback = {}
                                     result["feedback"] = {**prior_feedback, "state": "reverted"}
-                                    store.execute("UPDATE runs SET state='reverted',result=? WHERE id=?", (encode(result), original_id))
-                                    store.execute("UPDATE tasks SET state='reverted',updated=? WHERE id=?", (now, original["task"]))
+                                    with store.connect() as db:
+                                        db.execute("UPDATE runs SET state='reverted',result=? WHERE id=?", (encode(result), original_id))
+                                        db.execute("UPDATE tasks SET state='reverted',updated=? WHERE id=?", (now, original["task"]))
+                                        observe_terminal(store, project["id"], original_id, "reverted", db=db)
                 elif pr["state"] == "CLOSED":
                     outcome["delivery_status"] = "closed"
-                    store.execute("UPDATE runs SET state='pr_closed' WHERE id=?", (run["id"],))
+                    with store.connect() as db:
+                        db.execute("UPDATE runs SET state='pr_closed' WHERE id=?", (run["id"],))
+                        observe_terminal(store, project["id"], run["id"], "rejected", db=db)
                     _update_pr_task(store, run, "pr_closed", now)
                 else:
-                    if feedback_keys and not tracking_cancelled():
+                    if feedback_keys and not inline_pending and not tracking_cancelled():
                         task = store.one("SELECT attempts FROM tasks WHERE id=?", (run["task"],))
                         state = "queued" if task and (task["attempts"] or 0) <= config["limits"]["retries"] else "blocked"
                         previous = dict(outcome)
@@ -2074,6 +2506,9 @@ def tick(runtime, now=None, project_id=None, active_run=None):
                                     _record_superseded(store, run, outcome)
                             continue
                         outcome = previous
+                    if inline_pending and gate in {"stale", "behind", "ready", "ci_failed"}:
+                        # Keep the reviewed commit available while evidence is incomplete.
+                        gate = "waiting_review"
                     outcome["delivery_status"] = gate
                     if gate == "waiting_ci" and pr["state"] == "OPEN":
                         ci_attention = _observe_ci_inconclusive(outcome, pr, policy["head"], now, details)
@@ -2087,6 +2522,8 @@ def tick(runtime, now=None, project_id=None, active_run=None):
                     if gate == "behind" and authorized and not tracking_cancelled():
                         # 基线前进：先更新同一 PR 的分支再重跑检查，不再关闭重排整轮。
                         gate = update_behind(runtime, project, run, outcome, policy, repo, now, pr, tracking_cancelled)
+                        if gate == "human_takeover":
+                            continue
                     outcome["delivery_status"] = "waiting" if gate == "behind" else gate
                     intent_key = "merge-intent:" + run["id"]
                     intent = _merge_intent(store.setting(intent_key), policy["head"])
@@ -2218,7 +2655,7 @@ def tick(runtime, now=None, project_id=None, active_run=None):
                 store.remote_wait(run["id"], status if status in ["waiting_ci", "waiting_review", "waiting", "merge_submitted"] else None, now)
                 if not _persist_result(store, run, outcome, ci_attention=ci_attention) and ci_attention:
                     continue
-            if outcome.get("merged_sha"):
+            if run["state"] == "merged" and outcome.get("merged_sha"):
                 _finish_merge(runtime, project, run, outcome, config, now,
                               active_run, tracking_cancelled, tick_baselines)
             _persist_result(store, run, outcome)
@@ -2819,6 +3256,11 @@ def feedback(runtime, project, run, outcome, config, now, cancel=None, shared=No
     if result["decision"] == "fail" and (previous.get("state") != "regressed" or previous.get("head") != head):
         outcome["feedback"]["investigation_pending"] = True
     _persist_result(runtime.store, run, outcome)
+    # A later mainline failure cannot be attributed to the delivered SHA.
+    merge_state = merge_record.get("state") if merge_record else state if head == merged_sha else None
+    if merge_state in ("verified", "regressed"):
+        observe_terminal(runtime.store, project["id"], run["id"],
+                         "verified" if merge_state == "verified" else "verification_failed")
     runtime.store.event("postmerge", "Post-merge verification: " + outcome["feedback"]["state"], project["id"], run["id"])
     if outcome["feedback"].get("investigation_pending"):
         investigate(runtime, project, run, outcome)

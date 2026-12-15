@@ -14,7 +14,10 @@ SCRIPTS = ((3, "003_seal_bootstrap.sql"), (4, "004_revision_snapshots.sql"),
            (7, "007_call_prices.sql"), (8, "008_intervention_history_index.sql"),
            (9, "009_open_runs_index.sql"), (10, "010_failure_monitor_outbox.sql"),
            (11, "011_task_recovery.sql"), (12, "012_revision_requests.sql"),
-           (13, "013_usage_components.sql"), (14, "014_maintenance_evidence.sql"))
+           (13, "013_usage_components.sql"), (14, "014_maintenance_evidence.sql"),
+           (15, "015_knowledge_and_learning.sql"), (16, "016_shadow_observatory.sql"),
+           (17, "017_execution_graph.sql"), (18, "018_adaptive_evolution_phase_d.sql"),
+           (19, "019_core_algorithms_v2.sql"))
 
 # _bootstrap() 的建表 DDL：executescript 会隐式提交，与后续补列/数据迁移事务分离，
 # 进程可能在两者之间中断。提取为常量供 Store 复用，也让回归测试能直接构造
@@ -116,7 +119,7 @@ BOOTSTRAP_EVIDENCE_COLUMNS = {
 
 # 账本缺行时用于判断迁移是否真的执行过的可见痕迹：说明 + 只读检查。
 # 缺失的版本只能补账本、不能重放迁移，因此每一项都必须能由 schema 自身核对。
-EVIDENCE = {
+MIGRATION_TRACES = {
     1: ("the complete bootstrap effect: tasks urgency/infra_retries/budget_waits, calls "
         "provider/unit_price/unit/usage columns, phase_times/remote_waits duration",
         lambda db, tables, indexes: all(set(columns) <= set(_columns(db, table))
@@ -151,7 +154,56 @@ EVIDENCE = {
     14: ("table inspection_observations and its ordering index",
          lambda db, tables, indexes: {"inspection_observations", "maintenance_reviews", "maintenance_rules"} <= tables and
          "inspection_observations_recent" in indexes),
+    15: ("project knowledge, history, learning drafts and guardrail indexes",
+         lambda db, tables, indexes:
+         {"project_knowledge", "knowledge_events", "learning_candidates", "guardrail_assets"} <= tables and
+         {"knowledge_lookup", "knowledge_sweep", "knowledge_scope", "knowledge_history",
+          "knowledge_by_run", "learning_pending", "active_guardrails"} <= indexes),
+    16: ("isolated shadow observations with recent and cohort indexes",
+         lambda db, tables, indexes: "shadow_observations" in tables and
+         {"shadow_recent", "shadow_cohort"} <= indexes),
+    17: ("execution graph, session and worktree journals with lookup indexes",
+         lambda db, tables, indexes:
+         {"graph_history", "graph_pending", "graph_receipts", "session_branch", "lease_expiry"} <= indexes and
+         all(set(columns.split()) <= set(_columns(db, table)) for table, columns in {
+             "graph_checkpoints": "seq run branch node attempt parent_ids_json input_digest output_ref status version created",
+             "graph_interrupts": "id run project branch node reason options_json digest revision status resolution_json "
+                                 "resolved_by created resolved_at expires head binding",
+             "session_entries": "id run role parent_id branch_id kind payload_ref token_estimate digest created",
+             "worktree_leases": "id baseline path created expires cleanup_json",
+         }.items())),
+    18: ("adaptive evolution evidence, routing decisions and sleep cursor",
+         lambda db, tables, indexes:
+         {"trace_recent", "trace_cluster", "pareto_cohort", "pareto_stable",
+          "routing_recent", "routing_run", "routing_bucket", "routing_costs", "sleep_recent"} <= indexes and
+         db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='routing_immutable' "
+                    "AND tbl_name='routing_decisions'").fetchone() is not None and
+         all(set(columns.split()) <= set(_columns(db, table)) for table, columns in {
+             "trace_diagnoses": "id project run_id task_family earliest_divergence_stage failure_fingerprint "
+                                "hypothesis minimal_change_json simple_baseline_json counterexample_ref "
+                                "verification_plan status created",
+             "pareto_policies": "id project parent_id kind diff_json task_families_json compat_digest metrics_json "
+                                "frontier_status promotion_auth_json rollback_parent created updated",
+             "routing_decisions": "id project run_id role risk task_family selected_provider selected_model "
+                                  "assignment_probability quality_lower_bound expected_cost_usd excluded_json "
+                                  "reason locked_by mode created",
+             "sleep_consolidation_cursor": "project last_event_seq last_run_at status summary_json",
+         }.items())),
+    19: ("memory exposure, difficulty assignment and hypothesis selection records",
+         lambda db, tables, indexes:
+         {"memory_exposures_item", "difficulty_model", "hypothesis_selected"} <= indexes and
+         all(set(columns.split()) <= set(_columns(db, table)) for table, columns in {
+             "memory_exposures": "id project run task item_id item_kind exposed selected assignment_prob "
+                                 "utility_outcome token_cost mandatory created",
+             "routing_difficulty_observations": "id project run task model_key features_json assignment_prob "
+                                                "passed marginal_cost latency_seconds is_eval_pool created",
+             "hypothesis_runs": "id project run task hypothesis_id branch_label root_symbols_json causal_claim "
+                                "status cost passed selected any_correct created",
+         }.items())),
 }
+
+# Keep the existing ledger inspection API on the same registry.
+EVIDENCE = MIGRATION_TRACES
 
 
 def scripts():
@@ -340,6 +392,12 @@ def apply(db):
                     statement = ""
             if statement.strip():
                 raise RuntimeError("Incomplete database migration statement")
+        if version == 19 and not _effect_visible(db, version, _tables(db), _indexes(db)):
+            raise RuntimeError("Incomplete core algorithms migration")
+        if version == 18 and not _effect_visible(db, version, _tables(db), _indexes(db)):
+            raise RuntimeError("Incomplete adaptive evolution migration")
+        if version == 17 and not _effect_visible(db, version, _tables(db), _indexes(db)):
+            raise RuntimeError("Incomplete execution graph migration")
         try:
             recorded = db.execute("INSERT OR IGNORE INTO schema_migrations VALUES (?,?,?)",
                                   (version, hashlib.sha256(content).hexdigest(), time.time())).rowcount

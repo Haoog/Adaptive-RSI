@@ -329,7 +329,7 @@ def main():
                         "INSERT INTO candidates(id,project,kind,parent,status,content,evidence,created) "
                         "VALUES (?,?,?,?,?,?,?,?)",
                         (candidate, project, "strategy", parent, status, content, evidence, created))
-                for split, count, uses in [("development", 4, 0), ("validation", 3, 2), ("holdout", 3, 3)]:
+                for split, count, uses in [("development", 4, 0), ("validation", 3, 2), ("holdout", 3, 1)]:
                     for index in range(count):
                         case_id = "browser-" + split + "-" + str(index)
                         spec = json.dumps(sealed_spec) if case_id == "browser-holdout-0" else "{}"

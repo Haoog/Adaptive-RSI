@@ -1,16 +1,21 @@
 """管理供应商配置、持久模型目录和用户主动发起的能力测试。"""
 import copy
+import http.client
 import json
+import os
 import platform
 import re
+import socket
 import tempfile
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from .engine_adapters import engine_for
 from .agent import CodexAgent, model_capabilities, normalize_capability_override
-from .catalog import CatalogError, list_models
+from .catalog import CatalogError, list_models, normalize
 from .config import BUILTIN_PROVIDERS as BUILTINS, fingerprint, merge, validate
 from .credentials import CredentialError, Credentials
 from .store import encode, provider_identity, uid
@@ -30,6 +35,363 @@ class CenterError(RuntimeError):
     def __init__(self, code):
         self.code = code
         super().__init__("Model center: " + code)
+
+
+# Discovery is deliberately independent of credential epochs, plugin execution,
+# and the remote catalog fetcher. Even a GET must not provision an epoch salt.
+_ENV_KEYS = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "DEEPSEEK_API_KEY",
+             "OPENROUTER_API_KEY", "OPENCODE_API_KEY")
+_LOCAL = (("ollama", "Ollama", 11434, "/api/tags"), ("lmstudio", "LM Studio", 1234, "/v1/models"),
+          ("magpie", "Magpie", 3425, "/v1/models"))
+_MAGPIE = {"id": "magpie", "name": "Magpie", "base_url": "http://127.0.0.1:3425/v1",
+           "protocol": "chat_completions", "credential": "none", "env_key": ""}
+_DISCOVERY_LOCK = threading.Lock()
+_ROLE_KEYS = {"planner": "planning", "implementer": "implementation", "reviewer": "review",
+              "analyzer": "analysis", "evolution": "evolution"}
+_EFFORTS = ("default", "low", "medium", "high", "xhigh", "max", "ultra")
+
+
+def _cli_path(name, projects):
+    # Reject relative entries, project-local shims and writable executables.
+    # Never run a CLI to infer login state or enumerate its plugins.
+    cwd = Path.cwd()
+    # A packaged macOS application can start in / or the home directory.
+    # Exclude project trees explicitly, not every descendant of the cwd.
+    excluded = projects | ({cwd} if (cwd / ".git").exists() else set())
+    for raw in os.get_exec_path():
+        if not os.path.isabs(raw):
+            continue
+        try:
+            folder = Path(raw).resolve(strict=True)
+            entry = folder / (name + ".exe" if os.name == "nt" else name)
+            binary = entry.resolve(strict=True)
+            if not binary.is_file() or not os.access(binary, os.X_OK):
+                continue
+            if folder == cwd or excluded.intersection((*entry.parents, *binary.parents)):
+                return None
+            if hasattr(os, "getuid"):
+                for part in (folder, binary.parent, binary):
+                    info = part.stat()
+                    if info.st_uid not in (0, os.getuid()) or info.st_mode & 0o002:
+                        return None
+            return str(binary)
+        except (OSError, RuntimeError):
+            continue
+    return None
+
+
+def _local_catalog(spec):
+    provider, _, port, path = spec
+    # HTTPConnection neither follows redirects nor honors proxy environment
+    # variables. Bound the entire response, including slow-drip bodies.
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=1.2)
+    timer = None
+    try:
+        deadline = time.monotonic() + 1.4
+        connection.connect()
+        sock = connection.sock
+
+        def interrupt():
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        timer = threading.Timer(max(0, deadline - time.monotonic()), interrupt)
+        timer.start()
+        connection.request("GET", path, headers={"Accept": "application/json"})
+        with connection.getresponse() as response:
+            if response.status != 200:
+                return None
+            raw = response.read(262145)
+            if len(raw) > 262144:
+                return None
+        payload = json.loads(raw)
+        rows = payload.get("models" if provider == "ollama" else "data") if isinstance(payload, dict) else None
+        if isinstance(rows, list):
+            return [m["id"] for m in normalize(rows, provider) if m.get("kind") not in NON_AGENT][:24]
+    except (OSError, ValueError, http.client.HTTPException, RecursionError):
+        pass
+    finally:
+        if timer:
+            timer.cancel()
+        connection.close()
+    return None
+
+
+def _saved_catalog(store, provider, project=None):
+    identity = provider_identity(provider)
+    directory, _ = store.catalog_entry(project, provider["id"], identity, identity)
+    rows = directory.get("models") if isinstance(directory, dict) else None
+    return {m["id"]: m for m in rows if isinstance(m, dict) and isinstance(m.get("id"), str)
+            and re.fullmatch(r"[a-zA-Z0-9._/:-]{1,256}", m["id"])} if isinstance(rows, list) else {}
+
+
+def _usable(entry):
+    return entry.get("enabled", True) and not entry.get("missing") and entry.get("kind") not in NON_AGENT
+
+
+def discover(store, config, *, force=False):
+    """Return bounded, read-only observations scoped to this runtime."""
+    saved = store.setting("config", {})
+    configured = bool(saved.get("models"))
+    key = fingerprint({"models": config["models"], "providers": config["providers"],
+                       "configured": configured, "cli_writes": config.get("cli_writes")})
+    with _DISCOVERY_LOCK:
+        cached = getattr(store, "_discovery", None)
+        if not force and cached and cached[0] == key and time.monotonic() < cached[1]:
+            return copy.deepcopy(cached[2])
+        checked = time.time()
+        items = []
+
+        def add(identifier, kind, label, present, ready, basis, action, models=(), **fields):
+            items.append({"id": identifier, "source": kind, "kind": kind, "label": label,
+                          "runtime_scope": "runtime", "execution_ready": ready, "present": present,
+                          "login_status": "unknown", "models": list(models)[:24],
+                          "capabilities": {"routing": ready, "verified": False},
+                          "confidence_basis": basis, "checked_at": checked, "next_action": action,
+                          "status": "detected" if present else "missing", **fields})
+
+        projects = {Path(row["path"]) for row in store.query("SELECT path FROM projects") if row["path"]}
+        for spec in BUILTINS:
+            adapter = engine_for(spec["protocol"])
+            if not adapter.binary:
+                continue
+            name, provider = adapter.binary, spec["id"]
+            path = adapter.discover(lambda binary: _cli_path(binary, projects))
+            detail = adapter.diagnose(config)
+            enabled = bool(path and detail.get("credential_status") != "missing")
+            models = []
+            if enabled:
+                catalog = _saved_catalog(store, spec)
+                models = [mid for mid, entry in catalog.items() if _usable(entry)]
+                for route in config["models"].values():
+                    if route.get("provider", "openai") == provider and route["model"] not in catalog:
+                        if route["model"] not in models:
+                            models.append(route["model"])
+                if adapter.protocol in ("claude_code", "pi"):
+                    models.extend(m["id"] for m in adapter.catalog(spec, config=config)["models"]
+                                  if m["id"] not in catalog and m["id"] not in models)
+            add(name, "cli", spec["name"], bool(path), enabled, "executable" if path else "not_found",
+                "select_model" if enabled else ("configure" if path else "install"),
+                models, provider=provider, path=path, **detail,
+                capabilities={**detail["engine_capabilities"], "routing": enabled, "verified": False},
+                model_source="local_aliases_or_configured" if provider in ("claude_code", "pi") else "saved_or_configured",
+                status="detected_not_enabled" if path and not enabled else ("detected" if path else "missing"))
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            for spec, models in zip(_LOCAL, pool.map(_local_catalog, _LOCAL)):
+                provider, label, port, _ = spec
+                if provider == "magpie":
+                    # Reuse an existing matching gateway. Never direct a detected
+                    # loopback model to a different service that happens to own this ID.
+                    fallback = None if any(p["id"] == "magpie" for p in config["providers"]) else "magpie"
+                    provider = next((p["id"] for p in config["providers"]
+                                     if p["base_url"].rstrip("/") == _MAGPIE["base_url"]
+                                     and p.get("protocol") == "chat_completions"), fallback)
+                ready = bool(models and provider)
+                add(spec[0], "loopback", label, models is not None, ready,
+                    "local_catalog" if models is not None else "unavailable",
+                    "select_model" if ready else ("configure" if models is not None else "start_service"),
+                    models or [], provider=provider, port=port)
+        for name in _ENV_KEYS:
+            present = name in os.environ
+            detail = {"protocol": "anthropic", "credential_source": name,
+                      "billing_source": "http_request"} if name == "ANTHROPIC_API_KEY" else {}
+            add(name, "env", name, present, False, "presence_only", "configure" if present else "set_key", **detail)
+        result = {"items": items, "checked_at": checked, "configured": configured,
+                  "paid_probe": False}
+        store._discovery = key, time.monotonic() + 15, copy.deepcopy(result)
+        return result
+
+
+def _efforts(provider, model, entry):
+    protocol = provider.get("protocol", "codex")
+    known = entry.get("efforts")
+    if protocol in ("gemini", "anthropic", "ollama", "claude_code", "pi") or provider["id"] in ("magpie", "lmstudio"):
+        return ["default"]
+    if protocol == "opencode" or isinstance(known, list) and known:
+        return ["default"] + [e for e in _EFFORTS[1:] if isinstance(known, list) and e in known
+                              and not (e == "ultra" and "luna" in model.lower())]
+    return model_capabilities(model, protocol)["efforts"]
+
+
+def _preset_candidates(config, providers, catalogs, discovery, project, unavailable):
+    """Use only observed IDs, saved catalogs and routes on saved services."""
+    ready = {}
+    for item in (discovery or {}).get("items", []):
+        pid = item.get("provider")
+        if pid not in providers or not item.get("execution_ready"):
+            continue
+        if item.get("id") == "magpie" and (providers[pid]["base_url"].rstrip("/") != _MAGPIE["base_url"]
+                                           or providers[pid].get("protocol") != _MAGPIE["protocol"]):
+            continue
+        ready[pid] = item["models"]
+    saved = {p["id"] for p in config["providers"]}
+    for pid in providers:
+        if pid in unavailable or (discovery and pid not in saved and pid not in ready):
+            continue
+        if project and pid == "magpie" and pid not in saved:
+            continue
+        catalog = catalogs.get(pid, {})
+        ids = dict.fromkeys([*catalog, *ready.get(pid, [])])
+        if pid in saved:
+            for route in config["models"].values():
+                for item in (route, route.get("fallback")):
+                    if item and item.get("provider") == pid:
+                        ids[item["model"]] = None
+        for mid in ids:
+            entry = catalog.get(mid, {})
+            if not _usable(entry) or not re.fullmatch(r"[a-zA-Z0-9._/:-]{1,256}", mid):
+                continue
+            if pid == "opencode" and "/" not in mid or pid == "pi" and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", mid):
+                continue
+            yield pid, mid
+
+
+def _small_model(mid):
+    return bool(re.search(r"(?:^|[-_./:])(mini|nano|flash|lite|small|haiku|fast|[1-8]b)(?:$|[-_./:])", mid.lower()))
+
+
+def _family(mid):
+    return re.split(r"[-_.:0-9]", mid.rsplit("/", 1)[-1].lower())[0]
+
+
+def _economy_rank(pair, providers, catalogs):
+    pid, mid = pair
+    entry = catalogs.get(pid, {}).get(mid, {})
+    price = unit_prices({"input": entry.get("unit_price")}).get("input")
+    prices = unit_prices(entry.get("prices"))
+    if price is None and "input" in prices and "output" in prices:
+        price = (prices["input"] + prices["output"]) / 2
+    local = providers[pid]["base_url"].startswith(("http://127.0.0.1:", "http://localhost:", "http://[::1]:"))
+    # Unknown prices never become zero. Keep the seed on a tie.
+    return (not local, price if price is not None else float("inf"), not _small_model(mid))
+
+
+def compile_preset(preset, selection, config, *, catalogs=None, discovery=None, roles=None, project=None,
+                   unavailable=()):
+    """Compile a recommendation or a fully specified matrix without mutating config."""
+    if preset not in ("fast_saver", "balanced", "deep_flagship") or not isinstance(selection, dict):
+        raise CenterError("invalid_routes")
+    aliases = {**_ROLE_KEYS, **{key: key for key in _ROLE_KEYS.values()}}
+    if set(selection) - {"provider", "model", "economy", "roles", *aliases}:
+        raise CenterError("invalid_routes")
+    explicit = {}
+    for group in ({k: v for k, v in selection.items() if k in aliases}, selection.get("roles", {}),
+                  roles if roles is not None else {}):
+        if not isinstance(group, dict) or set(group) - aliases.keys():
+            raise CenterError("invalid_routes")
+        for role, choice in group.items():
+            key = aliases[role]
+            if key in explicit or not isinstance(choice, dict):
+                raise CenterError("invalid_routes")
+            explicit[key] = choice
+
+    catalogs = catalogs or {}
+    providers = {p["id"]: p for p in [*BUILTINS, *config["providers"]]}
+    register = "magpie" not in providers
+    if register:
+        providers["magpie"] = _MAGPIE
+    models, diff, values = {}, {}, {}
+    seed = {k: selection.get(k) for k in ("provider", "model")}
+    base = explicit.get("implementation", seed)
+    if not all(isinstance(base.get(k), str) for k in seed):
+        raise CenterError("invalid_model")
+    anchor = base["provider"], base["model"]
+    if anchor[0] not in providers:
+        raise CenterError("unknown_provider")
+    candidates = [] if len(explicit) == len(_ROLE_KEYS) else list(
+        _preset_candidates(config, providers, catalogs, discovery, project, unavailable))
+
+    def recommend(key):
+        if key in explicit:
+            return explicit[key]
+        if key == "review" and preset != "fast_saver":
+            # Prefer a different model family, then a distinct ID, then a different engine.
+            def rank(pair):
+                return (_family(pair[1]) == _family(anchor[1]), pair[1] == anchor[1],
+                        _small_model(pair[1]), pair[0] == anchor[0])
+            pair = min((p for p in candidates if p != anchor), key=rank, default=anchor)
+        elif key in ("analysis", "evolution") and preset == "fast_saver":
+            if "economy" in selection:
+                return selection["economy"]
+            pair = min([anchor, *candidates], key=lambda p: _economy_rank(p, providers, catalogs))
+        else:
+            return seed if seed["provider"] is not None else base
+        return {"provider": pair[0], "model": pair[1]}
+
+    def resolve(choice, key, level, backup=False):
+        if not isinstance(choice, dict) or set(choice) - {"provider", "model", "effort", "fallback"}:
+            raise CenterError("invalid_routes")
+        provider, model = choice.get("provider"), choice.get("model")
+        if not isinstance(provider, str) or not isinstance(model, str) or not re.fullmatch(r"[a-zA-Z0-9._/:-]{1,256}", model):
+            raise CenterError("invalid_model")
+        if provider not in providers:
+            raise CenterError("unknown_provider")
+        if provider == "magpie" and register:
+            values["providers"] = copy.deepcopy([*config["providers"], _MAGPIE])
+        entry = catalogs.get(provider, {}).get(model, {})
+        if not _usable(entry):
+            raise CenterError("invalid_model")
+        spec = providers[provider]
+        if key not in engine_for(spec.get("protocol", "codex")).roles(config):
+            raise CenterError("write_not_enabled")
+        efforts = _efforts(spec, model, entry)
+        levels = _EFFORTS[:_EFFORTS.index(level) + 1]
+        effort = choice.get("effort", next((e for e in reversed(levels) if e in efforts), efforts[0]))
+        route = {"provider": provider, "model": model, "effort": effort}
+        if not backup or "fallback" in choice:
+            route["fallback"] = None
+        if choice.get("fallback") is not None:
+            if backup:
+                raise CenterError("invalid_routes")
+            route["fallback"] = resolve(choice["fallback"], key, level, True)[0]
+        return route, efforts, entry
+
+    for role, key in _ROLE_KEYS.items():
+        auxiliary = role in ("analyzer", "evolution")
+        level = {"fast_saver": "low" if auxiliary else "medium",
+                 "balanced": "medium" if auxiliary else "high",
+                 "deep_flagship": "high" if auxiliary else "ultra"}[preset]
+        route, efforts, entry = resolve(recommend(key), key, level)
+        models[key] = route
+        prices = unit_prices(entry.get("prices"))
+        price = unit_prices({"input": entry.get("unit_price")}).get("input")
+        before = copy.deepcopy(config["models"][key])
+        diff[role] = {"key": key, "before": before, "after": route, "changed": before != route,
+                      "supported_efforts": efforts, "unit_price": price, "prices": prices,
+                      "price_known": price is not None or set(prices) == set(PRICE_FIELDS)}
+    values["models"] = models
+    validate(merge(config, values))
+    return {"preset": preset, "models": models, "values": values, "diff": diff,
+            "price_known": all(row["price_known"] for row in diff.values()), "paid_probe": False}
+
+
+def preview(store, config, body):
+    project = body.get("project") or None
+    selection = body.get("selection", {} if "roles" in body else None)
+    if not isinstance(selection, dict):
+        raise CenterError("invalid_routes")
+    routes = selection.get("roles", body.get("roles"))
+    needed = None
+    if isinstance(routes, dict) and set(routes) == set(_ROLE_KEYS.values()):
+        # The desktop sends this shape on every manual edit. Do not scan unrelated catalogs.
+        needed = {item["provider"] for route in routes.values() if isinstance(route, dict)
+                  for item in (route, route.get("fallback"))
+                  if isinstance(item, dict) and isinstance(item.get("provider"), str)}
+    catalogs = {p["id"]: _saved_catalog(store, p, project)
+                for p in [*BUILTINS, *config["providers"]] if needed is None or p["id"] in needed}
+    # Availability checks for automatic recommendations must not read credential files
+    # or open Keychain. Explicit routes stay editable even during a session outage.
+    credentials = Credentials(store.root)
+    unavailable = {p["id"] for p in config["providers"] if needed is None
+                   and p.get("credential", "env") in ("env", "session") and credentials.status(p) == "missing"}
+    # Reuse this runtime's observations. A preview never probes a port or runs a CLI.
+    cached = getattr(store, "_discovery", None)
+    discovery = cached[2] if cached else None
+    result = compile_preset(body.get("preset"), selection, config, catalogs=catalogs,
+                            discovery=discovery, roles=body.get("roles"), project=project, unavailable=unavailable)
+    return {**result, "revision": store.config_revision(project)}
 
 
 class ModelCenter:
@@ -119,7 +481,7 @@ class ModelCenter:
                     # 只在本快照中附加解析结果，不写回目录，避免把推导值固化。
                     model["capabilities"] = self._capability(provider, model)
             builtin = provider["id"] in {p["id"] for p in BUILTINS}
-            items.append({**provider, "builtin": builtin, "credential_status": "opencode" if provider["id"] == "opencode" else "login" if provider["id"] == "openai"
+            items.append({**engine_for(provider.get("protocol", "codex")).diagnose(config), **provider, "builtin": builtin, "credential_status": "opencode" if provider["id"] == "opencode" else "login" if provider["id"] == "openai"
                           else self.credentials.status(provider), "catalog": directory,
                           "health": ProviderHealth(self.store).status(config, provider["id"], project or "model-center")})
         task_proofs = {}
@@ -516,10 +878,12 @@ class ModelCenter:
             config, provider_id, project or "model-center", model_id)
         directory = self.directory(provider, project)
         entry = next((item for item in directory.get("models", []) if item.get("id") == model_id), None)
-        credential = self.credentials.status(provider) if provider.get("credential") else "not_required"
-        return {"provider": provider_id, "model": model_id,
+        credential = self.credentials.status(provider)
+        source = provider.get("env_key") or provider.get("credential", "none")
+        return {**engine_for(provider.get("protocol", "codex")).diagnose(),
+                "provider": provider_id, "model": model_id,
                 "capabilities": capabilities, "health": health,
-                "credential_status": credential, "catalog": {
+                "credential_status": credential, "credential_source": source, "catalog": {
                     "fetched": bool(directory.get("fetched")),
                     "present": entry is not None,
                     "missing": bool(entry and entry.get("missing")),
@@ -569,7 +933,7 @@ class ModelCenter:
     def probe(self, provider_id, model_id, effort="default", project=None):
         config = self.runtime.config(project)
         route = {"provider": provider_id, "model": model_id, "effort": effort, "fallback": None}
-        validate(merge(config, {"models": {"implementation": route}}))
+        validate(merge(config, {"models": {"planning": route}}))
         provider = self.provider(provider_id, project)
         signature = self.signature(provider)
         key = self.key(provider, project, signature=signature)
@@ -586,7 +950,7 @@ class ModelCenter:
             with tempfile.TemporaryDirectory(prefix="rsi-model-test-") as workspace:
                 expected = "RSI_OK"
                 prompt = 'Call finish with {"summary":"RSI_OK"}. Do not read files or run commands.'
-                if provider.get("protocol", "codex") in ["codex", "codex_login", "opencode"]:
+                if engine_for(provider.get("protocol", "codex")).binary:
                     expected = uuid.uuid4().hex
                     (Path(workspace) / "probe.txt").write_text(expected)
                     prompt = 'Read probe.txt using a file-reading tool. Return JSON with summary equal to its exact content. Do not modify files or run other commands.'

@@ -900,6 +900,64 @@ class ExperienceTest(unittest.TestCase):
         self.assertEqual("cancelled", self.store.one("SELECT state FROM tasks WHERE id=?", (cancelled,))["state"])
         self.assertEqual("queued", self.store.one("SELECT state FROM tasks WHERE id=?", (task,))["state"])
 
+    def test_provider_resume_preserves_dependency_review_and_allows_fresh_retry(self):
+        from adaptive_rsi.provider_health import connection_key
+
+        self.runtime.pause(self.project, False)
+        config = self.runtime.config(self.project)
+        problem = {"failure": {"code": "provider", "action": "retry_later", "recoverable": True,
+                               "connection": connection_key(config, "openai", self.project, root=self.store.root)}}
+        parent = self.runtime.goal(self.project, "Dependency")
+        released = self.runtime.goal(self.project, "New dependency review")
+        legacy = self.runtime.goal(self.project, "Legacy dependency review")
+        ordinary = self.runtime.goal(self.project, "Ordinary provider block")
+        for task in [released, legacy, ordinary]:
+            self.store.execute("UPDATE tasks SET state='blocked' WHERE id=?", (task,))
+            self.store.execute("INSERT INTO runs(id,task,project,state,result,started,ended) VALUES (?,?,?,'blocked',?,1,2)",
+                               (task, task, self.project, json.dumps(problem)))
+        self.runtime.set_dependency(released, parent)
+        self.store.execute("UPDATE tasks SET state='failed' WHERE id=?", (parent,))
+        self.runtime.release_dead_dependencies()
+        self.assertIsNone(self.store.one("SELECT 1 FROM task_dependencies WHERE task=?", (released,)))
+        self.store.execute("DELETE FROM events WHERE kind='dependency_released'")
+        self.store.event("dependency_released", "Legacy release", self.project, data={"task": legacy})
+
+        self.runtime.pause(self.project, True)
+        self.assertEqual(self.runtime.resume_provider_tasks("openai", self.project), 0)
+        self.runtime.pause(self.project, False)
+        self.assertEqual(self.runtime.resume_provider_tasks("openai", self.project), 1)
+        for task in [released, legacy]:
+            self.assertEqual(self.store.one("SELECT state FROM tasks WHERE id=?", (task,))["state"], "blocked")
+            self.runtime.retry(task)
+            self.assertEqual(self.store.one("SELECT state FROM tasks WHERE id=?", (task,))["state"], "queued")
+            self.store.execute("INSERT INTO runs(id,task,project,state,result,started,ended) "
+                               "VALUES (?,?,?,'blocked',?,?,?)",
+                               (task + "-fresh", task, self.project, json.dumps(problem), time.time(), time.time()))
+            self.store.execute("UPDATE tasks SET state='blocked' WHERE id=?", (task,))
+        self.assertEqual(self.runtime.resume_provider_tasks("openai", self.project), 2)
+
+    def test_provider_resume_rechecks_pause_and_counts_only_changed_rows(self):
+        from adaptive_rsi.provider_health import ProviderHealth, connection_key
+
+        self.runtime.pause(self.project, False)
+        task = self.runtime.goal(self.project, "Provider block")
+        config = self.runtime.config(self.project)
+        problem = {"failure": {"code": "provider", "action": "retry_later", "recoverable": True,
+                               "connection": connection_key(config, "openai", self.project, root=self.store.root)}}
+        self.store.execute("UPDATE tasks SET state='blocked' WHERE id=?", (task,))
+        self.store.execute("INSERT INTO runs(id,task,project,state,result,started,ended) VALUES (?,?,?,'blocked',?,1,2)",
+                           (task, task, self.project, json.dumps(problem)))
+        with patch.object(ProviderHealth, "reset", side_effect=lambda *_: self.runtime.pause(self.project, True)):
+            self.assertEqual(self.runtime.resume_provider_tasks("openai", self.project), 0)
+        self.assertEqual(self.store.one("SELECT state FROM tasks WHERE id=?", (task,))["state"], "blocked")
+        self.runtime.pause(self.project, False)
+        self.store.execute("CREATE TRIGGER ignore_provider_resume BEFORE UPDATE OF state ON tasks "
+                           "WHEN OLD.state='blocked' AND NEW.state='queued' BEGIN SELECT RAISE(IGNORE); END")
+        self.assertEqual(self.runtime.resume_provider_tasks("openai", self.project), 0)
+        self.assertEqual(self.store.one("SELECT state FROM tasks WHERE id=?", (task,))["state"], "blocked")
+        self.store.execute("DROP TRIGGER ignore_provider_resume")
+        self.assertEqual(self.runtime.resume_provider_tasks("openai", self.project), 1)
+
     def test_auth_failure_does_not_auto_retry(self):
         task = self.runtime.goal(self.project, "Fix addition")
         self.runtime.pause(self.project, False)

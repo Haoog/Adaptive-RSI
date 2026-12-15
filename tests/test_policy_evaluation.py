@@ -8,6 +8,7 @@ import unittest
 
 from adaptive_rsi.queue_replay import evaluate
 from adaptive_rsi.store import Store, encode
+from adaptive_rsi.task_value_report import report as task_value_report
 from adaptive_rsi.usage_report import policy_history
 from scripts.benchmark_history import main, read_policy_history
 
@@ -162,6 +163,225 @@ class PolicyEvaluationTest(unittest.TestCase):
         self.assertEqual(group['known_cost_samples'], 8)
         self.assertEqual(group['priced_calls_by_basis'], {'mixed': 11})
         self.assertEqual(group['cost_usd'], {'p25': 0.002, 'median': 0.002, 'p75': 0.01, 'samples': 8})
+
+    def test_task_value_uses_fixed_cohorts_and_only_confirmed_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            snapshot = root / 'redacted.sqlite3'
+            store = Store(root / 'state')
+            try:
+                with store.connect() as db:
+                    self._seed_task_value(db)
+                with store.connect() as db, contextlib.closing(sqlite3.connect(snapshot)) as copy:
+                    db.backup(copy)
+            finally:
+                store.close()
+            before = snapshot.read_bytes()
+            args = ['--task-value', str(snapshot), '--boundaries', '100', '200', '300', '400']
+            output_path = root / 'value.json'
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(main([*args, '--output', str(output_path)]), 0)
+            report = json.loads(output.getvalue())
+            self.assertEqual(json.loads(output_path.read_text()), report)
+            self.assertEqual(snapshot.read_bytes(), before)
+            self.assertFalse(list(root.glob('redacted.sqlite3-*')))
+            with contextlib.redirect_stderr(io.StringIO()):
+                for invalid in (['100'], ['100', '200', '200'], ['100', 'NaN'], ['200', '100']):
+                    with self.assertRaises(SystemExit):
+                        main(['--task-value', str(snapshot), '--boundaries', *invalid])
+                for invalid_output in (snapshot, Path(str(snapshot) + '-wal'), output_path):
+                    with self.assertRaises(SystemExit):
+                        main([*args, '--output', str(invalid_output)])
+                Path(str(snapshot) + '-shm').touch()
+                with self.assertRaises(SystemExit):
+                    main(args)
+            Path(str(snapshot) + '-shm').unlink()
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                main([*args, '--project', 'q'])
+            self.assertEqual([w['observed_tasks'] for w in json.loads(output.getvalue())['windows']], [1, 0, 0])
+
+        self.assertEqual(report['coverage'], 'limited')
+        first, second, empty = report['windows']
+        self.assertEqual([(w['start'], w['end'], w['observed_tasks']) for w in report['windows']],
+                         [(100, 200, 8), (200, 300, 1), (300, 400, 0)])
+        self.assertEqual(empty['groups'], [])
+        by_group = {(g['project'], g['source']): g for g in first['groups']}
+        self.assertEqual(set(by_group), {('p', 'issue'), ('p', 'rollback'), ('q', 'issue')})
+        issue = by_group['p', 'issue']
+        self.assertEqual((issue['tasks'], issue['terminal_tasks'], issue['unfinished_tasks'],
+                          issue['unknown_state_tasks']), (6, 2, 2, 2))
+        self.assertEqual(issue['feedback'], {
+            'finished_runs': 5, 'rated_runs': 2, 'missing_rating_runs': 3, 'rated_tasks': 1,
+            'helpful_tasks': 1, 'missing_rating_tasks': 5,
+            'ratings': {'helpful': 1, 'unnecessary': 1, 'false_positive': 0},
+        })
+        self.assertEqual(issue['adoption'], {'confirmed_tasks': 1, 'external_takeover_tasks': 0,
+                                             'without_evidence_tasks': 5, 'github_time_tasks': 0, 'local_observation_tasks': 1,
+                                             'uncertain_time_tasks': 1, 'after_cutoff_receipt_tasks': 0})
+        self.assertEqual(issue['rework'], {'confirmed_tasks': 1, 'without_evidence_tasks': 5})
+        self.assertEqual(issue['rollback'], {'eligible_adopted_tasks': 1, 'confirmed_tasks': 1,
+                                             'without_evidence_tasks': 0, 'github_time_tasks': 0,
+                                             'local_observation_tasks': 1, 'uncertain_time_tasks': 0})
+        self.assertEqual(issue['cost'], {
+            'known_usd': 0.004, 'usd_per_confirmed_adoption': None,
+            'recorded_calls': 4, 'priced_calls': 2, 'unknown_usage_calls': 1,
+            'unknown_price_calls': 1, 'fully_priced_tasks': 1, 'incomplete_cost_tasks': 5, 'unknown_usage_tasks': 1,
+            'unknown_price_tasks': 1, 'missing_call_evidence_tasks': 3,
+        })
+        self.assertIsNone(by_group['q', 'issue']['cost']['known_usd'])
+        free, = second['groups']
+        self.assertEqual(free['adoption']['confirmed_tasks'], 1)
+        self.assertEqual(free['cost']['known_usd'], 0)
+        self.assertEqual(free['cost']['usd_per_confirmed_adoption'], 0)
+        self.assertEqual(free['cost']['incomplete_cost_tasks'], 0)
+
+    def test_task_value_uses_github_time_before_poll_and_run_end(self):
+        merged = dict(delivery_status='merged', merged_sha='a' * 40)
+        cases = (
+            ({'github_merged_at': 199, 'merged_at': 201}, 'github_time_tasks'),
+            ({'merged_at': 199}, 'local_observation_tasks'),
+            ({'merged_at': 201}, 'uncertain_time_tasks'),
+            ({}, 'uncertain_time_tasks'),
+            ({'github_merged_at': '199', 'merged_at': 201}, 'uncertain_time_tasks'),
+            ({'github_merged_at': 200, 'merged_at': 199}, 'after_cutoff_receipt_tasks'),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / 'state')
+            try:
+                with store.connect() as db:
+                    self._seed_task_value(db)
+                    db.execute("UPDATE runs SET ended=201 WHERE id='late-merge'")
+                    for times, expected in cases:
+                        with self.subTest(times=times):
+                            db.execute("UPDATE runs SET result=? WHERE id='late-merge'", (encode(merged | times),))
+                            window, = task_value_report(db, [108, 200], project='p')['windows']
+                            issue = next(group for group in window['groups'] if group['source'] == 'issue')
+                            confirmed = int(expected in ('github_time_tasks', 'local_observation_tasks'))
+                            self.assertEqual(issue['adoption'], {
+                                'confirmed_tasks': confirmed, 'external_takeover_tasks': 0,
+                                'without_evidence_tasks': issue['tasks'] - confirmed,
+                                **{field: int(field == expected) for _, field in cases},
+                            })
+                            self.assertEqual(issue['feedback']['finished_runs'], 1)
+            finally:
+                store.close()
+
+    def test_external_adoption_is_separate_from_confirmed_candidate_cost_and_rollback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / 'state')
+            try:
+                with store.connect() as db:
+                    self._seed_task_value(db)
+                    external = dict(remote_merged=True, merged_verified_candidate=False, merge_target_verified=True,
+                                    includes_external_changes=True, merged_sha='b' * 40, merged_at=150,
+                                    delivery_status='unverified_merge')
+                    for changes, count in (({}, 1), ({'github_merged_at': 201}, 0),
+                                           ({'merge_target_verified': False}, 0), ({'merged_sha': ''}, 0)):
+                        with self.subTest(changes=changes):
+                            db.execute("UPDATE runs SET state='unverified_merge',result=? WHERE id='late-merge'",
+                                       (encode({**external, **changes}),))
+                            window, = task_value_report(db, [108, 200], project='p')['windows']
+                            issue = next(g for g in window['groups'] if g['source'] == 'issue')
+                            self.assertEqual(issue['adoption']['confirmed_tasks'], 0)
+                            self.assertEqual(issue['adoption']['external_takeover_tasks'], count)
+                            self.assertEqual(issue['rollback']['eligible_adopted_tasks'], 0)
+                            self.assertIsNone(issue['cost']['usd_per_confirmed_adoption'])
+            finally:
+                store.close()
+
+    def test_task_value_requires_evidence_for_rollback_order(self):
+        merged = dict(delivery_status='merged', merged_sha='a' * 40)
+        cases = (
+            ({'github_merged_at': 190, 'merged_at': 202}, {'github_merged_at': 199, 'merged_at': 201},
+             'github_time_tasks'),
+            ({'merged_at': 150}, {'github_merged_at': 199, 'merged_at': 201}, 'local_observation_tasks'),
+            ({'github_merged_at': 160}, {'merged_at': 199}, 'local_observation_tasks'),
+            ({'merged_at': 195}, {'github_merged_at': 194, 'merged_at': 201}, 'uncertain_time_tasks'),
+            ({'merged_at': 195}, {'merged_at': 199}, 'uncertain_time_tasks'),
+            ({'github_merged_at': 195}, {'merged_at': 199}, 'uncertain_time_tasks'),
+            ({'github_merged_at': 190}, {'merged_at': 201}, 'uncertain_time_tasks'),
+            ({'github_merged_at': 195}, {'github_merged_at': 194, 'merged_at': 201}, None),
+            ({'github_merged_at': 195}, {'github_merged_at': 200, 'merged_at': 199}, None),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / 'state')
+            try:
+                with store.connect() as db:
+                    self._seed_task_value(db)
+                    db.execute("UPDATE runs SET ended=202 WHERE id IN ('delivery','undo')")
+                    for original, undo, expected in cases:
+                        with self.subTest(original=original, undo=undo):
+                            db.execute("UPDATE runs SET result=? WHERE id='delivery'",
+                                       (encode(merged | original | {'reverted_by': 'undo'}),))
+                            db.execute("UPDATE runs SET result=? WHERE id='undo'", (encode(merged | undo),))
+                            window, = task_value_report(db, [100, 200], project='p')['windows']
+                            issue = next(group for group in window['groups'] if group['source'] == 'issue')
+                            confirmed = int(expected in ('github_time_tasks', 'local_observation_tasks'))
+                            self.assertEqual(issue['rollback'], {
+                                'eligible_adopted_tasks': 1, 'confirmed_tasks': confirmed,
+                                'without_evidence_tasks': 1 - confirmed,
+                                **{field: int(field == expected) for field in
+                                   ('github_time_tasks', 'local_observation_tasks', 'uncertain_time_tasks')},
+                            })
+            finally:
+                store.close()
+
+    @staticmethod
+    def _seed_task_value(db):
+        db.execute("INSERT INTO projects VALUES ('p','P','fixture-p','{}',1,90),"
+                   "('q','Q','fixture-q','{}',1,90)")
+        tasks = [
+            ('adopted', 'p', 'issue', 'reverted', 100, 170),
+            ('pending', 'p', 'issue', 'pr_open', 105, 180),
+            ('late', 'p', 'issue', 'merged', 108, 200),
+            ('active', 'p', 'issue', 'completed', 110, 205),
+            ('queued', 'p', 'issue', 'queued', 115, None),
+            ('no-sha', 'p', 'issue', 'merged', 120, 155),
+            ('rollback', 'p', 'rollback', 'merged', 160, 170),
+            ('other', 'q', 'issue', 'queued', 140, 141),
+            ('free', 'p', 'issue', 'merged', 200, 250),
+            ('before', 'p', 'issue', 'completed', 99, 150),
+            ('after', 'p', 'issue', 'queued', 400, 400),
+        ]
+        db.executemany("INSERT INTO tasks(id,project,source,state,created,updated) VALUES (?,?,?,?,?,?)", tasks)
+        merged = dict(delivery_status='merged', merged_sha='a' * 40)
+        runs = [
+            ('old', 'adopted', 'failed', 101, 110, {}, 1),
+            ('delivery', 'adopted', 'reverted', 120, 140, dict(merged, merged_at=150, reverted_by='undo'), 1),
+            ('open', 'pending', 'pr_open', 110, 120, dict(merged, merged_at=130), 2),
+            ('late-merge', 'late', 'merged', 115, 125, dict(merged, merged_at=200), 1),
+            ('running', 'active', 'completed', 130, 200, {}, 1),
+            ('missing', 'no-sha', 'merged', 130, 140, dict(delivery_status='merged', merged_at=150), 0),
+            ('undo', 'rollback', 'merged', 161, 165, dict(merged, merged_at=170), 0),
+            ('free-run', 'free', 'merged', 210, 230, dict(merged, merged_at=235), 1),
+        ]
+        db.executemany("INSERT INTO runs(id,task,project,state,started,ended,result,calls) VALUES (?,?,'p',?,?,?,?,?)",
+                       [(run, task, state, start, end, encode(result), calls)
+                        for run, task, state, start, end, result, calls in runs])
+        calls = [
+            ('old', 'failed', 105, 1, 2), ('delivery', 'completed', 125, 1, 2),
+            ('open', 'completed', 111, 0, 2), ('late-merge', 'completed', 125, 1, None),
+            ('running', 'completed', 200, 1, 99), ('free-run', 'completed', 220, 1, 0),
+        ]
+        db.executemany("INSERT INTO calls(id,run,project,state,created,tokens,usage_known,unit_price) "
+                       "VALUES (?,?,'p',?,?,1000,?,?)",
+                       [(run, run, state, at, known, price) for run, state, at, known, price in calls])
+        events = [
+            ('old', 'stage_started', 102, {'stage': 'implementation'}),
+            ('delivery', 'stage_started', 122, {'stage': 'implementation'}),
+            ('open', 'stage_started', 112, {'stage': 'implementation'}),
+            ('open', 'stage_started', 113, {'stage': 'implementation'}),
+            ('old', 'value_feedback', 116, {'task': 'adopted', 'rating': 'unnecessary'}),
+            ('delivery', 'value_feedback', 145, {'task': 'adopted', 'rating': 'false_positive'}),
+            ('delivery', 'value_feedback', 145, {'task': 'adopted', 'rating': 'helpful'}),
+            ('delivery', 'value_feedback', 200, {'task': 'adopted', 'rating': None}),
+            ('open', 'value_feedback', 155, {'task': 'pending', 'rating': 'helpful'}),
+            ('open', 'value_feedback', 156, {'task': 'pending', 'rating': None}),
+            ('late-merge', 'value_feedback', 155, {'task': 'other', 'rating': 'helpful'}),
+            (None, 'manual_retry', 156, {'task': 'pending'}),
+        ]
+        db.executemany("INSERT INTO events(project,run,kind,created,data) VALUES ('p',?,?,?,?)",
+                       [(run, kind, at, encode(data)) for run, kind, at, data in events])
 
     @staticmethod
     def _seed_history(db):

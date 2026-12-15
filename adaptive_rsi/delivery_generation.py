@@ -566,6 +566,7 @@ def publish_generation(runtime, project, task, run, config, approval_id, authori
         if outcome.get('pr') not in (None, url):
             raise GenerationError('Run already records another PR')
         outcome.update(pr=url, delivery_generation=generation)
+        delivery.pr_versions(outcome, {"base": record["parent"], "head": record["commit"]}, snap["binding"])
         state = 'pr_open' if row['state'] in ('awaiting_approval', 'pr_open') else 'superseded'
         if state == 'superseded':
             outcome.update(replanned=True, close_pending=True)

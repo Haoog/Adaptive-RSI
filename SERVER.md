@@ -53,7 +53,15 @@ CLI 容器只挂载该次工作区与独立 HOME；不挂载控制器、其他�
 
 基础镜像默认固定为 `node:22-bookworm@sha256:63538dfe497cc29dfafdda25ada09b46db68a3f4cc205abf1f5d6bf0913f3384`，通过多架构 OCI index 让 Docker 选择对应平台。2026-10-25 从 Docker 官方 registry 的 [`library/node:22-bookworm` manifest](https://registry-1.docker.io/v2/library/node/manifests/22-bookworm) 核验：标签与摘要地址返回的原始 JSON SHA-256 均匹配 `Docker-Content-Digest`，index 包含 `linux/amd64`、`linux/arm/v7`、`linux/arm64/v8` 和 `linux/ppc64le`；另核验 amd64 与 arm64 子 manifest 的摘要和长度。`docker buildx imagetools inspect node:22-bookworm` 返回相同 index digest。
 
-升级基础镜像时先执行上述 inspect 命令并核验官方 registry，再使用 `docker build --build-arg NODE_IMAGE='node:22-bookworm@sha256:实际核验的摘要' -f deploy/Dockerfile.worker -t adaptive-rsi-worker:local .` 覆盖；摘要占位符必须替换。固定 digest 后不会自动跟随标签更新，安全更新需显式更换摘要并重新构建。本次验证不依赖 Docker daemon，未执行镜像构建或容器运行；基础镜像固定也不代表 npm 安装的全部传递依赖已锁定。自定义检查镜像可在 `sandbox.image` 中使用经核验的 digest 引用。
+执行镜像支持 `linux/amd64` 和 `linux/arm64`。CLI 清单与 npm 锁在 [deploy/worker-cli](deploy/worker-cli)。镜像用 `npm ci --ignore-scripts` 安装锁定的直接和传递依赖，保留平台可选包。Codex 使用 npm 启动器，OpenCode 直接使用锁定的原生二进制，amd64 选用兼容无 AVX2 的 baseline 包。两个命令都通过 `/usr/local/bin` 暴露。镜像构建以 `node` 用户执行离线版本检查，源码安装器再以服务账号的 UID/GID 检查两个命令。
+
+旧的 `CODEX_VERSION` 和 `OPENCODE_VERSION` 构建参数现在用于校验锁定版本。可省略，或继续传入与清单一致的版本。不同版本会使构建失败。升级时在干净检出中修改 `deploy/worker-cli/package.json` 的精确版本，然后用生成当前锁的 npm 11.20.0 更新锁，并一起提交清单和锁。确认新锁仍包含两种 Linux 架构的可选包及完整性摘要，分别构建并检查两个平台，并通过 Linux CLI 集成测试。
+
+```sh
+npm --prefix deploy/worker-cli install --package-lock-only --ignore-scripts --include=optional --no-audit --no-fund --registry=https://registry.npmjs.org
+```
+
+CI 的 Linux 作业构建 `linux/amd64` 并加载为 `adaptive-rsi-worker:local`。实际镜像 ID 见构建步骤的 `ImageID` 日志。源码安装器会打印本地镜像 ID 和平台，也可运行 `docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' adaptive-rsi-worker:local` 复查。升级基础镜像可在核验官方 registry 的多架构摘要后，使用 `docker build --build-arg NODE_IMAGE='node:22-bookworm@sha256:实际核验的摘要' -f deploy/Dockerfile.worker -t adaptive-rsi-worker:local .` 重建。自定义检查镜像可在 `sandbox.image` 中使用经核验的 digest 引用。
 
 ## HTTPS 域名访问
 

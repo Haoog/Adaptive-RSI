@@ -81,7 +81,9 @@ jobs:
           cache-dependency-path: desktop/package-lock.json
       - name: 安装桌面 Node 依赖
         if: needs.changes.outputs.mode == 'full'
-        run: npm ci --prefix desktop
+        run: |
+          npm ci --prefix desktop
+          npm ci --ignore-scripts --prefix desktop/ui
       - name: 测试桌面构建配置
         if: needs.changes.outputs.mode == 'full'
         run: npm --prefix desktop test

@@ -32,6 +32,31 @@ The connection dialog shows address validation and connection progress. The addr
 
 Real call records are grouped by task, including failures and retries. Filter by project, dates, model/task search, and inspect details. Background checks and connection tests are identified separately. Missing usage is unknown, not zero; missing historical input/output/cache fields cannot be reconstructed. Model time is summed call duration, not task wall time. Daily buckets and date ranges follow the browser timezone. Estimates prefer frozen input, output and cache prices, falling back to blended pricing when components are incomplete. Unpriced calls are disclosed; estimates do not represent bills or impose quotas.
 
+## Adaptive RSI desktop
+
+Build the preview from the repository root. [Start the runtime from source](README.en.md#run-from-source) and open its authenticated link. Visit `/desktop/` in the same browser using the same host and port. The original console remains at `/`.
+
+```sh
+npm ci --ignore-scripts --prefix desktop/ui
+npm run --prefix desktop/ui build
+```
+
+Native builds include the new desktop and advanced console by default. After installing the dependencies below, use `RSI_DESKTOP_UI=classic npm run --prefix desktop build` to bundle the original console alone.
+
+1. Choose an implementation model, then select a preset to fill the five rows. Balanced and Deep flagship prefer another model family or engine for independent review. Fast saver favors local, lower-cost or lightweight models for discovery and self-evolution. You can save a single model for all five roles. Discovery checks executable paths, three fixed loopback catalogs and the presence of environment variables. Catalog entries and CLI aliases do not verify account access.
+2. Use the title bar model picker to edit global defaults or the current project. In each row, choose an engine, select or type a model ID, set effort and optionally expand the fallback. Edits show **Customized**. Applying a preset again refills all rows and clears fallbacks. Select a primary or fallback route, check the target below and use **Verify connection (may incur charges)** to test that route. **Use configuration** saves all five rows against the original revision without inference. Other scopes and delivery permissions stay intact. Press ⌘K or Ctrl+K to search projects, views, presets or actions. Use arrows and Enter to select, and Esc to close.
+3. Add a Git root from the project sidebar. For remote HTTPS or SSH tunnels, enter an absolute server path. Local folder picking and dropping are disabled. New projects stay paused. The queue shows model access, checks and wait reasons. **Run this task once** preserves maintenance settings. On paused projects the grant applies to one unchanged goal in the current process. Claiming it consumes the grant. Pausing again or restarting revokes pending grants. **Start continuous maintenance** enables queued work and scheduled inspections. Runs may incur model charges.
+4. Expand the execution tape to see stages, tool events in pages of 512 and actual model calls. Inspect checkpoint snapshots at their recorded times. CLI session records cannot reproduce internal process steps. The learning strip counts drafts, confirmations, references and production guardrail stops for the run. Disconnections fall back to polling.
+5. Load more approvals, ready policies, PR takeovers, blocked tasks, knowledge reviews and learning drafts from the quiet inbox. **Review changes** compares files, acceptance evidence and review findings. Download patches over 2 MiB. PR approval binds to the displayed revision. Review any changed revision again. Auto-merge permission and remote merge confirmation have separate indicators. Publication and retry jobs on paused projects wait for resumption.
+6. The lineage film arranges lessons by origin and record time. Select a node to trace its upstream and downstream evidence. Confirm, edit or dismiss drafts, revoke knowledge with a reason, or review replay evidence to promote a guardrail one tier at a time. Enforcement requires a complete replay and independent human confirmation.
+7. The repository section groups Git activity, associated failures, confirmed knowledge and deterministic guardrails by directory. Hatching marks missing path evidence. The routing gauge displays five roles and their fallbacks. Seven-day call and pricing totals come from runtime records. The unpriced share uses call counts. Missing first response measurements are marked as unrecorded. The native tray tracks active runs, PR takeovers and the latest result for the current project.
+
+**Claude Code and pi CLI** run with a temporary HOME, default effort and separate credentials. Install the chosen CLI on the runtime or in its Docker worker image. Set `CLAUDE_CODE_OAUTH_TOKEN` for `claude_code` or `PI_ANTHROPIC_API_KEY` for `pi`. The pi adapter uses the Anthropic provider and plain model IDs. Suggested IDs are unverified. Each invocation is tracked as a CLI session. pi token usage is unknown in print mode.
+
+Select the Claude Code or pi card to inspect the executable, credential presence and eligible roles, run a potentially billable probe or toggle controlled writes globally. Both start read-only. Use the title bar to assign individual read roles. To permit implementation, explicitly set `cli_writes.claude_code` or `cli_writes.pi` to `true` in the runtime configuration. The worker checks the private snapshot and CLI tool restrictions before enabling file editing. Failed write sessions cannot switch routes. Existing scope, verification and publication gates still apply.
+
+The run detail endpoint `/api/run` includes the latest 256 graph checkpoints, a truncation flag and active interrupts. A replay copies unchanged evidence references. A changed acceptance contract requires fresh verification. Switching conversation branches leaves files intact. An interrupt receipt cannot publish a candidate.
+
 ## Build
 
 Official releases include a macOS ARM64 installer named `adaptive-rsi-version-macos-arm64-adhoc.dmg` and its `.dmg.sha256` checksum on GitHub Releases. Installation on other platforms has not been verified; the local runtime is not supported on Windows yet.
@@ -39,6 +64,7 @@ Official releases include a macOS ARM64 installer named `adaptive-rsi-version-ma
 ```sh
 # Requires Node.js, Rust, uv and platform-specific Tauri build dependencies
 npm ci --prefix desktop
+npm ci --ignore-scripts --prefix desktop/ui
 npm run --prefix desktop build
 # Development
 npm run --prefix desktop dev
@@ -46,7 +72,7 @@ npm run --prefix desktop dev
 
 `npm run` uses uv to obtain and run the pinned Python 3.12 release, so a system `python3` is optional. The build records the engine's Python dependencies before installing build tools such as PyInstaller, then packages the engine as a standalone process. The app version comes from the Python package. Bundles are under `desktop/src-tauri/target/release/bundle/`.
 
-Builds use local ad-hoc signatures unless Apple Developer ID signing and notarization credentials are configured; macOS may show a security warning for ad-hoc builds. Server source hot-updates are disabled for an app-owned engine to prevent UI/engine version mismatch. Replacing the app preserves its data directory.
+Current public installers use local ad-hoc signatures, so macOS may show a security warning. Publishers can follow [macOS notarized candidate acceptance](RELEASING.en.md#macos-notarized-candidate-acceptance) for a separate Developer ID candidate and its first launch on a clean Mac. The desktop updater signature independently verifies the archive and version. Server source hot-updates are disabled for an app-owned engine to prevent UI/engine version mismatch. Replacing the app preserves its data directory.
 
 ## Software updates
 

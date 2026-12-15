@@ -14,7 +14,8 @@ from contextlib import ExitStack
 
 
 CLEANUP_NAMES = ("workspace", "candidate", "baseline", "evaluation", "experiments",
-                 "dependencies", "acceptance-design", "acceptance", "feedback")
+                 "dependencies", "acceptance-design", "acceptance", "feedback",
+                 "hypothesis-A", "workspace-B", "baseline-B", "counterexample-candidate", "counterexample-baseline")
 
 # pipeline.py 直接写到 runs/<id>/ 顶层的普通文件；它们不在 CLEANUP_NAMES 的
 # 目录分支里。漏掉任何一个，runs.path 置空后就没有入口再找到它，保留承诺
@@ -560,6 +561,103 @@ def _remove_run_artifacts(store, run_id, project, directory, stored=None, snapsh
     return True
 
 
+def run_sleep_consolidation(store, project, *, busy_check=None, resource_ok=None, paused=False,
+                            budget_ok=True, max_events=200):
+    """Replay a bounded prefix. Drafts and diagnoses are idempotent if interrupted before checkpoint."""
+    from .knowledge import Knowledge
+    from .learning import learn_recent
+    from .maintenance_evidence import main_head
+    from .process import Cancelled, operation_cancellation
+    from .store import decode_object, encode
+    from .trace_reflection import diagnose_traces, observed_peers
+
+    if type(max_events) is not int or not 1 <= max_events <= 1000:
+        raise ValueError("Choose between 1 and 1000 events")
+    identifier = project["id"] if isinstance(project, dict) else project
+    project = store.one("SELECT * FROM projects WHERE id=?", (identifier,))
+    if not project:
+        raise ValueError("Unknown project")
+    current = store.one("SELECT * FROM sleep_consolidation_cursor WHERE project=?", (identifier,))
+    start = current["last_event_seq"] if current else 0
+    previous = decode_object(current["summary_json"]) if current else {}
+    stopped = False
+
+    def interrupted():
+        nonlocal stopped
+        if not stopped:
+            busy = busy_check() if callable(busy_check) else busy_check
+            stopped = bool(paused or not budget_ok or busy or
+                           (resource_ok is not None and not (resource_ok() if callable(resource_ok) else resource_ok))
+                           or store.one(
+                               "SELECT 1 FROM projects WHERE id=? AND (paused OR EXISTS "
+                               "(SELECT 1 FROM runs WHERE ended IS NULL) OR EXISTS "
+                               "(SELECT 1 FROM tasks WHERE project=? AND state='waiting_budget'))",
+                               (identifier, identifier)))
+        return stopped
+
+    def checkpoint():
+        if interrupted():
+            raise Cancelled("Foreground work takes priority")
+
+    yielded = {"status": "yielded", "last_event_seq": start}
+    knowledge = Knowledge(store)
+    try:
+        checkpoint()
+        with operation_cancellation(interrupted):
+            events = store.query("SELECT seq,run,kind FROM events WHERE project=? AND seq>? ORDER BY seq LIMIT ?",
+                                 (identifier, start, max_events))
+            end = events[-1]["seq"] if events else start
+            try:
+                head = main_head(project)
+            except Cancelled:
+                raise
+            except (ValueError, RuntimeError):
+                head = None
+            changed = head and head != previous.get("main_head")
+            if not events and not changed:
+                return {"status": "idle", "last_event_seq": start}
+            checkpoint()
+            since = current["last_run_at"] if current else 0
+            runs = list(dict.fromkeys(e["run"] for e in events if e["run"]))
+            for i in range(0, len(runs), 64):
+                checkpoint()
+                learn_recent(store, project, 64, run_ids=runs[i:i+64], checkpoint=checkpoint)
+            cases = list(observed_peers(store, identifier, runs, checkpoint))
+            checkpoint()
+            if cases:
+                diagnose_traces(store, identifier, cases, checkpoint=checkpoint)
+            if changed:
+                knowledge.refresh_main(project, head, checkpoint, interrupted)
+            checkpoint()
+            counts = knowledge.consolidate(identifier, checkpoint=checkpoint)
+            checkpoint()
+            # Include committed work from an interrupted pass exactly once in the next brief.
+            drafts = [r["id"] for r in store.query("SELECT id FROM learning_candidates WHERE project=? "
+                      "AND created>? AND status='pending' ORDER BY created", (identifier, since))]
+            diagnoses = store.one("SELECT count(*) AS n FROM trace_diagnoses WHERE project=? AND created>?",
+                                  (identifier, since))["n"]
+            changes = store.query("SELECT knowledge_id,kind FROM knowledge_events WHERE project=? AND created>? "
+                                  "AND kind IN ('invalidated','compressed','superseded') ORDER BY seq", (identifier, since))
+            brief = {"main_head": head or previous.get("main_head"), "events": len(events), "sessions": len(runs),
+                     "new_evidence": {"drafts": len(drafts), "diagnoses": diagnoses},
+                     "disputes": len({c["knowledge_id"] for c in changes if c["kind"] == "invalidated"}),
+                     "consolidation": counts,
+                     "reversible_changes": changes + [{"draft_id": d, "kind": "pending"} for d in drafts]}
+            with store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                checkpoint()
+                if not db.execute("INSERT INTO sleep_consolidation_cursor VALUES (?,?,?,'completed',?) "
+                                  "ON CONFLICT(project) DO UPDATE SET last_event_seq=excluded.last_event_seq,"
+                                  "last_run_at=excluded.last_run_at,status=excluded.status,summary_json=excluded.summary_json "
+                                  "WHERE last_event_seq=? AND last_run_at=?",
+                                  (identifier, end, time.time(), encode(brief), start,
+                                   current["last_run_at"] if current else None)).rowcount:
+                    return yielded
+            return {"status": "completed", "last_event_seq": end, **brief}
+    except Cancelled:
+        return yielded
+
+
 class Maintenance:
     # 上一次维护失败后的进程内退避截止时间；数据库不可写时仍能拦住每秒重试。
     maintenance_retry_at = 0
@@ -712,6 +810,12 @@ class Maintenance:
         for project in self.store.query("SELECT * FROM projects"):
             if getattr(self, "maintenance_stop", None) and self.maintenance_stop.is_set():
                 return
+            if not project["paused"]:
+                with self.scheduler_scope("knowledge", project["id"]):
+                    config = self.config(project["id"])
+                    run_sleep_consolidation(
+                        self.store, project, busy_check=self.maintenance_stop.is_set,
+                        resource_ok=lambda: self.resource_pressure.check(self.store.root, project, config)["admitted"])
             with self.scheduler_scope("maintenance_project", project["id"]):
                 config = self.config(project["id"])
                 cutoff = now - config["limits"]["retention_days"] * 86400

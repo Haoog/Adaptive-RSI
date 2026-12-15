@@ -84,12 +84,16 @@ class SupersededRecoveryTest(test_release_endpoints.DeliveryRecoveryTest):
         pr = {'url': self.url, 'state': 'MERGED', 'headRefOid': self.head,
               'headRefName': 'feat/rsi-' + self.run['id'], 'baseRefName': 'main',
               'headRepository': {'nameWithOwner': 'example/project'},
-              'headRepositoryOwner': {'login': 'example'}, 'mergeCommit': {'oid': merged_sha}}
-        with patch.object(delivery, 'checked', return_value=json.dumps([pr])):
+              'headRepositoryOwner': {'login': 'example'}, 'mergeCommit': {'oid': merged_sha},
+              'mergedAt': '2026-12-07T10:00:00Z'}
+        with patch.object(delivery, 'checked', return_value=json.dumps([pr])) as command:
             delivery.tick(self.runtime, now=10000000000, project_id=self.project)
+        self.assertIn('mergedAt', command.call_args.args[0][-1].split(','))
         saved = self.store.one('SELECT state,result FROM runs WHERE id=?', (self.run['id'],))
         result = json.loads(saved['result'])
         self.assertEqual(result['merged_sha'], merged_sha)
+        self.assertEqual(result['github_merged_at'], 1796637600)
+        self.assertEqual(result['merged_at'], 10000000000)
         self.assertFalse(result['close_pending'])
         # 只记合并事实而停在 superseded 时，该运行退出后续扫描：同一段代码进了
         # 主线却没有合并后验证回执，release/deploy 也永远不推进。
@@ -156,7 +160,7 @@ class SupersededRecoveryTest(test_release_endpoints.DeliveryRecoveryTest):
             delivery.tick(self.runtime, now=10000009000, project_id=self.project)
         self.assertEqual(json.loads(self.store.one('SELECT result FROM runs WHERE id=?', (self.run['id'],))['result'])['pr'], self.url)
 
-    def test_close_rechecks_identity_and_preserves_task(self):
+    def test_close_rechecks_identity_and_holds_requeue_after_takeover(self):
         self.prepare()
         pr = {'url': self.url, 'state': 'OPEN', 'headRefOid': self.head,
               'headRefName': 'feat/rsi-' + self.run['id'], 'baseRefName': 'main',
@@ -169,17 +173,15 @@ class SupersededRecoveryTest(test_release_endpoints.DeliveryRecoveryTest):
                 patch.object(delivery, 'checked') as command:
             delivery.tick(self.runtime, now=10000000100, project_id=self.project)
             command.assert_not_called()
-        # 失配后短期退避，不再每个调度周期查询同一个无法关闭的 PR。
-        with patch.object(delivery, 'pr_view') as view:
+        # 恢复原 head 也不恢复自动关闭授权，继续只读轮询至关闭。
+        with patch.object(delivery, 'pr_view', return_value=pr), patch.object(delivery, 'checked') as command:
             delivery.tick(self.runtime, now=10000000200, project_id=self.project)
-            view.assert_not_called()
-        self.assertIsNotNone(self.store.one("SELECT 1 FROM events WHERE kind='delivery_close_blocked'"))
-        with patch.object(delivery, 'pr_view', return_value=pr), \
-                patch.object(delivery, 'checked', return_value='') as command:
-            delivery.tick(self.runtime, now=10000004000, project_id=self.project)
-            self.assertEqual(command.call_args.args[0][1:3], ['pr', 'close'])
-        self.assertFalse(json.loads(self.store.one('SELECT result FROM runs WHERE id=?', (self.run['id'],))['result'])['close_pending'])
-        self.assertEqual(self.store.one('SELECT * FROM tasks WHERE id=?', (self.task['id'],)), before)
+            command.assert_not_called()
+        result = json.loads(self.store.one('SELECT result FROM runs WHERE id=?', (self.run['id'],))['result'])
+        self.assertFalse(result['close_pending'])
+        self.assertEqual(result['delivery_status'], 'human_takeover')
+        self.assertEqual(before['state'], 'queued')
+        self.assertEqual(self.store.one('SELECT state FROM tasks WHERE id=?', (self.task['id'],))['state'], 'blocked')
 
     def test_close_failure_backs_off_and_abandons_after_bounded_attempts(self):
         self.pending_close()

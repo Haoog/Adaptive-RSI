@@ -10,7 +10,7 @@ function localRemove(key){try{localStorage.removeItem(preferenceKey(key));}catch
 let state, projectId = window.RSIDesktop ? '' : localRead('rsi-project') || '', view = 'overview', settingsBaseline, toastTimer;
 const $ = id => document.getElementById(id);
 const evaluationNames={baseline:'修改前的版本',candidate:'原有功能检查',candidate_full:'修改后的完整测试',acceptance_baseline:'修改前的独立检查',acceptance_candidate:'修改后的独立检查'};
-const deliveryNames={waiting:'等待可合并状态',waiting_review:'等待必需评审',waiting_ci:'等待 CI',ci_failed:'线上检查未通过',stale:'基线或待验证改动已变化',feedback_replan:'按评审或 CI 反馈重排',issue_changed:'Issue 已变化，等待同步后重评',merged:'已合并',merge_sha_pending:'已合并，等待合并提交回执',merge_submitted:'已提交合并',closed:'已关闭',unverified_merge:'外部合并包含未经验证的改动',ready:'可合并'};
+const deliveryNames={human_takeover:'外部接手，仅读取 PR 状态',waiting:'等待可合并状态',waiting_review:'等待必需评审',waiting_ci:'等待 CI',ci_failed:'线上检查未通过',stale:'基线或待验证改动已变化',feedback_replan:'按评审或 CI 反馈重排',issue_changed:'Issue 已变化，等待同步后重评',merged:'已合并',merge_sha_pending:'已合并，等待合并提交回执',merge_submitted:'已提交合并',closed:'已关闭',unverified_merge:'外部合并包含未经验证的改动',ready:'可合并'};
 const statusNames = {expired:'候选已过期',releasing:'正在发布',deploying:'正在部署',release_failed:'发布未完成',deploy_failed:'部署未完成',ci_failed:'线上检查未通过',waiting_budget:'等待模型服务恢复用量',assessed:'价值已评估',unverified_merge:'未经验证的外部合并',reverted:'已恢复旧版本',merged:'已合并',pr_closed:'PR 已关闭',verified:'合并后验证通过',regressed:'合并后出现回归',deferred:'已暂缓',rejected:'不采纳',queued:'排队中',planning:'规划中',executing:'实现中',evaluating:'评估中',awaiting_approval:'待交付',pr_open:'PR 已创建',completed:'已完成',obsolete:'已过时',blocked:'已阻塞',failed:'未通过',interrupted:'已中断',cancelled:'已取消',insufficient_evidence:'证据不足',stable:'稳定使用',superseded:'已被替代',ready:'等待启用',pass:'通过',fail:'未通过',rolled_back:'已恢复旧版本'};
 const sourceNames = {goal:'用户目标',inspection:'自主发现',issue:'GitHub Issue',system_light:'轻量检查',system_deep:'深度检查',system_issues:'GitHub 问题同步',system_evolve:'策略改进',system_delivery:'交付跟踪与复查',system_reassess:'暂缓任务复核',system_publish:'批准交付'};
 const reviewNames = {correctness:'正确性',security:'安全性',maintainability:'可维护性',architecture:'架构',tests:'测试',scope:'改动范围',critical:'致命',high:'高',medium:'中',low:'低'};
@@ -61,6 +61,20 @@ const configReasonLabels={
  "config_invalid": "设置格式或字段无效，请检查配置后重试。"
 };
 const apiErrors={
+  "No pending candidate for this project": "没有匹配的待确认草稿，请刷新后核对。",
+  "Invalid draft edits": "请检查规则、依据和验收缺口的内容及长度。",
+  "Knowledge exceeds the prompt budget": "知识过长，请缩短规则或依据。",
+  "Cannot verify the reviewed commit": "无法核实草稿引用的提交，请检查本地仓库。",
+  "No current knowledge to revoke": "这条知识已不可撤销，请刷新后核对。",
+  "A revocation reason is required": "请填写撤销原因。",
+  "Invalid reason": "请填写有效的撤销原因，最多 2000 字符。",
+  "No active guardrail": "此护栏未启用，请刷新后核对。",
+  "Guardrail promotion must advance one tier": "护栏必须逐级升权，请刷新后核对等级。",
+  "Clean, complete historical replay required": "需要完整的历史回放，检出全部错例且没有误报。",
+  "Invalid historical replay": "历史回放校验失败，请重新回放。",
+  "Independent human confirmation required": "需要由提议者以外的人员独立确认。",
+  "Guardrail changed during review": "审核期间护栏已变更，请刷新后重新审核。",
+  "A matching replay digest is required for enforcement": "强制执行需要与回放记录匹配的摘要。",
  "No local main or origin/main ref; refresh the repository first":"找不到本地 main 或 origin/main 引用，请先刷新仓库。",
  "Provide an initial full main SHA, or use the saved review cursor":"请填写初始主线完整 SHA，已有进度时可直接使用复盘游标。",
  "The review base is no longer on the first-parent history of main":"复盘起点已不在主线第一父提交历史中。",
@@ -511,10 +525,10 @@ function expireSessionCopy(){
 function expireSession(){
  if(sessionExpired)return;
  sessionExpired=true;clearTimeout(refreshPollTimer);refreshPollTimer=null;
- expireSessionCopy();renderUpdate();
+ window.RSIObservatory?.disconnected();expireSessionCopy();renderUpdate();
 }
 function scheduleRefreshPoll(delay=refreshDelay()){if(sessionExpired)return;clearTimeout(refreshPollTimer);refreshPollTimer=setTimeout(()=>{refreshPollTimer=null;refresh().catch(error=>{if(!sessionExpired&&!error?.runtimeConnectionChanged)$('connection').textContent=t('连接中断');});},delay);}
-if(window.RSIDesktop)window.RSIDesktop.onLocalRuntimeDisconnected=renderUpdate;
+if(window.RSIDesktop)window.RSIDesktop.onLocalRuntimeDisconnected=()=>{window.RSIObservatory?.disconnected();renderUpdate();};
 if(window.RSIDesktop)window.RSIDesktop.onRemoteSessionRecovered=build=>{
  if(!sessionExpired)return;
  sessionExpired=false;
@@ -581,8 +595,10 @@ async function refresh(options={}){
    if(JSON.stringify([...select.options].map(x=>[x.value,x.text]))!==JSON.stringify(state.projects.map(p=>[p.id,projectLabel(p)]))){select.replaceChildren(...state.projects.map(p=>{const o=el('option',projectLabel(p));o.value=p.id;o.title=projectPath(p);return o;}));if(!state.projects.length){const o=el('option',t('尚未接入项目'));o.value='';select.append(o);}}
    if(projectId&&!scopeChosen&&!scopeInitialized){stashSettings();$('config-scope').value='project';settingsBaseline=null;scopeInitialized=true;}
    select.value=projectId;rememberNavigationHome();if(old!==projectId){stashSettings();closeTaskDetail();settingsBaseline=null;localWrite('rsi-project',projectId);goalDraftRestoredProject=projectId;}if(goalDraftRestoredProject!==projectId){restoreGoalDraft();goalDraftRestoredProject=projectId;}
-   render();if(firstState&&view==='usage')window.RSIUsage?.show();window.RSIExperience?.refreshed();
-  }catch(error){if(!ownsRestoreCheck()||runtime!==window.__RSI_MACHINE_KEY__)return;if(controller.signal.aborted){if(timedOut&&requestedProject===projectId&&!window.RSIDesktop?.isLocalDisconnected?.())$('connection').textContent=t('连接超时');return;}throw error;}
+   render();window.RSIObservatory?.refreshed();if(firstState&&view==='usage')window.RSIUsage?.show();window.RSIExperience?.refreshed();
+  }catch(error){if(!ownsRestoreCheck()||runtime!==window.__RSI_MACHINE_KEY__)return;
+   if((timedOut||!controller.signal.aborted)&&requestedProject===projectId&&ticket===refreshSequence)window.RSIObservatory?.disconnected();
+   if(controller.signal.aborted){if(timedOut&&requestedProject===projectId&&!window.RSIDesktop?.isLocalDisconnected?.())$('connection').textContent=t('连接超时');return;}throw error;}
   finally{clearTimeout(timeout);}
  })();refreshPromise=operation;
  try{return await operation;}catch(error){
@@ -593,6 +609,7 @@ async function refresh(options={}){
   throw error;
  }finally{if(refreshPromise===operation){refreshPromise=null;refreshController=null;refreshProject=null;refreshKey=null;}if(refreshQueued){refreshQueued=false;const waiters=refreshWaiters.splice(0),forceNext=refreshForce;refreshForce=false;let next;try{next=refresh({force:forceNext});}catch(error){for(const waiter of waiters)waiter.reject(error);scheduleRefreshPoll();}if(next)Promise.resolve(next).then(value=>waiters.forEach(waiter=>waiter.resolve(value)),error=>waiters.forEach(waiter=>waiter.reject(error)));}else scheduleRefreshPoll();}
 }
+const navigationViews=['overview','evolution','settings','models','usage','repo-map','lineage','value'];
 function parentView(name){return name==='tasks'?'overview':name;}
 let attentionCount=0;
 function attentionTotal(){
@@ -618,7 +635,7 @@ function renderNavigation(){
  document.querySelectorAll('.nav').forEach(node=>{const selected=node.dataset.view===parent;if(selected)node.setAttribute('aria-current','page');else node.removeAttribute('aria-current');});
  document.querySelector('#tasks-list')?.setAttribute('aria-live','off');
  $('settings-tabs').hidden=parent!=='settings';$('settings-context').hidden=!['settings','models'].includes(parent);
- $('page-name').textContent=t(parent==='settings'?(configScope==='global'?'通用设置':'项目设置'):{overview:'工作台',models:'模型服务',evolution:'自我改进记录',usage:'记录与用量'}[parent]);
+ $('page-name').textContent=t(parent==='settings'?(configScope==='global'?'通用设置':'项目设置'):{overview:'工作台',models:'模型服务',evolution:'自我改进记录',usage:'记录与用量','repo-map':'项目地图',lineage:'进化记录',value:'维护收益'}[parent]);
  $('project-settings').hidden=!projectId;$('back-workspace').hidden=parent==='overview';
  $('global-settings').classList.toggle('active',parent==='settings'&&configScope==='global');
  $('settings-context-title').textContent=parent==='models'?t('模型服务与分工'):configScope==='global'?t('通用默认设置'):(project?projectName(project):t('当前项目'))+' · '+t('项目设置');
@@ -702,6 +719,7 @@ function render(){
  if(project&&!readinessCache.has(project.id))safe(()=>checkReadiness());else renderReadiness();
  renderTelemetry();renderUpdate();if(['overview','tasks'].includes(view))renderTasks();if(view==='evolution')renderEvolution();if(view==='settings'&&!settingsBaseline)renderSettings();if(view==='models')window.RSIModelCenter?.show($('config-scope').value==='project'?projectId:null);
  renderSysHUD();
+ window.RSIObservatory?.sync();
 }
 let sysHudTimer=null,sysHudData=null;
 function bytesToLabel(n){if(n==null)return'?';if(n>=1073741824)return(n/1073741824).toFixed(1)+' GB';if(n>=1048576)return(n/1048576).toFixed(0)+' MB';return(n/1024).toFixed(0)+' KB';}
@@ -756,7 +774,7 @@ function rememberNavigationHome(){
 }
 function restoreRuntimeNavigation(){
  projectId=localRead('rsi-project')||'';let saved;try{saved=JSON.parse(localRead('rsi-navigation')||'null');}catch{}
- view=saved&&['overview','evolution','settings','models','usage'].includes(saved.view)?saved.view:'overview';
+ view=saved&&navigationViews.includes(saved.view)?saved.view:'overview';
  if(saved&&['active','attention','history','all'].includes(saved.filter))$('task-filter').value=saved.filter;
  if(saved)$('show-system-tasks').checked=saved.system===true;
  if(['global','project'].includes(saved?.scope)){$('config-scope').value=saved.scope;scopeChosen=true;}
@@ -769,7 +787,7 @@ function writeNavigation(name){
 }
 function showView(name,recordHistory=true){
  if(!state){toast(t('正在连接本地服务，请稍候再提交。'));return;}
- if(!['overview','tasks','evolution','settings','models','usage'].includes(name))return;
+ if(!navigationViews.includes(parentView(name)))return;
  document.querySelector?.('.storage-dialog[open]')?.close?.();
  const models=name==='models';name=name==='tasks'?'overview':name;
  if(view==='models'&&!models)window.RSIModelCenter?.leave?.();
@@ -784,13 +802,18 @@ function readNavigationRoute(){
  const route=new URLSearchParams(location.href?String(location.hash||'').replace(/^#/,''):''),requestedView=route.get('view'),requestedProject=route.get('project');
  if(['global','project'].includes(route.get('scope'))){$('config-scope').value=route.get('scope');scopeChosen=true;}
  if(requestedProject){projectId=requestedProject;}
- if(requestedView&&['overview','tasks','evolution','settings','models','usage'].includes(requestedView)){
-  view=requestedView==='tasks'?'overview':requestedView;
- }
+ if(navigationViews.includes(parentView(requestedView)))view=parentView(requestedView);
 }
 if(!window.RSIDesktop)readNavigationRoute();
 typeof window.addEventListener==='function'&&window.addEventListener('hashchange',()=>{
- if(!state)return;const route=new URLSearchParams(String(location.hash||'').replace(/^#/,'')),requested=route.get('view'),project=route.get('project')||history.state?.rsi_home_project||navigationHomeProject;
+ if(!state){
+  const route=new URLSearchParams(String(location.hash||'').replace(/^#/,'')),requested=route.get('view'),project=route.get('project')||history.state?.rsi_home_project||navigationHomeProject,scope=route.get('scope');
+  if(project){projectId=project;localWrite('rsi-project',projectId);}
+  if(['global','project'].includes(scope)){$('config-scope').value=scope;scopeChosen=true;}
+  if(navigationViews.includes(parentView(requested)))view=parentView(requested);else if(!requested)view='overview';
+  return;
+ }
+ const route=new URLSearchParams(String(location.hash||'').replace(/^#/,'')),requested=route.get('view'),project=route.get('project')||history.state?.rsi_home_project||navigationHomeProject;
  const scope=route.get('scope'),projectChanged=!!(project&&state.projects.some(item=>item.id===project)&&project!==projectId),scopeChanged=['global','project'].includes(scope)&&scope!==$('config-scope').value;
  // Preserve the outgoing form before applying the complete historical destination.
  stashSettings();if(projectChanged)stashGoalDraft();closeTaskDetail(false);
@@ -799,7 +822,7 @@ typeof window.addEventListener==='function'&&window.addEventListener('hashchange
  if(projectChanged||scopeChanged)settingsBaseline=null;
  if(projectChanged){restoreGoalDraft();goalDraftRestoredProject=projectId;}
  const task=route.get('task');
- showView(requested&&['overview','tasks','evolution','settings','models','usage'].includes(requested)?requested:'overview',false);
+ showView(navigationViews.includes(parentView(requested))?requested:'overview',false);
  if(task&&project&&state.projects.some(item=>item.id===project))window.dispatchEvent(new CustomEvent('rsi-history-task',{detail:{task,project}}));
  else if(projectChanged)safe(refresh);
 });
@@ -807,7 +830,7 @@ function exportSavedView(){return JSON.stringify({version:1,view,project:project
 function importSavedView(text){
  if(typeof text!=='string'||text.length>4096)throw Error(t('视图文件无效或项目不可用。'));
  let saved;try{saved=JSON.parse(text);}catch{throw Error(t('视图文件无效或项目不可用。'));}
- if(!saved||saved.version!==1||!['overview','evolution','settings','models','usage'].includes(saved.view)||!['active','attention','history','all'].includes(saved.filter)||typeof saved.system!=='boolean'||!state.projects.some(project=>project.id===saved.project))throw Error(t('视图文件无效或项目不可用。'));
+ if(!saved||saved.version!==1||!navigationViews.includes(saved.view)||!['active','attention','history','all'].includes(saved.filter)||typeof saved.system!=='boolean'||!state.projects.some(project=>project.id===saved.project))throw Error(t('视图文件无效或项目不可用。'));
  stashSettings();stashGoalDraft();closeTaskDetail();projectId=saved.project;localWrite('rsi-project',projectId);$('project-select').value=projectId;$('task-filter').value=saved.filter;$('show-system-tasks').checked=saved.system;taskOffset=0;settingsBaseline=null;restoreGoalDraft();showView(saved.view);safe(refresh);
 }
 function savedViewControls(){
@@ -1217,6 +1240,8 @@ async function showTask(task,restoreView,queueDraft){if(queueDraft===undefined&&
  if(stillCurrent()&&!$('detail-dialog').open)$('detail-dialog').showModal();}
 }
 const evolutionReasons={
+ "Even winning every holdout family cannot meet the promotion threshold":"即使最终评估集全胜也无法晋升，已保留新鲜样本。",
+ "Promotion requires consistent real-task wins across both splits":"真实任务的一致胜场不足，晋升需要两个集合都有真实任务胜场。",
  "Need independent validation/holdout cases before proposing":"需要先导入独立的验证集和最终评估集任务，才能提出改进方案。",
  "Validation or holdout exposure limit reached; import new cases or raise evolution.max_holdout_uses":"验证集或最终评估集的曝光次数已达上限；请导入新的评估任务，或在项目配置中调高 evolution.max_holdout_uses。",
  "Too few independent, repeated improvements for promotion":"独立用例的重复改进证据不足，暂不能晋升。",
@@ -1239,7 +1264,7 @@ function experimentEvidence(card,c){
    const data=await api('candidate?id='+encodeURIComponent(c.id)+'&project='+encodeURIComponent(c.project));
    if(!detail.isConnected)return;
    const report=data.comparison, cohorts=el('div');
-   for(const row of report.cohorts){const source={real:t('真实任务'),synthetic:t('合成任务')}[row.source]||t('未知'),split={validation:t('验证集'),holdout:t('最终评估集'),development:t('开发集')}[row.split]||t('未知'),size={small:t('短任务'),medium:t('中等任务'),large:t('长任务')}[row.size]||t('未知');cohorts.append(el('p',source+' · '+split+' · '+size+' / '+t('独立用例')+': '+row.families+' / '+t('胜 / 负 / 平')+': '+row.wins+' / '+row.losses+' / '+row.ties));}
+   for(const row of report.cohorts){const source={real:t('真实任务'),synthetic:t('合成任务')}[row.source]||t('未知'),split={validation:t('验证集'),holdout:t('最终评估集'),development:t('开发集')}[row.split]||t('未知'),size={small:t('短任务'),medium:t('中等任务'),large:t('长任务')}[row.size]||t('未知');cohorts.append(el('p',source+' · '+split+' · '+size+' / '+t('独立用例')+': '+row.families+' / '+t('一致胜 / 部分胜 / 负 / 平')+': '+(row.consistent_wins??t('未知'))+' / '+(row.partial_wins??t('未知'))+' / '+row.losses+' / '+row.ties));}
    if(report.incomplete_trials>0)cohorts.append(el('p',t('未计入胜负的配对试验')+' · '+report.incomplete_trials,'muted'));
    cohorts.append(el('p',t('分组结果仅描述已观察样本，不代表对其他任务的收益。')));
    detail.append(cohorts);
@@ -1263,10 +1288,26 @@ function experimentEvidence(card,c){
   }finally{loading=false;}
  });});card.append(detail);
 }
-function renderEvolution(){const summary=$('suite-summary');summary.replaceChildren();if(loadedStateSections.analyticsProject===(projectId||null)){const limit=Number(currentProject()?.config?.evolution?.max_holdout_uses??state.config?.evolution?.max_holdout_uses);for(const [split,title,description]of [['development',t('开发集'),t('用于提出和调整待验证改动')],['validation',t('验证集'),t('配对比较 · 受限复用')],['holdout',t('最终评估集'),t('隐藏任务 · 限制曝光次数')]]){const row=(state.cases||[]).find(c=>c.project===projectId&&c.split===split),count=row?.count||0,uses=row?.uses||0,usage=split!=='development'&&count>0&&Number.isFinite(limit)&&limit>0?t('已用 ')+uses+'/'+(count*limit)+' · ':'',card=el('article',undefined,'suite-card');card.append(el('strong',count),el('span',title),el('small',usage+description));summary.append(card);}}else summary.append(el('p',t('验证统计加载中。'),'muted'));
+function renderEvolution(){
+ const summary=$('suite-summary');summary.replaceChildren();
+ if(loadedStateSections.analyticsProject===(projectId||null)){
+  const limit=Number(currentProject()?.config?.evolution?.max_holdout_uses??state.config?.evolution?.max_holdout_uses);
+  for(const [split,title,description] of [['development',t('开发集'),t('用于提出和调整待验证改动')],['validation',t('验证集'),t('配对比较 · 受限复用')],['holdout',t('最终评估集'),t('晋升只使用未曝光的样本')]]){
+   const row=(state.cases||[]).find(c=>c.project===projectId&&c.split===split),count=row?.count||0;
+   const card=el('article',undefined,'suite-card');
+   card.append(el('strong',count),el('span',title));
+   if(split==='holdout'){
+    const fresh=count===0?0:row.fresh;
+    card.append(el('small',t('可用新鲜样本')+' · '+(Number.isInteger(fresh)?fresh:t('未知'))));
+   }
+   const usage=split!=='development'&&count>0&&Number.isFinite(limit)&&limit>0?t('已用 ')+(row.uses||0)+'/'+(count*limit)+' · ':'';
+   card.append(el('small',usage+description));summary.append(card);
+  }
+ }else summary.append(el('p',t('验证统计加载中。'),'muted'));
  $('experiment-readiness').textContent=t('改进方案需通过独立样本的前后对照验证；调用与 tokens 只记录用量。');
  const list=$('candidates');list.replaceChildren();if(loadedStateSections.candidatesProject!==(projectId||null)){list.append(el('p',t('正在加载改进方案…'),'empty-copy'));return;}const candidates=scoped(state.candidates||[]);if(!candidates.length)list.append(el('p',t('还没有改进方案。积累运行记录后会自动提出，也可以手动发起。'),'empty-copy'));
  for(const c of candidates){const card=el('article',undefined,'panel candidate-card'),top=el('div',undefined,'panel-title'),independent=c.independent_cases??c.trial_count??0,trials=c.trial_count??independent;top.append(el('h2',{strategy:t('执行策略'),meta_strategy:t('规划方法'),adapter:t('项目执行说明')}[c.kind]||c.kind),badge(c.status));card.append(top,el('div',(c.parent?c.parent.slice(0,8):'BASELINE')+' → '+c.id.slice(0,8),'lineage'),el('p',c.content.guidance),el('p',evolutionReason(c.reason),'muted'),el('small',independent+t(' 个独立用例 · 共 ')+trials+t(' 次配对运行 · ')+stamp(c.created),'muted'));
+  card.id='policy-'+c.id;card.tabIndex=-1;
   experimentEvidence(card,c);
   if(c.status==='stable')card.append(action(t('恢复到上一个已验证版本'),async()=>{await api('rollback',{candidate:c.id});toast(t('策略已恢复旧版本'));await refresh({force:true});}));
   if(c.status==='ready')card.append(action(t('启用这个策略'),async()=>{if(!(await uiConfirm(t('启用后会替换当前稳定策略，并开始有限监控；出现回归时可以回滚。确认启用？'))))return;await api('evolution/promote',{candidate:c.id});toast(t('策略已启用'));await refresh({force:true});}));
@@ -1627,7 +1668,7 @@ $('project-form').addEventListener('submit',event=>{event.preventDefault();safe(
    }
   }
   if(github?importCurrent()&&!retryUrls.length:current()){
-   stashSettings();closeTaskDetail();projectId=addedProject;localWrite('rsi-project',projectId);writeNavigation(view);settingsBaseline=null;dialog.close();$('project-form').reset();$('project-source').dispatchEvent(new Event('change'));$('import-status').textContent='';
+   stashSettings();closeTaskDetail();projectId=addedProject;localWrite('rsi-project',projectId);if([...$('project-select').options].some(o=>o.value===projectId))$('project-select').value=projectId;writeNavigation(view);settingsBaseline=null;dialog.close();$('project-form').reset();$('project-source').dispatchEvent(new Event('change'));$('import-status').textContent='';
    const restoreMessage=restored?t('项目已恢复并保持暂停：')+(restored.name||t('未命名项目')):'';
    toast(restoreMessage||(existingProject?t('该路径已接入')+t('：')+(existingProject.name||t('未命名项目'))+' · '+t(existingProject.paused?'已暂停':'运行中')+' · '+t('未修改名称或启用状态'):t('项目已接入')));
    if(restored){

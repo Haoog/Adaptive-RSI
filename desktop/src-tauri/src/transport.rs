@@ -2,7 +2,7 @@ use super::*;
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
 #[derive(Clone)]
-pub struct Transport(Arc<reqwest::Client>);
+pub struct Transport(pub(super) Arc<reqwest::Client>);
 
 impl Transport {
     pub(super) fn same_connection(&self, other: &Self) -> bool {
@@ -40,7 +40,7 @@ impl From<&Connection> for Target {
 pub struct Control {
     pub gate: tokio::sync::RwLock<()>,
     pub connection_change: tokio::sync::Mutex<()>,
-    rotation: tokio::sync::Mutex<()>,
+    pub(super) rotation: tokio::sync::Mutex<()>,
     requests: Mutex<Requests>,
 }
 
@@ -51,6 +51,23 @@ struct Requests {
 }
 
 impl Control {
+    pub(super) fn lease(&self, id: String, capacity: usize) -> Result<Lease<'_>, String> {
+        if !valid_id(&id) { return Err("Invalid request ID".into()); }
+        let cancel = {
+            let mut requests = self.requests.lock().unwrap();
+            requests.entries.retain(|_, (_, active, at)| *active || at.elapsed() < Duration::from_secs(30));
+            if requests.entries.values().filter(|(_, active, _)| *active).count() >= capacity { return Err("Requests busy".into()); }
+            if requests.entries.get(&id).is_some_and(|(_, active, _)| *active) { return Err("Duplicate request ID".into()); }
+            if requests.entries.remove(&id).is_some() || requests.overflow_until.is_some_and(|until| Instant::now() < until) {
+                return Err("Request cancelled".into());
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            requests.entries.insert(id.clone(), (cancel.clone(), true, Instant::now()));
+            cancel
+        };
+        Ok(Lease { control: self, id, cancel })
+    }
+
     pub fn cancel(&self, id: &str) {
         if !valid_id(id) { return; }
         let mut requests = self.requests.lock().unwrap();
@@ -71,6 +88,7 @@ impl Control {
         }
     }
 
+    #[cfg(test)]
     pub fn active(&self) -> usize {
         self.requests.lock().unwrap().entries.values().filter(|(_, active, _)| *active).count()
     }
@@ -80,7 +98,7 @@ fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 100 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-struct Lease<'a> { control: &'a Control, id: String, cancel: Arc<AtomicBool> }
+pub(super) struct Lease<'a> { control: &'a Control, id: String, pub(super) cancel: Arc<AtomicBool> }
 impl Drop for Lease<'_> {
     fn drop(&mut self) { self.control.requests.lock().unwrap().entries.remove(&self.id); }
 }
@@ -275,20 +293,7 @@ pub(super) async fn request_for_connection(
     id: String,
     generation: u64,
 ) -> Result<Reply, String> {
-    if !valid_id(&id) { return Err("Invalid request ID".into()); }
-    let cancel = {
-        let mut requests = state.transport.requests.lock().unwrap();
-        requests.entries.retain(|_, (_, active, at)| *active || at.elapsed() < Duration::from_secs(30));
-        if requests.entries.values().filter(|(_, active, _)| *active).count() >= 64 { return Err("Requests busy".into()); }
-        if requests.entries.get(&id).is_some_and(|(_, active, _)| *active) { return Err("Duplicate request ID".into()); }
-        if requests.entries.remove(&id).is_some() || requests.overflow_until.is_some_and(|until| Instant::now() < until) {
-            return Err("Request cancelled".into());
-        }
-        let cancel = Arc::new(AtomicBool::new(false));
-        requests.entries.insert(id.clone(), (cancel.clone(), true, Instant::now()));
-        cancel
-    };
-    let lease = Lease { control: &state.transport, id, cancel };
+    let lease = state.transport.lease(id, 64)?;
     let connection = state.target.lock().unwrap().as_ref().map(|current| current.transport.clone());
     let rotating = path.split('?').next() == Some("session/rotate") && body.is_some();
     let operation = async {
@@ -318,6 +323,7 @@ pub(super) async fn request_for_connection(
         };
         let (reply, credentials) = call(&target, path, body).await?;
         if let Some((cookie, csrf)) = credentials {
+            state.streams.cancel_all();
             for slot in [&state.target, &state.local] {
                 if let Some(current) = slot.lock().unwrap().as_mut() {
                     if current.transport.same_connection(&target.transport) && current.csrf == target.csrf {

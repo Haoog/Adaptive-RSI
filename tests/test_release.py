@@ -1,5 +1,6 @@
 import ast
 import base64
+from contextlib import ExitStack
 import copy
 import hashlib
 import importlib.util
@@ -13,7 +14,7 @@ import tempfile
 import time
 import unittest
 import urllib.parse
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from adaptive_rsi.config import DEFAULTS, validate
 from adaptive_rsi.gitops import git
@@ -1669,6 +1670,129 @@ class ReleaseVersionPatchTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "independently reconstructed"):
                 module.verify_generated(base, git(root, "rev-parse", "HEAD"))
 
+class ReleasePublicationTest(unittest.TestCase):
+    def setUp(self):
+        from scripts import release as module
+
+        self.module = module
+        self.tag = 'v1.3.0'
+        self.draft = {'id': 17, 'tag_name': self.tag, 'draft': True, 'assets': []}
+        self.published = dict(self.draft, draft=False)
+        self.changelog = ('# History\n\n## Unreleased\n\n- Future change\n\n## 1.3.0\n\n'
+                          f'<!-- adaptive-rsi-release:1.3.0;base:{TRUSTED} -->\n\n'
+                          '- Current change\n\n### Details\n\n- More context\n\n## 1.2.3\n\n- Old change\n')
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.asset = Path(temp.name) / 'expected.zip'
+        self.asset.write_bytes(b'verified asset')
+        mocks = ExitStack()
+        self.addCleanup(mocks.close)
+        mocks.enter_context(patch.dict(os.environ, {'GITHUB_REPOSITORY': 'owner/repo'}))
+        snapshots = {'adaptive_rsi/__init__.py': '__version__ = "1.3.0"\n', 'CHANGELOG.md': self.changelog}
+        mocks.enter_context(patch.object(module, 'read_at', side_effect=lambda sha, name: snapshots[name]))
+        self.verify = mocks.enter_context(patch.object(module, 'verify_generated'))
+        mocks.enter_context(patch.object(module, 'validate_proof'))
+        mocks.enter_context(patch.object(module, 'release_assets', return_value=[self.asset]))
+        self.out = mocks.enter_context(patch.object(module, 'output'))
+        self.run = mocks.enter_context(patch.object(module, 'run', side_effect=self.run_command))
+        self.api = mocks.enter_context(patch.object(module, 'gh', side_effect=self.github))
+        self.release = self.draft
+        self.inventory = []
+        self.upload_inventory = ['expected.zip']
+        self.download_content = self.asset.read_bytes()
+
+    def run_command(self, *args):
+        if args == ('git', 'rev-parse', 'HEAD'):
+            return MERGED
+        if args[:3] == ('gh', 'release', 'upload'):
+            self.inventory = self.upload_inventory
+            return
+        if args[:3] == ('gh', 'release', 'download'):
+            (Path(args[-1]) / self.asset.name).write_bytes(self.download_content)
+            return
+        self.fail(f'Unexpected command {args}')
+
+    def github(self, endpoint, method='GET', **fields):
+        if endpoint == 'git/matching-refs/tags/' + self.tag:
+            return [{'ref': 'refs/tags/' + self.tag, 'object': {'type': 'commit', 'sha': MERGED}}]
+        if endpoint == 'releases?per_page=100&page=1':
+            return [self.release] if self.release else []
+        if endpoint == 'releases' and method == 'POST':
+            return self.draft
+        if endpoint == 'releases/17/assets?per_page=100&page=1':
+            return [{'name': name} for name in self.inventory]
+        if endpoint == 'releases/17' and method == 'GET':
+            return self.draft
+        if endpoint == 'releases/17' and method == 'PATCH':
+            self.assertFalse(fields['draft'])
+            return self.published
+        self.fail(f'Unexpected GitHub call {method} {endpoint}')
+
+    def test_publish_creates_draft_with_current_notes_and_rechecks_exact_id(self):
+        self.release = None
+        self.module.publish()
+        self.verify.assert_called_once_with(TRUSTED, MERGED)
+        notes = ('- Current change\n\n### Details\n\n- More context\n\n'
+                 '[升级说明](https://github.com/owner/repo/blob/v1.3.0/RELEASING.md#用户端稳定更新) · '
+                 '[完整版本历史](https://github.com/owner/repo/blob/v1.3.0/CHANGELOG.md)\n')
+        self.assertEqual(self.api.call_args_list[-5:], [
+            call('releases', 'POST', tag_name=self.tag, target_commitish=MERGED,
+                               draft=True, name='Adaptive RSI 1.3.0', body=notes),
+            call('releases/17/assets?per_page=100&page=1'),
+            call('releases/17'),
+            call('releases/17/assets?per_page=100&page=1'),
+            call('releases/17', 'PATCH', draft=False, body=notes),
+        ])
+        self.out.assert_called_once_with(mode='published', sha=MERGED, version='1.3.0')
+
+    def test_draft_retry_blocks_extra_and_incomplete_inventory_then_can_resume(self):
+        for before, after, missing, extra, uploaded in [
+            (['stale.zip'], [], 'expected.zip', 'stale.zip', False),
+            ([], ['expected.zip', 'late.zip'], None, 'late.zip', True),
+            ([], [], 'expected.zip', None, True),
+        ]:
+            with self.subTest(before=before, after=after):
+                self.api.reset_mock()
+                self.run.reset_mock()
+                self.inventory, self.upload_inventory = before, after
+                with self.assertRaisesRegex(ValueError, 'missing: .*; extra: ') as error:
+                    self.module.publish()
+                self.assertIn(f"missing: {[missing] if missing else []}", str(error.exception))
+                self.assertIn(f"extra: {[extra] if extra else []}", str(error.exception))
+                self.assertFalse(any('PATCH' in call.args for call in self.api.call_args_list))
+                self.assertEqual(any('upload' in call.args for call in self.run.call_args_list), uploaded)
+        self.inventory = self.upload_inventory = ['expected.zip']
+        self.module.publish()
+        self.out.assert_called_once_with(mode='published', sha=MERGED, version='1.3.0')
+        self.assertFalse(any('POST' in call.args for call in self.api.call_args_list))
+
+    def test_existing_public_release_requires_exact_names_and_bytes_without_mutation(self):
+        self.release = self.published
+        with self.assertRaisesRegex(ValueError, 'missing:.*expected.zip'):
+            self.module.publish()
+        self.inventory = [self.asset.name]
+        self.download_content = b'different asset'
+        with self.assertRaisesRegex(ValueError, 'refusing to replace immutable assets'):
+            self.module.publish()
+        self.download_content = self.asset.read_bytes()
+        self.module.publish()
+        self.out.assert_called_once_with(mode='already_published', sha=MERGED, version='1.3.0')
+        self.assertTrue(all(len(call.args) == 1 for call in self.api.call_args_list))
+        self.assertTrue(all(call.args[0] == 'git' or call.args[2] == 'download'
+                            for call in self.run.call_args_list))
+
+    def test_release_and_asset_listings_follow_later_pages(self):
+        earlier = [{'tag_name': f'v0.0.{index}'} for index in range(100)]
+        assets = [{'name': f'asset-{index}'} for index in range(100)]
+        self.api.side_effect = [earlier, [self.draft], assets, [{'name': 'late.zip'}]]
+        self.assertEqual(self.module.release_for_tag(self.tag), self.draft)
+        self.assertEqual(self.module.remote_asset_names(17), {item['name'] for item in assets} | {'late.zip'})
+        self.assertEqual([call.args[0] for call in self.api.call_args_list], [
+            'releases?per_page=100&page=1', 'releases?per_page=100&page=2',
+            'releases/17/assets?per_page=100&page=1', 'releases/17/assets?per_page=100&page=2',
+        ])
+
+
 class ReleaseVerificationDispatchTest(unittest.TestCase):
     def test_local_cli_delegates_prepare_to_canonical_workflow(self):
         from scripts import release as module
@@ -2135,12 +2259,10 @@ class WorkflowConfigurationTest(unittest.TestCase):
             self.assertIn("tests." + path.stem, text)
 
     def test_python_matrix_covers_every_non_darwin_test_method(self):
-        workflow = self.workflow("checks.yml")
-        modules = {
-            module
-            for item in workflow["jobs"]["python"]["strategy"]["matrix"]["include"]
-            for module in item["modules"].split()
-        }
+        from scripts.check_test_matrix import standard_groups
+
+        main, quick = standard_groups(self.ROOT / ".github/workflows/checks.yml")
+        selectors = set(quick).union(*main)
         for path in sorted((self.ROOT / "tests").glob("test_*.py")):
             tree = ast.parse(path.read_text())
             module = "tests." + path.stem
@@ -2157,8 +2279,8 @@ class WorkflowConfigurationTest(unittest.TestCase):
                         continue
                     test_id = module + "." + cls.name + "." + method.name
                     with self.subTest(test=test_id):
-                        self.assertTrue(module in modules or module + "." + cls.name in modules,
-                                        test_id + " is not covered by the Ubuntu Python matrix")
+                        self.assertTrue({module, module + "." + cls.name, test_id} & selectors,
+                                        test_id + " is not covered by standard Ubuntu Python CI")
 
     def test_delivery_matrix_runs_each_original_case_once(self):
         from collections import Counter

@@ -6,7 +6,7 @@ from pathlib import Path
 
 # 只允许已知机器错误码离开服务端；异常文本可能包含路径、请求正文或凭据。
 SAFE_ERROR_CODES = frozenset("""
-unknown_provider invalid_provider invalid_mode invalid_key invalid_reference missing_key
+write_not_enabled unknown_provider invalid_provider invalid_mode invalid_key invalid_reference missing_key
 keychain_unavailable keychain_locked keychain_failed credential_file_unavailable
 builtin_provider provider_in_use update_in_progress connection_changed invalid_model
 invalid_routes too_many_models unsupported_model_kind probe_failed default_effort_required
@@ -25,6 +25,20 @@ authorization_failed device_auth_unavailable auth_container_unavailable auth_wor
 
 # 精确匹配固定业务校验文案；不使用前缀匹配，也不携带用户提交的字段或值。
 SAFE_VALIDATION_MESSAGES = frozenset("""
+No pending candidate for this project
+Invalid draft edits
+Knowledge exceeds the prompt budget
+Cannot verify the reviewed commit
+No current knowledge to revoke
+A revocation reason is required
+Invalid reason
+No active guardrail
+Guardrail promotion must advance one tier
+Clean, complete historical replay required
+Invalid historical replay
+Independent human confirmation required
+Guardrail changed during review
+A matching replay digest is required for enforcement
 No local main or origin/main ref; refresh the repository first
 Provide an initial full main SHA, or use the saved review cursor
 The review base is no longer on the first-parent history of main

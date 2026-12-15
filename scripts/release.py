@@ -25,7 +25,10 @@ def gh(endpoint, method="GET", **fields):
     path = "repos/" + os.environ["GITHUB_REPOSITORY"] + ("/" + endpoint if endpoint else "")
     args = ["gh", "api", path, "--method", method]
     for key, value in fields.items():
-        args += ["-f", key + "=" + str(value)]
+        if isinstance(value, bool):
+            args += ["-F", key + "=" + json.dumps(value)]
+        else:
+            args += ["-f", key + "=" + str(value)]
     output = run(*args)
     return json.loads(output) if output else {}
 
@@ -245,13 +248,15 @@ def release_verification_title(pr, sha):
     return f"Release verification PR #{int(pr)} @{sha}"
 
 
-def paged_items(endpoint, key):
+def paged_items(endpoint, key=None):
     items, page = [], 1
     while True:
         response = gh(endpoint + ('&' if '?' in endpoint else '?') + f'per_page=100&page={page}')
-        batch = response.get(key)
+        batch = response
+        if key is not None:
+            batch = response.get(key) if isinstance(response, dict) else None
         if not isinstance(batch, list):
-            raise ValueError('Incomplete GitHub listing; refusing an uncertain dispatch')
+            raise ValueError('Incomplete GitHub listing: ' + endpoint)
         items.extend(batch)
         if len(batch) < 100:
             return items
@@ -403,10 +408,43 @@ def gate(pr_number, expected_sha):
     output(sha=expected_sha, base=pr["base"]["sha"])
 
 
+def github_release_notes(changelog, target, repository, tag):
+    sections = re.split(r"(?m)^## ", changelog)
+    for section in sections[1:]:
+        version, _, body = section.partition("\n")
+        if version.strip() == target:
+            entries = re.sub(r"(?m)^<!-- adaptive-rsi-release:[^\n]*-->[ \t]*\n?", "", body).strip()
+            if entries:
+                root = f"https://github.com/{repository}/blob/{tag}"
+                return (f"{entries}\n\n"
+                        f"[升级说明]({root}/RELEASING.md#用户端稳定更新) · "
+                        f"[完整版本历史]({root}/CHANGELOG.md)\n")
+            break
+    raise ValueError("Changelog has no release entries for " + target)
+
+
+def release_for_tag(tag):
+    return next((item for item in paged_items("releases") if item["tag_name"] == tag), None)
+
+
+def remote_asset_names(release_id):
+    names = [item["name"] for item in paged_items(f"releases/{release_id}/assets")]
+    if len(names) != len(set(names)):
+        raise ValueError("GitHub release asset listing contains duplicate names")
+    return set(names)
+
+
+def require_asset_set(expected, actual, *, allow_missing=False):
+    missing, extra = expected - actual, actual - expected
+    if extra or (missing and not allow_missing):
+        raise ValueError(f"Release asset list differs; missing: {sorted(missing)}; extra: {sorted(extra)}")
+
+
 def publish():
     head = run("git", "rev-parse", "HEAD")
     target = get_version(read_at(head, "adaptive_rsi/__init__.py"))
-    marker = re.search(r"<!-- adaptive-rsi-release:" + re.escape(target) + r";base:([a-f0-9]{40}) -->", read_at(head, "CHANGELOG.md"))
+    changelog = read_at(head, "CHANGELOG.md")
+    marker = re.search(r"<!-- adaptive-rsi-release:" + re.escape(target) + r";base:([a-f0-9]{40}) -->", changelog)
     if not marker:
         raise ValueError("Formal releases require the generated and reviewed version PR")
     verify_generated(marker[1], head)
@@ -422,25 +460,35 @@ def publish():
             raise ValueError("Version tag already points to another commit; never move release tags")
     else:
         gh("git/refs", "POST", ref="refs/tags/" + tag, sha=head)
-    releases = gh("releases?per_page=100")
-    previous = next((item for item in releases if item["tag_name"] == tag), None)
+    repository = os.environ["GITHUB_REPOSITORY"]
     assets = release_assets(ROOT / "dist", target)
+    expected = {path.name for path in assets}
+    previous = release_for_tag(tag)
     if previous and not previous["draft"]:
-        if {item["name"] for item in previous.get("assets", [])} != {path.name for path in assets}:
-            raise ValueError("Existing release asset list differs; refusing to claim a complete immutable release")
+        require_asset_set(expected, remote_asset_names(previous["id"]))
         with tempfile.TemporaryDirectory() as temp:
             for path in assets:
-                run("gh", "release", "download", tag, "--repo", os.environ["GITHUB_REPOSITORY"], "--pattern", path.name, "--dir", temp)
+                run("gh", "release", "download", tag, "--repo", repository, "--pattern", path.name, "--dir", temp)
                 if hashlib.sha256((Path(temp) / path.name).read_bytes()).digest() != hashlib.sha256(path.read_bytes()).digest():
                     raise ValueError("Existing release asset differs; refusing to replace immutable assets")
         output(mode="already_published", sha=head, version=target)
         return
-    if not previous:
-        run("gh", "release", "create", tag, "--repo", os.environ["GITHUB_REPOSITORY"], "--verify-tag", "--draft",
-            "--title", "Adaptive RSI " + target, "--notes-file", str(ROOT / "CHANGELOG.md"))
-    # Upload while draft. A crash can safely resume without exposing incomplete assets.
-    run("gh", "release", "upload", tag, "--repo", os.environ["GITHUB_REPOSITORY"], "--clobber", *map(str, assets))
-    run("gh", "release", "edit", tag, "--repo", os.environ["GITHUB_REPOSITORY"], "--draft=false")
+    notes = github_release_notes(changelog, target, repository, tag)
+    if previous is None:
+        previous = gh("releases", "POST", tag_name=tag, target_commitish=head, draft=True,
+                      name="Adaptive RSI " + target, body=notes)
+    release_id = previous["id"]
+    endpoint = f"releases/{release_id}"
+    if previous["tag_name"] != tag or not previous["draft"]:
+        raise ValueError("Expected a draft release for " + tag)
+    require_asset_set(expected, remote_asset_names(release_id), allow_missing=True)
+    # Retries replace expected draft assets with the verified local bytes.
+    run("gh", "release", "upload", tag, "--repo", repository, "--clobber", *map(str, assets))
+    current = gh(endpoint)
+    if current["tag_name"] != tag or not current["draft"]:
+        raise ValueError("Draft release changed before publication: " + tag)
+    require_asset_set(expected, remote_asset_names(release_id))
+    gh(endpoint, "PATCH", draft=False, body=notes)
     output(mode="published", sha=head, version=target)
 
 

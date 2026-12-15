@@ -4,6 +4,25 @@
 
 ## Unreleased
 
+## 0.6.0
+
+<!-- adaptive-rsi-release:0.6.0;base:ce216b9726da6c785d16009af69bf2d1969ed245 -->
+
+- Adaptive RSI now bundles the new desktop by default. Set `RSI_DESKTOP_UI=classic` to build the original console.
+- Policy archives use conservative interval dominance and paired family statistics. Historical replay freezes context at the baseline and shares a common judge.
+- Preflight and execution share fallback admission. Costs follow the calls for each decision. Terminal outcomes and enforced guardrail stops are recorded.
+
+- **Workspace and run recovery.** Recover a lost requirement revision receipt with the same request ID. Desktop settings show separate update results for the client and backend service. Task details show stage checkpoints and which were reused or invalidated. ([`d9effcb4`](https://github.com/Haoog/Adaptive-RSI/commit/d9effcb4))
+- **Acceptance, usage, and desktop recovery.** Independent acceptance rejects duplicate check names and reports missing results explicitly. When only total usage is available, the breakdown stays unknown. A legacy DMG can be opened again after an open attempt fails. ([`27c13480`](https://github.com/Haoog/Adaptive-RSI/commit/27c13480))
+- **Desktop backups and installation.** Publishing backups supports FAT32 and exFAT and preserves existing files with the same name. Installation checks staging space, and update recovery verifies the installation receipt. ([`6a0a2b96`](https://github.com/Haoog/Adaptive-RSI/commit/6a0a2b96))
+- **Desktop downloads and update cancellation.** Legacy DMG downloads can resume and are verified before mounting. The local runner can resume claiming tasks after an update is cancelled. ([`9a6bb741`](https://github.com/Haoog/Adaptive-RSI/commit/9a6bb741))
+- **Inspection, retrospective, and delivery evidence.** Task details retain inspection observations. Main retrospectives can prepare weekly summaries and advance only on confirmation. Sensitive candidates require human review before verification resumes. Expired delivery candidates and their previous approvals are invalidated. ([`2d0ef271`](https://github.com/Haoog/Adaptive-RSI/commit/2d0ef271))
+- Resuming a model provider preserves tasks that require human review. Pause state and its audit event are saved together. Deferred tasks are reassessed against the actual execution baseline, with existing decisions loaded in one batch.
+- Changes to the check policy require fresh verification. With autodetection disabled, missing fixed checks prompt the user to configure them. Strategy experiments that cannot meet promotion criteria explain why before calling the model.
+- Human change requests on the current candidate include their inline comments in the next plan. Desktop connection modes retain the address, link-copy failures offer manual copying, and revision details show loading and retry controls in place.
+- The GitHub release body uses the entries for that version and links to the upgrade guide and full changelog at the same tag. Attachments are checked again before a draft goes public.
+- Offline maintenance reports cover adoption, rework, rollback, ratings, and cost coverage for consecutive windows. The server worker image uses locked CLI dependencies.
+
 ## 0.5.145
 
 <!-- adaptive-rsi-release:0.5.145;base:39c1229f33eeda27435fd8718364097d7d6e2b5b -->

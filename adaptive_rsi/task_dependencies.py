@@ -5,6 +5,34 @@ from .store import encode
 from .task_lifecycle import intervention_reason
 
 
+def record_release(store, db, project, task, dependency, dependency_state):
+    # The audit log expires; the release must still prevent a stale provider retry.
+    db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",
+               ("dependency-review:" + task, encode(True)))
+    store.event("dependency_released", "Dependency will not merge; task needs manual review", project,
+                data={"task": task, "dependency": dependency, "dependency_state": dependency_state}, db=db)
+
+
+def provider_retry_run(db, task, project):
+    """Return the latest run only while its failure can still account for the block."""
+    return db.execute("""
+        SELECT r.id,r.result FROM tasks t
+        JOIN projects p ON p.id=t.project
+        JOIN runs r ON r.rowid=(
+            SELECT rowid FROM runs WHERE task=t.id ORDER BY started DESC,rowid DESC LIMIT 1
+        )
+        WHERE t.id=? AND t.project=? AND t.state='blocked' AND p.paused=0 AND r.ended IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM runs WHERE task=t.id AND ended IS NULL)
+          AND NOT EXISTS (SELECT 1 FROM settings WHERE key='project-archived:' || p.id)
+          AND NOT EXISTS (SELECT 1 FROM settings WHERE key='dependency-review:' || t.id)
+          AND NOT EXISTS (
+            SELECT 1 FROM events WHERE project=t.project AND json_valid(data)
+              AND json_extract(data,'$.task')=t.id AND created>=COALESCE(r.started,0)
+              AND kind IN ('dependency_released','manual_retry','requirements_revised')
+          )
+    """, (task, project)).fetchone()
+
+
 def selected_dependencies(value):
     values = [] if value is None or value == '' else [value] if isinstance(value, str) else value
     if (not isinstance(values, list) or len(values) > 100 or

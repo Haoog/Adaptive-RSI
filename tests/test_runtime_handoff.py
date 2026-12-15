@@ -1439,6 +1439,9 @@ class RuntimeHandoffTest(unittest.TestCase):
                 self.runtime.queue_postprocess(run)
                 self.store.transition(run['id'], 'awaiting_approval', {'summary': 'Verified outcome'}, True)
 
+                # Recovery needs an explicit approval receipt. A pending candidate alone
+                # no longer records a successful strategy observation.
+                self.store.event('delivery_approved', 'Approved', project, run['id'], {'user_adopted': True})
                 orig_monitor = self.runtime.monitor_strategy
 
                 if boundary == 'before':

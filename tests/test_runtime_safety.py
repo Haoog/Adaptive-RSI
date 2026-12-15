@@ -1,4 +1,5 @@
 """Regression checks for isolation, revoked delivery and bounded background work."""
+import contextlib
 import json
 import sqlite3
 import tempfile
@@ -316,6 +317,97 @@ class RuntimeSafetyTest(unittest.TestCase):
         self.assertEqual(status['phase'], 'completed')
         self.assertTrue(status['scheduler_timed_out'])
         self.assertFalse(status['maintenance_timed_out'])
+
+    def test_deferred_reassessment_uses_remote_objects_for_both_pathspecs(self):
+        source = snapshot(self.repo, self.root / "remote-source")
+        base = git(source, "rev-parse", "HEAD")
+        (source / "tests/test_new.py").write_text("# Remote change\n")
+        git(source, "add", "tests/test_new.py")
+        git(source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+            "commit", "--quiet", "-m", "Remote change")
+        head = git(source, "rev-parse", "HEAD")
+        with self.assertRaises(RuntimeError):
+            git(self.repo, "cat-file", "-e", head)
+
+        config = self.runtime.config(self.project)
+        def defer(path, baseline=base, legacy_run=False):
+            task = self.store.add_task(self.project, "inspection", path, path)
+            row = self.store.one("SELECT body,evidence FROM tasks WHERE id=?", (task,))
+            decision = {"base": baseline, "related_paths": [path], "dependency_scope_complete": True,
+                        "triage_input": fingerprint({**row, "policy": config["triage"]["policy"]})}
+            if legacy_run:
+                self.store.execute("UPDATE tasks SET state='deferred' WHERE id=?", (task,))
+                self.store.execute("INSERT INTO runs(id,task,project,state,result,started,ended) "
+                                   "VALUES ('legacy',?,?,'deferred',?,1,2)", (task, self.project, encode(decision)))
+            else:
+                self.store.defer(task, decision)
+            return task
+
+        retained = [defer("calculator.py"), defer(":(glob)docs/*.md", legacy_run=True)]
+        queued = [defer("tests/test_new.py"), defer(":(glob)tests/*.py"), defer("pyproject.toml", "0" * 40)]
+        reassess = self.store.add_task(self.project, "system_reassess", "reassess", "Reassess")
+        run = self.store.claim(self.project, config)
+        self.assertEqual(run["task"], reassess)
+        with patch("adaptive_rsi.delivery.baseline", return_value=(str(source), head, "main")):
+            self.runtime.process(run)
+
+        self.assertEqual(self.store.one("SELECT state FROM runs WHERE id=?", (run["id"],))["state"], "completed")
+        for task in queued:
+            self.assertEqual(self.store.one("SELECT state FROM tasks WHERE id=?", (task,))["state"], "queued")
+        for task in retained:
+            self.assertEqual(self.store.one("SELECT state FROM tasks WHERE id=?", (task,))["state"], "deferred")
+            data = self.store.one("SELECT data FROM task_decisions WHERE task=?", (task,))["data"]
+            self.assertEqual(json.loads(data)["base"], head)
+
+    def test_deferred_reassessment_select_count_is_constant(self):
+        head = git(self.repo, "rev-parse", "HEAD")
+        config = self.runtime.config(self.project)
+        signature = fingerprint({"body": "", "evidence": "[]", "policy": config["triage"]["policy"]})
+        decision = encode({"base": head, "triage_input": signature})
+        original = self.store.connect
+        statements = []
+
+        @contextlib.contextmanager
+        def traced():
+            with original() as db:
+                db.set_trace_callback(statements.append)
+                try:
+                    yield db
+                finally:
+                    db.set_trace_callback(None)
+
+        counts = []
+        for first, total in [(0, 10), (10, 1000)]:
+            with self.store.connect() as db:
+                rows = [(f"deferred-{i}", self.project, str(i)) for i in range(first, total)]
+                db.executemany("INSERT INTO tasks(id,project,fingerprint,state,body,evidence) "
+                               "VALUES (?,?,?,'deferred','','[]')", rows)
+                db.executemany("INSERT INTO task_decisions VALUES (?,?,0)", [(row[0], decision) for row in rows])
+            statements.clear()
+            with patch.object(self.store, "connect", traced):
+                self.runtime.reassess_deferred(self.project, config, head, source=self.repo)
+            counts.append(sum(sql.lstrip().upper().startswith("SELECT") for sql in statements))
+            self.assertEqual(self.store.one("SELECT count(*) AS n FROM tasks WHERE state='deferred'")["n"], total)
+        self.assertEqual(counts, [1, 1])
+
+    def test_pause_event_failure_rolls_back_project_and_stop_flags(self):
+        task = self.runtime.goal(self.project, "Active work")
+        run = self.store.claim(self.project, self.runtime.config(self.project))
+        self.assertEqual(run["task"], task)
+        for paused, kind in [(True, "paused"), (False, "resumed")]:
+            self.runtime.pause(self.project, not paused)
+            stop = "run-stop:" + run["id"]
+            stop_before = None if paused else True
+            self.assertIs(self.store.setting(stop), stop_before)
+            self.store.execute(f"CREATE TRIGGER reject_pause_event BEFORE INSERT ON events WHEN NEW.kind='{kind}' "
+                               "BEGIN SELECT RAISE(ABORT, 'event write failed'); END")
+            try:
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "event write failed"):
+                    self.runtime.pause(self.project, paused)
+                self.assertEqual(self.runtime.project(self.project)["paused"], int(not paused))
+                self.assertIs(self.store.setting(stop), stop_before)
+            finally:
+                self.store.execute("DROP TRIGGER reject_pause_event")
 
     def test_pause_marks_only_unfinished_runs_in_its_project(self):
         task = self.runtime.goal(self.project, "Completed history")
@@ -1183,25 +1275,28 @@ class RuntimeSafetyTest(unittest.TestCase):
         self.assertNotIn("73", self.store.setting("issue-sync:" + self.project)["pending"])
 
     def test_production_evolution_orders_are_balanced_and_recorded(self):
-        self.runtime.configure({"limits": {"daily_calls": 200}, "evolution": {"min_cases_per_split": 1, "max_calls": 200}}, self.project)
+        self.runtime.configure({"limits": {"daily_calls": 200}, "evolution": {"max_calls": 200}}, self.project)
         evolution = Evolution(self.runtime)
         for split in ["validation", "holdout"]:
-            evolution.import_case(self.project, {"family": split, "split": split, "repository": str(self.repo),
-                                                "base": "HEAD", "task": split, "checks": CHECKS, "source": "synthetic"})
+            for index in range(3):
+                case = f"{split}-{index}"
+                evolution.import_case(self.project, {"family": case, "split": split, "repository": str(self.repo),
+                                                    "base": "HEAD", "task": case, "checks": CHECKS, "source": "synthetic"})
         self.runtime.goal(self.project, "Experiment")
         run = self.store.claim(self.project, self.runtime.config(self.project))
         directory = self.root / "experiment"
         directory.mkdir()
         observed = []
         def execute(*args, **kwargs):
+            # Ties now stop at validation. Supply consistent gains to exercise both
+            # orders across both splits while keeping the real promotion decision.
             observed.append(args[5].name)
-            return {"decision": "pass", "review": {"decision": "pass"}}
-        with patch.object(self.runtime, "execute_candidate", side_effect=execute), \
-                patch.object(Evolution, "split_decision", return_value={"decision": "pass"}), \
-                patch.object(Evolution, "decide", return_value={"decision": "insufficient_evidence", "reason": "test only"}):
+            return {"decision": "pass" if args[5].name == "candidate" else "fail"}
+        with patch.object(self.runtime, "execute_candidate", side_effect=execute):
             result = evolution.propose_and_evaluate(self.runtime.project(self.project), self.repo, directory, run)
+        self.assertEqual((result["status"], result["evidence_level"]), ("insufficient_evidence", "synthetic_only"))
         trials = json.loads(self.store.one("SELECT evidence FROM candidates WHERE id=?", (result["candidate"],))["evidence"])["trials"]
-        self.assertEqual([t["order"] for t in trials], [["stable", "candidate"], ["candidate", "stable"]] * 2)
+        self.assertEqual([t["order"] for t in trials], [["stable", "candidate"], ["candidate", "stable"]] * 6)
         self.assertEqual(observed, [v for t in trials for v in t["order"]])
 
     def test_monitoring_schedules_only_when_due_and_stops_after_retention(self):

@@ -10,8 +10,10 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from adaptive_rsi.config import DEFAULTS, merge
+from adaptive_rsi.adapters import detect
+from adaptive_rsi.config import DEFAULTS, check_compatibility, compatibility, merge
 from adaptive_rsi.dashboard import records
+from adaptive_rsi.gitops import git
 from adaptive_rsi.discovery import issue_comment_context
 from adaptive_rsi.readiness import inspect as readiness
 from adaptive_rsi.runtime import Runtime
@@ -193,6 +195,69 @@ class DataHardeningTest(unittest.TestCase):
             {"kind": "stage_invalidated", "stage": "review", "from_run": first["id"], "reason": "input_signature_changed"},
             {"kind": "stage_started", "stage": "review"},
         ])
+
+    def test_settings_detection_policy_and_api_proof_invalidation(self):
+        project = self.runtime.project(self.project)
+        checks = detect(project['path'])['checks']
+        self.assertTrue(checks)
+        config = self.runtime.config(self.project)
+        legacy_config = {key: value for key, value in config.items() if key != 'detected_checks'}
+        self.assertTrue(config['detected_checks'])
+        self.assertEqual(check_compatibility(config), check_compatibility(legacy_config))
+        receipt = {'base': git(project['path'], 'rev-parse', 'HEAD'), 'checks': checks,
+                   'compatibility': check_compatibility(config), 'at': time.time()}
+        key = 'verified-checks:' + self.project
+
+        def save(values, project_id=None):
+            body = {'values': values}
+            if project_id:
+                body['project'] = project_id
+            with self.post('/api/config', body) as response:
+                self.assertEqual(response.status, 200)
+
+        def state():
+            data = json.loads(self.get('/api/readiness?project=' + self.project))
+            modules = json.loads(self.get('/api/capabilities?project=' + self.project))['modules']
+            return data, modules[0]['status']
+
+        with patch('adaptive_rsi.readiness.Sandbox.backend', return_value='docker'):
+            self.runtime.store.put_setting(key, receipt)
+            data, status = state()
+            self.assertTrue(data['ready'])
+            self.assertEqual(data['checks'], checks)
+            self.assertTrue(data['execution_verified'])
+            self.assertEqual(status, 'executable')
+
+            save({'detected_checks': False})
+            data, status = state()
+            self.assertFalse(data['ready'])
+            self.assertEqual(data['checks'], [])
+            self.assertFalse(data['execution_verified'])
+            self.assertEqual(status, 'unverified')
+            checks_item = next(item for item in data['items'] if item['code'] == 'checks')
+            self.assertEqual((checks_item['reason'], checks_item['action']), ('checks_missing', 'settings'))
+            self.assertIn('Automatic check detection is disabled', checks_item['detail'])
+
+            save({'detected_checks': True}, self.project)
+            self.assertFalse(self.runtime.config()['detected_checks'])
+            self.assertTrue(state()[0]['execution_verified'])
+            for stale in ({'compatibility': ''}, {'checks': []}, {'base': 'previous-head'},
+                          {'checks': [{**checks[0], 'argv': ['python3', '--version']}]},
+                          {'compatibility': compatibility(config)}):
+                with self.subTest(stale=stale):
+                    self.runtime.store.put_setting(key, {**receipt, **stale})
+                    data, status = state()
+                    self.assertTrue(data['ready'])
+                    self.assertFalse(data['execution_verified'])
+                    self.assertEqual(status, 'unverified')
+
+            save({'detected_checks': False, 'checks': checks}, self.project)
+            self.runtime.store.put_setting(key, receipt)
+            data, status = state()
+            self.assertTrue(data['ready'])
+            self.assertEqual(data['checks'], checks)
+            self.assertFalse(data['execution_verified'])
+            self.assertEqual(status, 'unverified')
 
     def test_readiness_names_missing_tools_and_dependencies_without_model_calls(self):
         config = merge(DEFAULTS, {"checks": [{"name": "missing", "cwd": ".", "argv": ["missing-tool"]}],

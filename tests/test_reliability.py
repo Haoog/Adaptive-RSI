@@ -770,7 +770,9 @@ class ReliabilityTest(unittest.TestCase):
         self.assertEqual(result["files"][0]["anchors"][0], {"line": 10001, "declaration": declaration})
         explicit = code_map(self.repo, "unrelated", limit=1,
                             evidence=(("caller_1.py", f"storage.{symbol}(workspace)"),))
-        self.assertEqual(explicit["files"][0], {"path": "caller_1.py", "anchors": [
+        self.assertIn("evidence", explicit["files"][0]["reasons"])
+        self.assertEqual({k: explicit["files"][0][k] for k in ("path", "anchors")},
+                         {"path": "caller_1.py", "anchors": [
             {"line": 1, "declaration": f"storage.{symbol}(workspace)"}]})
         large.write_text(prefix + "def updated_snapshot(): pass\n")
         self.assertNotEqual(code_map(self.repo, symbol, limit=1)["files"][0]["path"], "storage.py")
@@ -1174,8 +1176,10 @@ class ReliabilityTest(unittest.TestCase):
 
     def import_cases(self):
         for split in ["validation", "holdout"]:
-            Evolution(self.runtime).import_case(self.project, {"family": split, "split": split,
-                "repository": str(self.repo), "base": "HEAD", "task": split + " addition", "checks": CHECKS, "source": "synthetic"})
+            for index in range(3):
+                case = f"{split}-{index}"
+                Evolution(self.runtime).import_case(self.project, {"family": case, "split": split,
+                    "repository": str(self.repo), "base": "HEAD", "task": case + " addition", "checks": CHECKS, "source": "synthetic"})
 
     def test_experiment_preflight_does_not_spend_when_budget_or_cases_are_missing(self):
         task, run = self.claim()
@@ -1615,7 +1619,7 @@ class ReliabilityTest(unittest.TestCase):
 
     def test_validation_failure_never_exposes_holdout_and_uses_production_path(self):
         self.import_cases()
-        self.runtime.configure({"limits": {"daily_calls": 100}, "evolution": {"min_cases_per_split": 1, "max_calls": 100}}, self.project)
+        self.runtime.configure({"limits": {"daily_calls": 100}, "evolution": {"max_calls": 100}}, self.project)
         task, run = self.claim()
         directory = self.root / "experiment"
         directory.mkdir()
@@ -1628,8 +1632,8 @@ class ReliabilityTest(unittest.TestCase):
         with patch.object(self.runtime, "execute_candidate", side_effect=execute) as pipeline:
             result = Evolution(self.runtime).propose_and_evaluate(self.runtime.project(self.project), self.repo, directory, run)
         self.assertEqual(result["status"], "insufficient_evidence")
-        self.assertEqual(pipeline.call_count, 4)
-        self.assertEqual(self.store.one("SELECT uses FROM cases WHERE split='holdout'")["uses"], 0)
+        self.assertEqual(pipeline.call_count, 12)
+        self.assertEqual(self.store.query("SELECT id FROM cases WHERE split='holdout' AND uses != 0"), [])
 
     def test_monitor_ignores_unrelated_and_infrastructure_failures(self):
         evidence = {"compatibility": compatibility(self.runtime.config(self.project)), "monitor": {"passed": 0, "failed": 0}}
@@ -1666,6 +1670,48 @@ class ReliabilityTest(unittest.TestCase):
         self.assertEqual(mapping["files"][0]["path"], "login.py")
         self.assertTrue(any(anchor["line"] == 2 for anchor in mapping["files"][0]["anchors"]))
         self.assertLessEqual(len(terms("登录失败" * 6000)), 512)
+
+    def test_detection_disabled_without_checks_stops_before_environment_and_planning(self):
+        self.runtime.configure({'detected_checks': False, 'checks': []}, self.project)
+        _, run = self.claim()
+        with patch('adaptive_rsi.readiness.Sandbox.backend', return_value='docker'), \
+             patch('adaptive_rsi.adapters.detect') as detect, \
+             patch('adaptive_rsi.pipeline._prepare_environment') as prepare:
+            self.runtime.process(run)
+        row = self.store.one('SELECT state,result FROM runs WHERE id=?', (run['id'],))
+        self.assertEqual(row['state'], 'insufficient_evidence', row)
+        result = json.loads(row['result'])
+        self.assertEqual(result['failure']['action'], 'check_readiness')
+        self.assertEqual(result['readiness']['checks'], [])
+        detect.assert_not_called()
+        prepare.assert_not_called()
+        self.assertEqual(self.runtime.agent.roles, [])
+
+    def test_environment_tool_identity_uses_the_effective_detection_policy(self):
+        detected = {'name': 'detected', 'cwd': '.', 'argv': ['npm', 'run', 'test']}
+        (self.repo / 'deps').mkdir()
+        (self.repo / 'deps/value.txt').write_text('seed')
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                self.runtime.configure({'detected_checks': enabled, 'environment': {'seed_paths': ['deps']}}, self.project)
+                _, run = self.claim('Fix addition ' + str(enabled))
+                with patch('adaptive_rsi.readiness.Sandbox.backend', return_value='docker'), \
+                     patch('adaptive_rsi.adapters.detect', return_value={'checks': [detected]}) as detect, \
+                     patch('adaptive_rsi.pipeline.detect', return_value={'checks': [detected]}) as planning_detect, \
+                     patch('adaptive_rsi.evaluator.host_tool_versions', return_value={}) as tools, \
+                     patch.object(self.runtime.evaluator, 'evaluate', return_value={
+                         'decision': 'pass', 'reason': 'Fixed checks passed', 'checks': {}}) as evaluate:
+                    self.runtime.process(run)
+                tools.assert_called_once_with(CHECKS + ([detected] if enabled else []))
+                self.assertEqual(evaluate.call_args.args[2], CHECKS)
+                if not enabled:
+                    detect.assert_not_called()
+                    planning_detect.assert_not_called()
+                from adaptive_rsi.readiness import verified_check_proof
+                config = self.runtime.config(self.project)
+                self.assertIsNotNone(verified_check_proof(self.store, self.runtime.project(self.project), config))
+                self.assertIsNone(verified_check_proof(self.store, self.runtime.project(self.project),
+                                                       {**config, 'detected_checks': not enabled}))
 
     def test_prepared_environment_is_reused_on_the_normal_pipeline_path(self):
         (self.repo / "deps").mkdir()
@@ -2486,7 +2532,7 @@ class EvidenceContractTest(unittest.TestCase):
 
     def test_tiny_or_unrepeated_experiments_cannot_promote(self):
         def trials(count, repetitions):
-            return [{"case": str(i), "split": "validation" if i % 2 else "holdout", "repetition": r,
+            return [{"case": str(i), "source": "real", "split": "validation" if i % 2 else "holdout", "repetition": r,
                      "stable": {"pass": False, "tokens": 100, "seconds": 1},
                      "candidate": {"pass": True, "tokens": 100, "seconds": 1}}
                     for i in range(count) for r in range(repetitions)]

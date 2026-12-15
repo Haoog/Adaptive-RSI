@@ -1,4 +1,7 @@
 import contextlib
+from dataclasses import dataclass, fields
+import random
+import statistics
 import hashlib
 import json
 import math
@@ -13,7 +16,9 @@ from .gitops import git, repository, snapshot
 from .observation import strategy_window, timestamp
 from .process import Cancelled, scrub_tree
 from .store import decode_object, encode, uid
-from .usage_report import one_snapshot
+from .usage_report import HISTORY_CALL_COLUMNS, _history_cost, one_snapshot
+from .shadow import _freeze, _plain
+from .solver_policy import SolverPolicy, mutate_policy
 
 
 FEEDBACK_LABELS = ("false_positive", "confirmed_regression", "rejected")
@@ -23,6 +28,8 @@ ABLATION_CONFIGURATIONS = ("baseline", "strategy_only", "skill_only", "combined"
 # 配对试验只有 pass/fail 是结论性结果。insufficient_evidence / error / interrupted /
 # 缺失都表示那一臂没有跑成：既不是改进，也不是回归。
 CONCLUSIVE_DECISIONS = ("pass", "fail")
+PROMOTION_MIN_REPEATS = 2
+PROMOTION_SIGN_TEST_ALPHA = 0.05
 # 输入签名只收录影响试验执行的 limits：retention_days 等清理参数、旧额度键改动的是
 # 运维策略而非实验内容，不应让同一份证据重新付费演化。新增会改变试验结果的 limits
 # 键时须同步扩充这里，避免执行参数变化被去重逻辑放过。
@@ -32,6 +39,97 @@ EXPERIMENT_LIMITS = ("command_seconds", "max_output_mb", "concurrency", "retries
 # （runtime.memories 使用同一数值）都按此截断。提案校验与晋升写库必须共用这个
 # 常量，否则晋升会把试验从未覆盖的正文标成「已验证」。
 SKILL_CONTENT_LIMIT = 2000
+
+
+@dataclass(frozen=True)
+class FrozenCase:
+    family_id: str
+    base_sha: str
+    requirement_hash: str
+    context_snapshot: object
+    environment_hash: str
+    regression_hash: str
+    hidden_judge_hash: str
+    knowledge_snapshot: object
+    budget_hash: str
+
+    def __post_init__(self):
+        for name in ("context_snapshot", "knowledge_snapshot"):
+            object.__setattr__(self, name, _freeze(json.loads(json.dumps(getattr(self, name), allow_nan=False))))
+
+    @property
+    def digest(self):
+        return fingerprint({f.name: _plain(getattr(self, f.name)) for f in fields(self)})
+
+    @classmethod
+    def capture(cls, store, project, case, spec, config, overlay):
+        from .pipeline import replay_snapshot
+        task = {"id": case["id"], "title": spec["task"].splitlines()[0], "body": spec["task"], "evidence": "[]"}
+        context, knowledge = replay_snapshot(store, project, task, spec["repository"], spec["base"])
+        return cls(case.get("family") or case["id"], spec["base"], fingerprint(spec["task"]), context,
+                   fingerprint([config.get("environment"), config.get("sandbox")]), fingerprint(spec["checks"]),
+                   fingerprint([spec["base"], spec["checks"], overlay]), knowledge,
+                   fingerprint([config.get("limits"), config.get("deadlines")]))
+
+    def verify(self, spec, config):
+        overlay = Evolution.overlay_digest(spec.get("overlay"))
+        if spec.get("overlay") and overlay is None:
+            raise ValueError("Case overlay is unavailable")
+        if (spec["base"] != self.base_sha or fingerprint(spec["task"]) != self.requirement_hash
+                or fingerprint(spec["checks"]) != self.regression_hash
+                or fingerprint([spec["base"], spec["checks"], overlay]) != self.hidden_judge_hash
+                or fingerprint([config.get("environment"), config.get("sandbox")]) != self.environment_hash
+                or fingerprint([config.get("limits"), config.get("deadlines")]) != self.budget_hash):
+            raise ValueError("Frozen case inputs changed")
+
+    def judge(self, evaluator, spec, trial_dir, config, cancel):
+        """The host supplies the only check list and protected overlay, outside the model workspace."""
+        self.verify(spec, config)
+        baseline = trial_dir / "baseline"
+        if not baseline.exists():
+            snapshot(spec["repository"], baseline, self.base_sha)
+        if (git(baseline, "rev-parse", "HEAD", local_only=True) != self.base_sha or
+                git(baseline, "status", "--porcelain", local_only=True)):
+            raise ValueError("Shared judge baseline changed")
+        result = evaluator.evaluate_frozen(baseline, trial_dir / "candidate", spec["checks"],
+                                           trial_dir / "protected-evaluation", config, cancel,
+                                           overlay=spec.get("overlay"))
+        self.verify(spec, config)
+        return {"decision": result["decision"], "judge_hash": self.hidden_judge_hash,
+                "reason": result.get("reason", "Shared host checks"),
+                "report": str(trial_dir / "protected-evaluation" / "report.json")}
+
+
+def paired_bootstrap(trials, weights=None, *, iterations=2000, seed=0, confidence=.95):
+    """Weighted paired difference with whole-family percentile resampling."""
+    if type(iterations) is not int or iterations < 1 or not 0 < confidence < 1:
+        raise ValueError("Invalid bootstrap parameters")
+    grouped = {}
+    for trial in trials:
+        family = trial.get("family") or trial.get("case")
+        if not family:
+            raise ValueError("Independent family required")
+        old, new = (trial.get(key) for key in ("stable", "candidate"))
+        if any(arm_decision(arm) not in CONCLUSIVE_DECISIONS or arm.get("no_change") for arm in (old, new)):
+            return {"estimate": None, "interval": None, "reason": "inconclusive_pair"}
+        grouped.setdefault(family, []).append(int(arm_decision(new) == "pass") - int(arm_decision(old) == "pass"))
+    if not grouped:
+        return {"estimate": None, "interval": None, "families": 0}
+    blocks = []
+    for family, changes in sorted(grouped.items()):
+        weight = (weights or {}).get(family, 1)
+        if type(weight) not in (int, float) or not math.isfinite(weight) or weight <= 0:
+            raise ValueError("Expected positive finite family weights")
+        blocks.append((weight, statistics.mean(changes)))
+
+    def estimate(sample):
+        return math.fsum(w*d for w, d in sample) / math.fsum(w for w, _ in sample)
+
+    rng = random.Random(seed)
+    samples = sorted(estimate(rng.choices(blocks, k=len(blocks))) for _ in range(iterations))
+    tail = int(iterations * (1 - confidence) / 2)
+    return {"estimate": estimate(blocks), "interval": [samples[tail], samples[-1-tail]],
+            "confidence": confidence, "families": len(blocks), "iterations": iterations, "seed": seed}
 
 
 def arm_decision(arm):
@@ -144,47 +242,70 @@ def feedback_overview(store, project=None):
             "bias": bias, "automatic_threshold_changes": False}
 
 
-def paired_summary(trials):
+def planned_repeats(evidence):
+    plan = evidence.get("preregistered_plan")
+    data = plan.get("data") if isinstance(plan, dict) else None
+    repeats = data.get("repeats") if isinstance(data, dict) else None
+    return repeats if type(repeats) is int and 1 <= repeats <= 1000 else None
+
+
+def paired_summary(trials, repeats=None):
     families = {}
+    unknown = 0
     for trial in trials:
-        if trial.get("case"):
-            families.setdefault(trial["case"], []).append(trial)
-    wins = losses = ties = 0
+        case = trial.get("case")
+        if not isinstance(case, str) or not case:
+            unknown += 1
+            continue
+        family = trial.get("family")
+        families.setdefault(family if isinstance(family, str) and family else case, []).append(trial)
+    wins = losses = ties = partial = real_wins = 0
+    expected = set(range(repeats)) if repeats else None
     no_change = inconclusive = 0
     cohorts = {}
     for family, rows in families.items():
-        complete = [row for row in rows if "stable" in row and "candidate" in row]
-        if not complete:
-            continue
+        complete = [row for row in rows if all(isinstance(row.get(v), dict) for v in ("stable", "candidate"))]
         if any(row[v].get("no_change") for row in complete for v in ("stable", "candidate")):
             # 空补丁与 baseline 是同一棵树，记成 win/loss/tie 都会伪造证据。
             no_change += 1
-            cohorts[family] = {"source": complete[0].get("source"), "split": complete[0].get("split"),
+            cohorts[family] = {"source": rows[0].get("source"), "split": rows[0].get("split"),
                                "outcome": "no_change", "repetitions": len(complete)}
             continue
         lost = any(arm_decision(row["stable"]) == "pass" and arm_decision(row["candidate"]) == "fail" for row in complete)
-        if not lost and any(arm_decision(row[v]) not in CONCLUSIVE_DECISIONS
-                            for row in complete for v in ("stable", "candidate")):
+        incomplete = len(complete) != len(rows) or any(
+            row.get(key) != rows[0].get(key) for row in rows for key in ("case", "split", "source"))
+        if expected is not None:
+            incomplete |= (len(rows) != repeats or any(type(row.get("repetition")) is not int for row in rows)
+                           or {row["repetition"] for row in rows} != expected)
+        if not lost and (incomplete or any(arm_decision(row[v]) not in CONCLUSIVE_DECISIONS
+                                           for row in complete for v in ("stable", "candidate"))):
             # 没跑成的臂没有结论，记成 win/tie 也会伪造证据；单独计数便于报告说明原因。
             # 已确认的回归（另一轮 stable=pass、candidate=fail）先计入 loss：同族有一轮
             # 没跑完不能抹掉已有的负证据，否则 losses 归零会把 estimate 抬成 1.0，
             # 与 split_decision() 先判真实回归的结论自相矛盾。
             inconclusive += 1
-            cohorts[family] = {"source": complete[0].get("source"), "split": complete[0].get("split"),
+            cohorts[family] = {"source": rows[0].get("source"), "split": rows[0].get("split"),
                                "outcome": "inconclusive", "repetitions": len(complete),
                                "arms": sorted({str(variant) + ":" + str(arm_decision(row[variant]) or "unknown")
                                                for row in complete for variant in ("stable", "candidate")})}
             continue
-        won = not lost and any(arm_decision(row["stable"]) == "fail" and arm_decision(row["candidate"]) == "pass" for row in complete)
+        gains = sum(arm_decision(row["stable"]) == "fail" and arm_decision(row["candidate"]) == "pass"
+                    for row in complete)
+        won = not lost and gains == len(rows)
+        mixed = not lost and 0 < gains < len(rows)
         wins += won
+        real_wins += won and rows[0].get("source") == "real"
+        partial += mixed
         losses += lost
-        ties += not won and not lost
-        cohorts[family] = {"source": complete[0].get("source"), "split": complete[0].get("split"),
-                           "outcome": "loss" if lost else "win" if won else "tie", "repetitions": len(complete)}
+        ties += not gains and not lost
+        cohorts[family] = {"source": rows[0].get("source"), "split": rows[0].get("split"),
+                           "outcome": "loss" if lost else "win" if won else "partial_win" if mixed else "tie",
+                           "repetitions": len(complete)}
     n = wins + losses
-    summary = {"wins": wins, "losses": losses, "ties": ties, "no_change": no_change, "inconclusive": inconclusive,
-               "unit": "independent_case_family",
-               "unknown_identity_trials": sum(not trial.get("case") for trial in trials),
+    summary = {"wins": wins, "consistent_wins": wins, "partial_wins": partial,
+               "any_improvement": wins + partial, "real_consistent_wins": real_wins,
+               "losses": losses, "ties": ties, "no_change": no_change, "inconclusive": inconclusive,
+               "unit": "independent_case_family", "unknown_identity_trials": unknown,
                "estimate": wins / n if n else None, "cohorts": cohorts}
     if n:
         z = 1.959963984540054
@@ -227,6 +348,31 @@ def overlay_available(directory):
     except (OSError, TypeError, ValueError):
         # 非路径类型的 overlay 同样属于「配置了却不可用」；调度与封存都不能因此崩溃。
         return False
+
+
+ELIGIBLE_CASE = ("CASE WHEN json_valid(spec) THEN (json_type(spec)='object' "
+                 "AND json_type(spec,'$.task')='text' AND json_type(spec,'$.repository')='text' "
+                 "AND json_type(spec,'$.base')='text' "
+                 "AND (SELECT COUNT(*)=0 OR (COUNT(*)=1 AND MIN(type)='text') "
+                 "FROM json_each(spec) WHERE key='source') "
+                 "AND (json_type(spec,'$.available') IS NULL OR (EXISTS(SELECT 1 FROM json_each(spec,'$.available')) "
+                 "AND json_extract(spec,'$.available') NOT IN (0,''))) "
+                 "AND (json_type(spec,'$.active') IS NULL OR (EXISTS(SELECT 1 FROM json_each(spec,'$.active')) "
+                 "AND json_extract(spec,'$.active') NOT IN (0,'')))) ELSE 0 END")
+
+
+@one_snapshot()
+def case_counts(store):
+    """Count unused live holdout cases independently of cumulative exposure."""
+    rows = store.query("SELECT project,split,count(*) AS count,sum(uses) AS uses FROM cases GROUP BY project,split")
+    fresh = {}
+    for case in store.query("SELECT project,spec FROM cases WHERE split='holdout' AND uses=0 AND " + ELIGIBLE_CASE):
+        if overlay_available(case_spec(case).get("overlay")):
+            fresh[case["project"]] = fresh.get(case["project"], 0) + 1
+    for row in rows:
+        if row["split"] == "holdout":
+            row["fresh"] = fresh.get(row["project"], 0)
+    return rows
 
 
 def file_digest(path):
@@ -392,6 +538,104 @@ class Evolution:
         self.store = runtime.store
         self._plan_keys = {}
 
+    @staticmethod
+    def validate_solver_candidate(parent, candidate, *, verified_guidance_ids=()):
+        """Check the complete resulting policy, not just the advertised mutation."""
+        if not isinstance(candidate, SolverPolicy):
+            candidate = SolverPolicy.from_dict(candidate)
+        changes = [k for k in parent.to_dict() if getattr(parent, k) != getattr(candidate, k)]
+        if len(changes) != 1:
+            raise ValueError("A solver candidate must change exactly one field")
+        key = changes[0]
+        return mutate_policy(parent, key, getattr(candidate, key), verified_guidance_ids=verified_guidance_ids)
+
+    def load_solver_policy(self, project, identifier):
+        row = self.store.one("SELECT diff_json FROM pareto_policies WHERE project=? AND id=? AND kind='solver'",
+                             (project, identifier))
+        if not row:
+            raise ValueError("Unknown solver policy")
+        return SolverPolicy.from_json(row["diff_json"])
+
+    def archive_policy(self, project, identifier, kind, diff, families, assignments, *,
+                       parent=None, epsilon=0.01, simple_baseline=None, compat_digest=None):
+        """Host-supplied frozen assignments are separate from the legacy candidate promotion path."""
+        from .pareto_archive import PolicyVersion, archive_policy, policy_metrics
+        from .trace_reflection import prefer_simpler_candidate
+        if kind == "solver":
+            base = self.load_solver_policy(project, parent) if parent else SolverPolicy()
+            candidate = diff if isinstance(diff, SolverPolicy) else SolverPolicy.from_dict(diff)
+            verified = {key for key in candidate.guidance_ids if self.store.one(
+                "SELECT 1 FROM skills WHERE project=? AND id=? AND status='verified' AND expires>?",
+                (project, key, time.time()))}
+            if verified != set(candidate.guidance_ids):
+                raise ValueError("Unverified or expired solver guidance")
+            diff = self.validate_solver_candidate(base, candidate, verified_guidance_ids=verified).to_dict()
+        metrics = policy_metrics(assignments)
+        if kind == "reflection" and simple_baseline:
+            simple = policy_metrics(simple_baseline["assignments"])
+            if prefer_simpler_candidate(simple, metrics):
+                diff, metrics = {"rule": simple_baseline["rule"]}, simple
+        policy = PolicyVersion(identifier, project, kind, diff, tuple(families),
+                               compat_digest or compatibility(self.runtime.config(project)), metrics, parent)
+        return archive_policy(self.store, policy, epsilon=epsilon)
+
+    def policy_parents(self, project, digest):
+        """Only compatible references enter the proposer. Activation still has a separate human gate."""
+        from .pareto_archive import _version, evaluate_frontier, select_parents
+        rows = self.store.query("SELECT * FROM pareto_policies WHERE project=? AND compat_digest=? "
+                                "AND frontier_status IN ('stable','frontier') ORDER BY updated DESC LIMIT 64",
+                                (project, digest))
+        groups = {}
+        for row in rows:
+            version = _version(row)
+            groups.setdefault((version.kind, version.cohort, version.metrics.get("assignment_digest")), []).append(version)
+        selected = []
+        statuses = {row["id"]: row["frontier_status"] for row in rows}
+        for policies in groups.values():
+            valid = evaluate_frontier(policies)
+            seeds = [v for v in policies if valid[v.id] == "frontier" or
+                     statuses[v.id] == "stable" and valid[v.id] == "dominated"]
+            if not seeds:
+                continue
+            root = min(seeds, key=lambda v: (statuses[v.id] != "stable", len(encode(v.diff)), v.id))
+            index = {v.id: v for v in seeds}
+            for key in select_parents(seeds, valid, root.id):
+                selected.append({"id": key, "kind": index[key].kind, "content": index[key].diff,
+                                 "status": statuses[key]})
+        return sorted(selected, key=lambda row: row["status"] != "stable")[:8]
+
+    def _archive_trials(self, project, candidate, proposal, evidence, parents):
+        trials = evidence["trials"]
+        evidence["paired_bootstrap"] = paired_bootstrap(trials)
+        manifest = {item["case"]: item for item in evidence["dataset"]["manifest"]}
+        rows = []
+        for trial in trials:
+            case = manifest[trial["case"]]
+            old, new = trial["stable"], trial["candidate"]
+            judged = all(arm.get("judge", {}).get("judge_hash") == case["hidden_judge_hash"] and
+                         arm.get("frozen_case") == case["frozen_case"] for arm in (old, new))
+            rows.append(dict(family=trial["family"], task_id=trial["case"], version=case["spec"],
+                             requirement_hash=case["task"], base_sha=case["base"], checks_hash=case["checks"],
+                             hidden_judge_hash=case["hidden_judge_hash"], frozen_case=case["frozen_case"],
+                             repetition=trial["repetition"],
+                             split=trial["split"], source=trial["source"], calls=new.get("calls"),
+                             passed=new.get("pass") if judged else None, baseline_passed=old.get("pass") if judged else None,
+                             latency=new.get("seconds"), invalid_interruptions=new.get("invalid_interruptions"),
+                             gates_passed=evidence["decision"] == "pass",
+                             hard_regressions=evidence["decision"] == "fail"))
+        if not rows:
+            return
+        parent = next((p["id"] for p in parents if p["kind"] == proposal["kind"]), None)
+        status = self.archive_policy(project, candidate, proposal["kind"], proposal,
+                                     sorted({row["family"] for row in rows}), rows,
+                                     parent=parent, compat_digest=evidence["compatibility"])
+        evidence["pareto_policy"] = {"id": candidate, "parent": parent, "status_at_evaluation": status}
+
+    def shadow_compare(self, project, task_id, role, transport, **options):
+        """Observational comparison, separate from holdout exposure and promotion."""
+        from .pipeline import shadow_compare
+        return shadow_compare(self.runtime, project, task_id, role, transport, **options)
+
     def verify_inputs(self, project, manifest, case_rows=None):
         mismatches = []
         unsampled_mismatches = []
@@ -440,6 +684,16 @@ class Evolution:
         actual = [(row.get("case"), row.get("split"), row.get("repetition")) for row in trials
                   if "stable" in row and "candidate" in row]
         valid = bool(expected) and set(actual) == expected and len(actual) == len(expected) == len(trials)
+        for trial in trials:
+            expected_case = data.get("frozen_cases", {}).get(trial.get("case"))
+            for name in ("stable", "candidate"):
+                arm = trial.get(name) or {}
+                if expected_case and isinstance(arm, dict) and arm.get("judge"):
+                    judge = arm["judge"]
+                    expected_judge = data.get("hidden_judges", {}).get(trial["case"])
+                    if (arm.get("frozen_case") != expected_case or judge.get("judge_hash") != expected_judge
+                            or judge.get("decision") != arm_decision(arm)):
+                        return {"valid": False, "reason": "frozen_case_mismatch"}
         return {"valid": valid, "reason": "complete_preregistered_analysis" if valid else "incomplete_or_unplanned_trials",
                 "analysis": "preregistered" if valid else "exploratory", "expected": len(expected), "observed": len(actual)}
 
@@ -558,17 +812,8 @@ class Evolution:
         available/active 缺省视为 True，标量、对象或 "0" 这类非布尔值视为不可用。
         CASE WHEN json_valid 先行，保证 json_type/json_each 永不求值于损坏 JSON；有效对象中的重复顶层 source 键也被刻意排除。
         """
-        condition = ("CASE WHEN json_valid(spec) THEN (json_type(spec)='object' "
-                     "AND json_type(spec,'$.task')='text' AND json_type(spec,'$.repository')='text' "
-                     "AND json_type(spec,'$.base')='text' "
-                     "AND (SELECT COUNT(*)=0 OR (COUNT(*)=1 AND MIN(type)='text') "
-                     "FROM json_each(spec) WHERE key='source') "
-                     "AND (json_type(spec,'$.available') IS NULL OR (EXISTS(SELECT 1 FROM json_each(spec,'$.available')) "
-                     "AND json_extract(spec,'$.available') NOT IN (0,''))) "
-                     "AND (json_type(spec,'$.active') IS NULL OR (EXISTS(SELECT 1 FROM json_each(spec,'$.active')) "
-                     "AND json_extract(spec,'$.active') NOT IN (0,'')))) ELSE 0 END")
         return self.store.query("SELECT * FROM cases WHERE project=? AND uses<? AND split IN ('validation','holdout') "
-                                "AND " + condition + " ORDER BY created,id", (project, limit))
+                                "AND " + ELIGIBLE_CASE + " ORDER BY created,id", (project, limit))
 
     def record_feedback(self, candidate, label, source, run=None, note=""):
         if label not in ("false_positive", "confirmed_regression", "rejected") or not source or not source.startswith("human:"):
@@ -608,8 +853,9 @@ class Evolution:
         groups = {}
         variants = {"baseline", "strategy_only", "skill_only", "combined"}
         for row in rows:
-            if not row.get("input") or row.get("variant") not in variants or type(row.get("pass")) is not bool:
-                return {"state": "insufficient_evidence"}
+            decision = arm_decision(row)
+            if not row.get("input") or row.get("variant") not in variants or decision not in CONCLUSIVE_DECISIONS:
+                return {"state": "insufficient_evidence", "reason": "All four arms require a pass or fail decision"}
             if row.get("no_change"):
                 # 空补丁的变体与 baseline 是同一棵树，任何“胜出”都来自空转而非被测因素。
                 return {"state": "insufficient_evidence", "no_change": True,
@@ -617,7 +863,7 @@ class Evolution:
             group = groups.setdefault(row["input"], {})
             if row["variant"] in group:
                 return {"state": "insufficient_evidence"}
-            group[row["variant"]] = row["pass"]
+            group[row["variant"]] = decision == "pass"
         if not groups or any(set(group) != variants for group in groups.values()):
             return {"state": "insufficient_evidence", "reason": "Four matched configurations required"}
         return {"state": "complete", "samples": len(groups),
@@ -741,7 +987,7 @@ class Evolution:
                 "triggers": [trigger for trigger in triggers if isinstance(trigger, str)],
                 "created": time.time() if now is None else now}
 
-    def ablate(self, project, directory, run, config, current, proposal, candidate, trials):
+    def ablate(self, project, directory, run, config, current, proposal, candidate, trials, frozen_cases=None):
         """在出现组合收益的输入上补跑 strategy_only 与 skill_only 两种配置。
 
         配对试验已经按同一输入执行过 baseline（旧策略+旧技能）与 combined
@@ -779,10 +1025,9 @@ class Evolution:
         skill = self.candidate_skill(candidate, proposal)
         guide = [c for c in current if c["kind"] != proposal["kind"]] + [
             {"kind": proposal["kind"], "content": proposal}]
-        # 四配置的既有技能按实验开始时的基线策略固定，不从各变体的 guide 推导：
-        # baseline/skill_only 用 current，strategy_only/combined 换成 guide，
-        # 只有这样才能保证技能集合只差「是否注入候选技能」。
+        # 技能因素是上线时的整套替换。strategy_only 沿用旧技能，skill_only 与 combined 一致。
         baseline_ids = {c["id"] for c in current if c.get("id")}
+        retained_ids = {c["id"] for c in current if c.get("id") and c["kind"] != proposal["kind"]}
         error, invisible = None, False
         try:
             for trial in wins:
@@ -794,11 +1039,13 @@ class Evolution:
                     continue
                 # 候选技能必须在生产检索（runtime.memories → context.related）下可见，
                 # 否则 skill_only 与 baseline 实际相同，四行结果只是在为看不见的技能报数。
-                if not self.skill_retrievable(project["id"], spec.get("task", ""), skill):
+                if not self.skill_retrievable(project["id"], spec.get("task", ""), skill, retained_ids):
                     invisible = True
                     continue
                 if self.runtime.is_cancelled(run):
                     raise Cancelled("Evolution cancelled")
+                if frozen_cases:
+                    row["_frozen"] = frozen_cases[trial["case"]]
                 strategy_only = self.run_configuration(run, project, row, spec, "strategy_only", trial["repetition"],
                                                        guide, directory, candidate, config, branch="ablation",
                                                        experiment_skills=None, baseline_ids=baseline_ids)
@@ -806,16 +1053,13 @@ class Evolution:
                     raise Cancelled("Evolution cancelled")
                 skill_only = self.run_configuration(run, project, row, spec, "skill_only", trial["repetition"],
                                                     current, directory, candidate, config, branch="ablation",
-                                                    experiment_skills=[skill], baseline_ids=baseline_ids)
-                record["rows"].extend([
-                    {"input": trial["case"], "variant": "baseline", "pass": trial["stable"]["pass"],
-                     "decision": arm_decision(trial["stable"])},
-                    {"input": trial["case"], "variant": "strategy_only", "pass": strategy_only["pass"],
-                     "no_change": strategy_only.get("no_change", False)},
-                    {"input": trial["case"], "variant": "skill_only", "pass": skill_only["pass"],
-                     "no_change": skill_only.get("no_change", False)},
-                    {"input": trial["case"], "variant": "combined", "pass": trial["candidate"]["pass"],
-                     "no_change": trial["candidate"].get("no_change", False)}])
+                                                    experiment_skills=[skill], baseline_ids=retained_ids)
+                for variant, arm in (("baseline", trial["stable"]), ("strategy_only", strategy_only),
+                                     ("skill_only", skill_only), ("combined", trial["candidate"])):
+                    decision = arm_decision(arm)
+                    record["rows"].append({"input": trial["case"], "variant": variant, "decision": decision,
+                                           "pass": decision == "pass" if decision in CONCLUSIVE_DECISIONS else None,
+                                           "no_change": arm.get("no_change", False)})
                 record["trials"].append({"case": trial["case"], "repetition": trial["repetition"],
                                          "strategy_only": strategy_only, "skill_only": skill_only})
         except Cancelled:
@@ -834,16 +1078,16 @@ class Evolution:
             record["attribution"] = self.attribution(record["rows"])
             record["state"] = record["attribution"].get("state", "insufficient_evidence")
             if record["state"] != "complete":
-                record["reason"] = (record["attribution"]["reason"] if record["attribution"].get("no_change") else
+                record["reason"] = (record["attribution"]["reason"] if record["rows"] and record["attribution"].get("reason") else
                                     "Four matched configurations are unavailable for the sampled inputs; " +
                                     ("the candidate skill is not visible under production retrieval" if invisible
                                      else "the learned skill may not be retrieved by any sampled task"))
         return record
 
-    def skill_retrievable(self, project, text, skill):
+    def skill_retrievable(self, project, text, skill, active_ids=None):
         """候选技能是否能被生产检索选中（与晋升后真实任务同一条 related() 规则）。"""
         evidence = skill.get("evidence", {})
-        retrieved = self.runtime.memories(project, text, extra=[skill])
+        retrieved = self.runtime.memories(project, text, extra=[skill], active_ids=active_ids)
         return any(item.get("evidence", {}).get("candidate") == evidence.get("candidate") and
                    item.get("evidence", {}).get("ablation") for item in retrieved)
 
@@ -1722,6 +1966,9 @@ class Evolution:
             "cases": cases,
             "policy": {"triage": config["triage"]["policy"],
                        "compatibility": compatibility(config),
+                       "proposer": config["models"].get("evolution"),
+                       "allow_synthetic_promotion": config["evolution"].get("allow_synthetic_promotion", False),
+                       "ablation_cases": config["evolution"].get("ablation_cases", 0),
                        "evolution": {key: config["evolution"][key] for key in
                                      ("min_cases_per_split", "repeats", "max_holdout_uses", "max_cost_ratio")}}})
 
@@ -1741,54 +1988,63 @@ class Evolution:
         """Run one controlled configuration through the normal experimental pipeline.
 
         配对试验与消融试验共用这条路径：同样的案例曝光上限、取消检查、预算记录和
-        overlay 评估，不存在绕开评估器的第二通道。``baseline_ids`` 是实验开始时
-        ``active_strategies`` 的策略 id 集合，用于把四配置的既有技能固定成同一批。
+        overlay 评估。``baseline_ids`` 指定当前变体在检索前保留哪些既有技能。
         """
         trial_dir = directory / branch / (case["id"] + "-" + str(repetition)) / variant
         trial_dir.mkdir(parents=True)
         worker = snapshot(spec["repository"], trial_dir / "workspace", spec["base"])
-        before = self.store.one("SELECT coalesce(sum(tokens),0) AS n, count(*) AS calls, coalesce(sum(usage_known IS NOT 1),0) AS unknown FROM calls WHERE run=?", (run["id"],))
+        frozen = case.get("_frozen") or FrozenCase.capture(
+            self.store, project["id"], case, spec, config, self.overlay_digest(spec.get("overlay")))
+        before = self.store.one("SELECT coalesce(max(rowid),0) AS n FROM calls WHERE run=?", (run["id"],))["n"]
         started = time.monotonic()
         trial_config = merge(config, {"checks": spec["checks"]})
         new_context = getattr(self.runtime, "new_trial_context", None)
         trial_run = new_context(run) if new_context else {**run}
-        trial_run.update({"config": encode(trial_config),
+        trial_run.update({"config": encode(trial_config), "_frozen_case": frozen,
                           "_case_exposure": {"case": case["id"], "experiment": candidate,
                                              "limit": config["evolution"]["max_holdout_uses"]}})
         trial_task = {"id": run["task"], "title": spec["task"].splitlines()[0], "body": spec["task"],
                       "source": "evaluation", "evidence": "[]", "acceptance": "[]"}
-        outcome = None
+        outcome, judge = {}, None
         try:
-            outcome = self.runtime.execute_candidate(trial_run, {**project, "path": spec["repository"]},
-                trial_task, spec["repository"], spec["base"], trial_dir, worker, guide,
-                experiment=True, experiment_skills=experiment_skills, baseline_ids=baseline_ids)
-            # A case overlay is host-owned and remains outside model-visible workspaces.
-            if spec.get("overlay") and self.overlay_digest(spec["overlay"]) is None:
-                # 封存后 overlay 被清理或删除时，评估器只会跳过缺失目录、不报错；这里显式判为
-                # 不可完成，避免试验在没有受保护输入的情况下被记成通过。
-                outcome = {**(outcome or {}), "decision": "error",
-                           "reason": "Case overlay is unavailable; the trial cannot be reproduced with its protected inputs"}
-            elif spec.get("overlay") and (trial_dir / "candidate").exists():
-                overlay_result = self.runtime.evaluator.evaluate(
-                    trial_dir / "baseline", trial_dir / "candidate", spec["checks"],
-                    trial_dir / "protected-evaluation", trial_config,
-                    lambda: self.runtime.is_cancelled(trial_run), overlay=spec["overlay"])
-                if overlay_result["decision"] != "pass":
-                    outcome = {**(outcome or {}), "decision": overlay_result["decision"]}
+            try:
+                frozen.verify(spec, trial_config)
+            except ValueError as exc:
+                outcome = {"decision": "error", "reason": str(exc)}
+            else:
+                outcome = self.runtime.execute_candidate(trial_run, {**project, "path": spec["repository"]},
+                    trial_task, spec["repository"], spec["base"], trial_dir, worker, guide,
+                    experiment=True, experiment_skills=experiment_skills, baseline_ids=baseline_ids) or {}
+                if (trial_dir / "candidate").is_dir() and not outcome.get("no_change"):
+                    judge = frozen.judge(self.runtime.evaluator, spec, trial_dir, trial_config,
+                                         lambda: self.runtime.is_cancelled(trial_run))
+                elif spec.get("overlay") and outcome.get("decision") == "pass":
+                    outcome = {"decision": "error", "reason": "Missing candidate tree for the shared judge"}
         finally:
             # 普通执行和保护性补评估的取消/超时都必须传播给父 run。
             if hasattr(self.runtime, "propagate_deadline"):
                 self.runtime.propagate_deadline(run, trial_run)
-        after = self.store.one("SELECT coalesce(sum(tokens),0) AS n, count(*) AS calls, coalesce(sum(usage_known IS NOT 1),0) AS unknown FROM calls WHERE run=?", (run["id"],))
-        decision = (outcome or {}).get("decision")
+        calls = self.store.query("SELECT " + HISTORY_CALL_COLUMNS + " FROM calls c WHERE c.run=? AND c.rowid>? "
+                                 "ORDER BY c.rowid", (run["id"], before))
+        pipeline_decision = outcome.get("decision")
+        # 共享隐藏裁判只能收紧、绝不能豁免生产门禁（如评审、护栏或独立验收失败）。
+        decision = judge["decision"] if pipeline_decision == "pass" and judge else pipeline_decision
+        reason = (judge.get("reason") if pipeline_decision == "pass" and judge and judge.get("decision") != "pass"
+                  else outcome.get("reason")) or (judge or {}).get("reason") or "No change"
+        interruptions = self.store.one("SELECT count(*) AS n FROM graph_interrupts WHERE run=? AND branch=?",
+                                       (run["id"], "experiment/" + fingerprint(str(trial_dir))))["n"]
         # 只保留布尔 pass 会把「用例确实失败」和「这一臂没跑成」压成同一结论；
         # 原样记录 decision，配对判定才能把 insufficient_evidence/error 视为无结论。
-        return {"pass": decision == "pass",
+        return {"pass": decision == "pass" if decision in CONCLUSIVE_DECISIONS else None,
                 "decision": decision if isinstance(decision, str) and decision else "error",
-                "no_change": bool((outcome or {}).get("no_change")),
-                "review": (outcome or {}).get("review", {}), "reason": (outcome or {}).get("reason", "No change"),
-                "seconds": time.monotonic() - started, "tokens": after["n"] - before["n"],
-                "usage_known": after["calls"] > before["calls"] and after["unknown"] == before["unknown"],
+                "no_change": bool(outcome.get("no_change")), "review": outcome.get("review", {}),
+                "reason": reason,
+                "seconds": time.monotonic() - started, "tokens": sum(c["tokens"] or 0 for c in calls),
+                "usage_known": bool(calls) and all(c["usage_known"] == 1 for c in calls),
+                "calls": [{"id": c["call"], "tokens": c["tokens"] if c["usage_known"] else None,
+                           "cost_usd": _history_cost(c)[1]} for c in calls],
+                "invalid_interruptions": 0 if judge and not interruptions else None, "frozen_case": frozen.digest,
+                "judge": judge or {}, "pipeline_decision": outcome.get("decision"),
                 "report": str(trial_dir / "evaluation" / "report.json")}
 
     def propose_and_evaluate(self, project, workspace, directory, run, force=False):
@@ -1816,7 +2072,30 @@ class Evolution:
                     "status": previous if previous in ("insufficient_evidence", "fail", "failed")
                     else "insufficient_evidence", "repeated": True,
                     "code": "evolution_inputs_unchanged"}
-        limit = config["evolution"]["max_holdout_uses"]
+        policy = config["evolution"]
+        minimum = policy["min_cases_per_split"]
+        repeats = policy["repeats"]
+        # Each split samples exactly `minimum` families, even with more eligible cases.
+        max_wins = 2 * minimum
+        best_p = 0.5 ** max_wins
+        blockers = []
+        if repeats < PROMOTION_MIN_REPEATS:
+            blockers.append("insufficient_repeats")
+        if best_p > PROMOTION_SIGN_TEST_ALPHA:
+            blockers.append("insufficient_planned_families")
+        if blockers:
+            reason = (f"Evolution skipped: the configured plan samples {minimum} families per split "
+                      f"with {repeats} repetitions per family. Even with all {max_wins} families winning, "
+                      f"the sign-test p would be {best_p:g}. Promotion requires at least "
+                      f"{PROMOTION_MIN_REPEATS} repetitions and p <= {PROMOTION_SIGN_TEST_ALPHA:g}. "
+                      "Use evolution.min_cases_per_split >= 3 and evolution.repeats >= 2.")
+            self.record_attempt(project["id"], signature, "insufficient_evidence", reason=reason)
+            return {"status": "insufficient_evidence", "code": "evolution_promotion_unattainable",
+                    "reason": reason, "blockers": blockers, "min_cases_per_split": minimum,
+                    "repeats": repeats, "min_repeats": PROMOTION_MIN_REPEATS,
+                    "max_consistent_family_wins": max_wins, "best_possible_sign_test_p": best_p,
+                    "sign_test_alpha": PROMOTION_SIGN_TEST_ALPHA}
+        limit = policy["max_holdout_uses"]
         cases = self.eligible_cases(project["id"], limit)
         # 用例导入后 overlay 可能被维护清理或随工作树删除：这类用例不得进入实验。评估器
         # 复制 overlay 时只遍历目录内容，缺失目录不会报错，试验会在没有受保护输入的情况下
@@ -1829,7 +2108,6 @@ class Evolution:
             self.store.event("evolution_overlay_unavailable",
                              "Cases with an unavailable overlay were excluded from the experiment",
                              project["id"], run["id"], {"cases": unavailable})
-        minimum = config["evolution"]["min_cases_per_split"]
         validation_cases = [case for case in cases if case["split"] == "validation"]
         # 晋升要求未曝光的 holdout；先按用途过滤新鲜样本，再在新鲜样本内分层选择。
         fresh_holdout = [case for case in cases if case["split"] == "holdout" and case["uses"] == 0]
@@ -1883,7 +2161,7 @@ class Evolution:
                                          "uses": case["uses"]} for case in rows]
                                 for split, rows in (("validation", validation_cases), ("holdout", fresh_holdout))}
         sampled_ids = {case["id"] for rows in selection.values() for case in rows}
-        manifest = []
+        manifest, frozen_cases = [], {}
         for case in cases:
             spec = case_spec(case) or {}
             repository, base = spec.get("repository"), spec.get("base")
@@ -1899,12 +2177,17 @@ class Evolution:
                              "task": fingerprint(spec["task"]), "spec": fingerprint(spec),
                              "overlay": overlay, "sampled": case["id"] in sampled_ids,
                              "environment": fingerprint(config["environment"])})
+            if case["id"] in sampled_ids:
+                frozen = FrozenCase.capture(self.store, project["id"], case, spec, config, overlay)
+                frozen_cases[case["id"]] = frozen
+                manifest[-1].update(base=base, frozen_case=frozen.digest, hidden_judge_hash=frozen.hidden_judge_hash)
         # 本函数此前只读取本地状态；预留只覆盖即将开始的付费提案窗口。
         observations = inputs["observations"]
         failures = inputs["failures"]
         development = inputs["development"]
         current = inputs["current"]
-        archive = inputs["archive"]
+        parents = self.policy_parents(project["id"], compatibility(config))
+        archive = parents + inputs["archive"]
         now = time.time()
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -1961,8 +2244,12 @@ class Evolution:
             "json_valid(evidence) AND json_extract(evidence,'$.compatibility')=?",
             (project["id"], proposal["kind"], evidence["compatibility"]))["n"] + 1
         plan = {"version": 3, "created": time.time(), "repeats": config["evolution"]["repeats"],
+                "frozen_cases": {key: case.digest for key, case in frozen_cases.items()},
+                "hidden_judges": {key: case.hidden_judge_hash for key, case in frozen_cases.items()},
                 "metric": "independent_case_family_paired_pass", "max_cost_ratio": config["evolution"]["max_cost_ratio"],
-                "stop_rules": ["validation_failure", "cancelled", "resource_budget", "complete_planned_trials"],
+                "stop_rules": ["validation_failure", "evolution_holdout_unpromotable", "cancelled",
+                               "resource_budget", "complete_planned_trials"],
+                "allow_synthetic_promotion": policy.get("allow_synthetic_promotion", False),
                 "selection_policy": "traffic_weighted_min_one_per_stratum",
                 "selection_seed": selection_seed, "selection_population": selection_population,
                 "allocation": {split: {"requested": minimum, "population": len(rows),
@@ -2004,9 +2291,9 @@ class Evolution:
                                     "cases": [case["id"] for case in selection["holdout"]],
                                     "fresh": all(case["uses"] == 0 for case in selection["holdout"])}
         self.save(candidate, "evaluating", evidence)
-        # 四配置的既有技能必须来自同一批基线策略：稳定版与候选版 guide 不同，
-        # 若各自推导技能集合，strategy_only 会连带丢掉被替换策略的旧技能。
+        # 即使提案没有触发词，上线也会停用被替换策略的旧技能。
         baseline_ids = {c["id"] for c in current if c.get("id")}
+        retained_ids = {c["id"] for c in current if c.get("id") and c["kind"] != proposal["kind"]}
         candidate_skill = self.candidate_skill(candidate, proposal) if ablation else None
         experiment_skills = [candidate_skill] if candidate_skill else None
         try:
@@ -2016,6 +2303,7 @@ class Evolution:
                     spec = case_spec(case)
                     if spec is None:
                         continue
+                    case = {**case, "_frozen": frozen_cases[case["id"]]}
                     for repetition in range(config["evolution"]["repeats"]):
                         trial = {"case": case["id"], "split": split, "source": spec.get("source", "unknown"), "family": case["family"], "stratum": case_stratum(case), "repetition": repetition}
                         order = ["stable", "candidate"] if len(evidence["trials"]) % 2 == 0 else ["candidate", "stable"]
@@ -2027,11 +2315,11 @@ class Evolution:
                             trial[variant] = self.run_configuration(run, project, case, spec, variant, repetition,
                                                                     guide, directory, candidate, config,
                                                                     experiment_skills=experiment_skills if variant == "candidate" else None,
-                                                                    baseline_ids=baseline_ids)
+                                                                    baseline_ids=baseline_ids if variant == "stable" else retained_ids)
                         evidence["trials"].append(trial)
                         self.save(candidate, "evaluating", evidence)
                 if split == "validation":
-                    validation = self.split_decision(evidence["trials"], config)
+                    validation = self.validation_decision(evidence["trials"], config, len(selection["holdout"]))
                     if validation["decision"] != "pass":
                         evidence.update(validation)
                         if "ablation" in evidence:
@@ -2041,10 +2329,11 @@ class Evolution:
                                 state="insufficient_evidence",
                                 reason="Controlled ablation was scheduled but not executed because validation did not pass")
                             evidence["promotion_review"]["attribution"] = evidence["ablation"]["attribution"]
+                        self._archive_trials(project["id"], candidate, proposal, evidence, parents)
                         self.save(candidate, validation["decision"], evidence)
                         self.record_attempt(project["id"], signature, validation["decision"],
                                             candidate, evidence["reason"])
-                        return {"reason": evidence["reason"], "candidate": candidate, "status": evidence["decision"]}
+                        return {**validation, "candidate": candidate, "status": evidence["decision"]}
             evidence.update(self.decide(evidence["trials"], config))
             evidence["plan_verification"] = self.verify_plan(evidence["preregistered_plan"], evidence["trials"])
             if not evidence["plan_verification"]["valid"]:
@@ -2074,26 +2363,29 @@ class Evolution:
             if "sign_test_p" in evidence:
                 evidence["selection_adjusted_p"] = min(1, evidence["sign_test_p"] * evidence["selection_attempts"])
                 evidence["selection_warning"] = "Adaptive reuse and candidate selection limit generalization; adjusted p is a conservative attempt-count diagnostic, not independent replication"
-            evidence["win_rate"] = paired_summary(evidence["trials"])
+            evidence["win_rate"] = paired_summary(evidence["trials"], repeats)
             if "ablation" in evidence:
                 if evidence["decision"] == "pass":
                     # 只有出现组合收益才补齐消融；否则保留 insufficient_evidence，
                     # 不把未执行的比较写成归因结论。
                     evidence["ablation"] = self.ablate(project, directory, run, config, current,
-                                                       proposal, candidate, evidence["trials"])
+                                                       proposal, candidate, evidence["trials"], frozen_cases)
                 else:
                     evidence["ablation"].update(
                         state="insufficient_evidence",
                         reason="Controlled ablation was scheduled but not executed because no joint gain passed")
                 evidence["promotion_review"]["attribution"] = evidence["ablation"]["attribution"]
                 self.save(candidate, "evaluating", evidence)
+            self._archive_trials(project["id"], candidate, proposal, evidence, parents)
             state = evidence["decision"]
             if state == "pass" and config["evolution"]["auto_promote"]:
                 with self.runtime.dispatch_lock:
                     if self.runtime.is_cancelled(run):
                         raise Cancelled("Evolution cancelled before promotion")
                     live = self.runtime.config(project["id"])
-                    if not live["evolution"]["auto_promote"] or compatibility(live) != evidence["compatibility"]:
+                    if (not live["evolution"]["auto_promote"] or compatibility(live) != evidence["compatibility"]
+                            or (evidence["evidence_level"] != "real" and
+                                live["evolution"].get("allow_synthetic_promotion") is not True)):
                         evidence["reason"] = "Configuration changed; candidate retained for explicit revalidation"
                         self.save(candidate, "ready", evidence)
                         self.record_attempt(project["id"], signature, "ready", candidate, evidence["reason"])
@@ -2113,7 +2405,8 @@ class Evolution:
             else:
                 self.save(candidate, "ready" if state == "pass" else state, evidence)
             self.record_attempt(project["id"], signature, state, candidate, evidence["reason"])
-            return {"reason": evidence["reason"], "candidate": candidate, "status": state}
+            return {"reason": evidence["reason"], "candidate": candidate, "status": state,
+                    "evidence_level": evidence["evidence_level"]}
         except Exception as exc:
             evidence.update(decision="insufficient_evidence", reason=str(exc))
             outcome = "interrupted" if isinstance(exc, Cancelled) else "insufficient_evidence"
@@ -2239,6 +2532,9 @@ class Evolution:
                 sealed = plan.get("data", {}) if isinstance(plan, dict) else {}
                 if isinstance(sealed, dict) and sealed.get("selection_seed") and not selection["valid"]:
                     raise ValueError("Candidate selection cannot be reproduced from the sealed population")
+            if (sealed_evidence.get("evidence_level") in ("synthetic_only", "insufficient_real_evidence")
+                    and config["evolution"].get("allow_synthetic_promotion") is not True):
+                raise ValueError("Promotion requires consistent real-task wins across both splits")
             expected = sealed_evidence.get("compatibility")
             if expected and expected != compatibility(config):
                 raise ValueError("Candidate evidence is incompatible with current configuration")
@@ -2287,6 +2583,9 @@ class Evolution:
                     "reason": "A paired arm produced no conclusive result (" + ", ".join(arms) +
                               "); an unfinished arm is neither an improvement nor a regression",
                     "inconclusive_families": len({t.get("case") for t in inconclusive})}
+        # Common-judge scores are paired independently. They cannot waive production gates.
+        if any(t["candidate"].get("judge") and t["candidate"].get("pipeline_decision") != "pass" for t in trials):
+            return {"decision": "insufficient_evidence", "reason": "Candidate did not clear the production gates"}
         for split in {t["split"] for t in trials}:
             group = [t for t in trials if t["split"] == split]
             if not any(arm_decision(t["stable"]) == "fail" and arm_decision(t["candidate"]) == "pass" for t in group):
@@ -2294,52 +2593,72 @@ class Evolution:
         return {"decision": "pass", "reason": "Paired quality improved without observed regressions; usage recorded separately"}
 
     @staticmethod
-    def decide(trials, config):
+    def validation_decision(trials, config, holdout_count):
         result = Evolution.split_decision(trials, config)
         if result["decision"] != "pass":
             return result
+        wins = paired_summary(trials, config["evolution"]["repeats"])["consistent_wins"]
+        p_min = 0.5 ** (wins + holdout_count)
+        if p_min > PROMOTION_SIGN_TEST_ALPHA:
+            return {"decision": "insufficient_evidence", "code": "evolution_holdout_unpromotable",
+                    "reason": "Even winning every holdout family cannot meet the promotion threshold",
+                    "validation_consistent_wins": wins, "holdout_families": holdout_count,
+                    "p_min": p_min, "sign_test_alpha": PROMOTION_SIGN_TEST_ALPHA}
+        return result
+
+    @staticmethod
+    def decide(trials, config):
+        summary = paired_summary(trials, config["evolution"]["repeats"])
+        wins = summary["consistent_wins"]
+        real_wins = summary["real_consistent_wins"]
+        real_splits = {row["split"] for row in summary["cohorts"].values()
+                       if row["outcome"] == "win" and row["source"] == "real"}
+        real_sufficient = (0.5 ** real_wins <= PROMOTION_SIGN_TEST_ALPHA and
+                           real_splits == {"validation", "holdout"})
+        level = ("synthetic_only" if trials and all(t.get("source") == "synthetic" for t in trials)
+                 else "real" if real_sufficient else "insufficient_real_evidence")
+        result = {**Evolution.split_decision(trials, config),
+                  **{key: summary[key] for key in ("consistent_wins", "partial_wins", "any_improvement")},
+                  "consistent_family_wins": wins, "real_consistent_wins": real_wins,
+                  "evidence_level": level, "real_sign_test_p": 0.5 ** real_wins, "sign_test_p": 0.5 ** wins}
+        if result["decision"] != "pass":
+            return result
         if {t["split"] for t in trials} != {"validation", "holdout"}:
-            return {"decision": "insufficient_evidence", "reason": "Both validation and holdout are required"}
-        families = {}
-        for i, trial in enumerate(trials):
-            families.setdefault(trial.get("case", str(i)), []).append(trial)
-        expected = set(range(config["evolution"]["repeats"]))
-        complete = all(len(g) == len(expected) and {t.get("repetition") for t in g} == expected and
-                       len({t["split"] for t in g}) == 1 for g in families.values())
-        enough = all(sum(g[0]["split"] == split for g in families.values()) >= config["evolution"]["min_cases_per_split"]
-                     for split in ["validation", "holdout"])
-        wins = sum(all(arm_decision(t["stable"]) == "fail" and arm_decision(t["candidate"]) == "pass" for t in group)
-                   for group in families.values())
+            return {**result, "decision": "insufficient_evidence", "reason": "Both validation and holdout are required"}
+        complete = not summary["unknown_identity_trials"] and not summary["inconclusive"]
+        enough = all(sum(row["split"] == split for row in summary["cohorts"].values())
+                     >= config["evolution"]["min_cases_per_split"] for split in ("validation", "holdout"))
         # Families, not repeated executions, are the independent units. With no losses,
         # a one-sided exact sign test still needs at least five consistent wins.
-        probability = 0.5 ** wins
-        repeated = config["evolution"]["repeats"] >= 2 and complete and enough
-        if probability > 0.05 or not repeated:
-            return {"decision": "insufficient_evidence", "reason": "Too few independent, repeated improvements for promotion",
-                    "consistent_family_wins": wins, "sign_test_p": probability}
+        probability = result["sign_test_p"]
+        repeated = config["evolution"]["repeats"] >= PROMOTION_MIN_REPEATS and complete and enough
+        if probability > PROMOTION_SIGN_TEST_ALPHA or not repeated:
+            return {**result, "decision": "insufficient_evidence",
+                    "reason": "Too few independent, repeated improvements for promotion"}
         stable_tokens = sum(trial["stable"].get("tokens", 0) for trial in trials)
         candidate_tokens = sum(trial["candidate"].get("tokens", 0) for trial in trials)
         stable_seconds = sum(trial["stable"].get("seconds", 0) for trial in trials)
         candidate_seconds = sum(trial["candidate"].get("seconds", 0) for trial in trials)
-        # 与 run_configuration / record_usage 同一口径：只有显式 usage_known 的变体
-        # 才计入已知成本。缺失标记但记到 tokens>0 的只是下界（未知用量行记 0），
-        # 不能拿来构造通过 max_cost_ratio 的 cost_ratio。
+        # 只有两边所有变体均显式标记 usage_known 才能比较。任一侧漏计时，
+        # 已记录的 token 总量不能确定候选与稳定版的比例。
         cost_known = all(trial[variant].get("usage_known") is True
                          for trial in trials for variant in ("stable", "candidate"))
         cost_ratio = candidate_tokens / stable_tokens if stable_tokens and cost_known else None
         latency_ratio = candidate_seconds / stable_seconds if stable_seconds else None
         if cost_ratio is not None and cost_ratio > config["evolution"]["max_cost_ratio"]:
-            return {"decision": "insufficient_evidence", "reason": "Candidate exceeds the configured token cost ratio",
+            return {**result, "decision": "insufficient_evidence", "reason": "Candidate exceeds the configured token cost ratio",
                     "cost_ratio": cost_ratio, "latency_ratio": latency_ratio}
         partial_usage = not cost_known and (stable_tokens > 0 or candidate_tokens > 0)
         result = {**result, "cost_ratio": cost_ratio, "latency_ratio": latency_ratio,
                   "cost_comparable": cost_ratio is not None,
                   "cost_state": "known" if cost_ratio is not None else "zero_baseline" if cost_known else "unknown_usage",
                   "cost_warning": "" if cost_ratio is not None else
-                                  "Recorded tokens cover only calls with known usage; the cost ratio is a lower bound and cannot prove the candidate stays within budget" if partial_usage else
+                                  "Usage is incomplete, so the candidate-to-stable token cost ratio is unknown and budget compliance cannot be determined" if partial_usage else
                                   "Token cost cannot be compared; quality evidence does not establish lower cost"}
-        return {**result, "consistent_family_wins": wins, "sign_test_p": probability,
-                "reason": "Repeated paired improvement on both splits without observed regressions"}
+        if not real_sufficient and config["evolution"].get("allow_synthetic_promotion") is not True:
+            return {**result, "decision": "insufficient_evidence", "code": level,
+                    "reason": "Promotion requires consistent real-task wins across both splits"}
+        return {**result, "reason": "Repeated paired improvement on both splits without observed regressions"}
 
     def save(self, candidate, status, evidence):
         if not hasattr(self, "_plan_keys"):
@@ -2361,7 +2680,7 @@ class Evolution:
                 evidence["selection_verification"] = self.verify_selection(plan.get("data", {}) if isinstance(plan, dict) else {})
                 if status == "evaluating" and not evidence["plan_verification"]["valid"]:
                     evidence["plan_verification"]["analysis"] = "planned_in_progress"
-            evidence["win_rate"] = paired_summary(trials)
+            evidence["win_rate"] = paired_summary(trials, planned_repeats(evidence))
             self._plan_keys[candidate] = cache_key
         if is_terminal:
             self._plan_keys.pop(candidate, None)

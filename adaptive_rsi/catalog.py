@@ -15,7 +15,8 @@ import urllib.parse
 import urllib.request
 
 from . import __version__
-from .config import validate
+from .config import BUILTIN_PROVIDERS, validate
+from .engine_adapters import engine_for
 from .native import NoRedirect
 
 
@@ -256,22 +257,23 @@ def codex_models():
 
 def list_models(provider, key=None, config=None):
     if isinstance(provider, str):
-        if provider == "opencode":
-            return opencode_models(config)
-        if provider == "openai":
-            models, truncated = codex_models()
-            return {"models": models, "truncated": truncated}
-        if provider not in ["ollama", "lmstudio"]:
+        provider = next((item for item in BUILTIN_PROVIDERS if item["id"] == provider), None)
+        if provider is None:
             raise CatalogError("invalid_provider")
-        provider = {"id": "local_catalog", "name": provider, "env_key": "", **(
-            {"protocol": "ollama", "base_url": "http://127.0.0.1:11434"} if provider == "ollama" else
-            {"protocol": "chat_completions", "base_url": "http://127.0.0.1:1234/v1"})}
-    try:
-        provider = validate({"providers": [provider]})["providers"][0]
-    except (ValueError, TypeError, KeyError, AttributeError):
-        raise CatalogError("invalid_provider") from None
-    models, truncated = http_models(provider, key)
-    return {"models": models, "truncated": truncated}
+    else:
+        try:
+            provider = validate({"providers": [provider]})["providers"][0]
+        except (ValueError, TypeError, KeyError, AttributeError):
+            raise CatalogError("invalid_provider") from None
+    return engine_for(provider.get("protocol", "codex")).catalog(provider, key, config)
+
+
+def pi_models(config=None):
+    """Local suggestions only. Discovery must not start pi or read its user profile."""
+    ids = [r["model"] for r in (config or {}).get("models", {}).values() if r.get("provider") == "pi"]
+    ids.extend(["claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"])
+    return {"models": [{"id": name, "name": name, "efforts": ["default"]} for name in dict.fromkeys(ids)],
+            "truncated": False, "source": "configured_and_suggestions"}
 
 
 def opencode_models(config=None):

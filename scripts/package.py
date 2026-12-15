@@ -29,9 +29,15 @@ def package_plugin(root, destination):
     ]]
     files += [root / "desktop" / name for name in [
         "package.json", "package-lock.json", "app-icon.svg", "engine_entry.py", "scripts/build.mjs",
-        "scripts/engine.py", "requirements-engine.txt", "src-tauri/Cargo.toml", "src-tauri/Cargo.lock",
+        "scripts/build-config.mjs", "scripts/build-config.test.mjs", "scripts/engine.py", "requirements-engine.txt",
+        "ui/index.html", "ui/package.json", "ui/package-lock.json", "ui/tsconfig.json", "ui/vite.config.ts",
+        "src-tauri/Cargo.toml", "src-tauri/Cargo.lock",
         "src-tauri/build.rs", "src-tauri/tauri.conf.json", "src-tauri/capabilities/default.json",
     ]]
+    # The default native build also needs the Svelte sources. Never archive dist or node_modules.
+    for folder in ("src", "tests"):
+        files += [path for path in (root / "desktop/ui" / folder).rglob("*")
+                  if path.suffix in (".svelte", ".ts", ".css", ".mjs") and (path.is_file() or path.is_symlink())]
     # Treat the Rust source tree as a unit, including nested binaries and test modules.
     rust_source = Path("desktop/src-tauri/src")
     if (root / ".git").exists():

@@ -10,9 +10,11 @@ import threading
 import contextlib
 from pathlib import Path
 
-from .adapters import detect, test_path
+from . import code_graph, diagnostics
+from .adapters import add_detected_checks, detect, test_path
 from .build import BUILD_ID
-from .config import fingerprint
+from .config import check_detection_enabled, fingerprint
+from .experience import feedback_redactor, protected_literals
 from .gitops import copy_source, git
 from .process import Cancelled, Sandbox, run_process
 from .store import encode
@@ -328,6 +330,21 @@ def affected_checks(changed, checks, graph):
         selected = expanded
     needed = {name for package in selected for name in graph[package]["checks"]}
     return [check for check in checks if check["name"] in needed] or list(checks)
+
+
+def guardrail_arms(evaluation):
+    """Derive paired evidence from host check rows, never a model-reported result."""
+    checks = evaluation.get("checks") or {}
+
+    def decision(rows):
+        if not rows or any(not isinstance(row, dict) or type(row.get("passed")) is not bool
+                           or row.get("error") or row.get("empty_tests") for row in rows):
+            return "insufficient_evidence"
+        return "pass" if all(row["passed"] for row in rows) else "fail"
+
+    return {"decisions": [decision(checks.get(stage)) for stage in ("baseline", "candidate")],
+            "state": evaluation["decision"], "harness_hash": evaluation.get("harness_hash"),
+            "checks_digest": fingerprint(checks)}
 
 
 def check_identity(row):
@@ -898,14 +915,7 @@ def _full_checks(checks, candidate, detected=True):
     整套 discover 在隔离环境里本来就跑不起来）时，否则每个候选都会被必然失败的
     探测项判死。
     """
-    full = list(checks)
-    if not detected:
-        return full
-    for check in detect(candidate)["checks"]:
-        if not any(row["argv"] == check["argv"] and row.get("cwd", ".") == check.get("cwd", ".")
-                   for row in full):
-            full.append(check)
-    return full
+    return add_detected_checks(checks, detect(candidate)["checks"]) if detected else list(checks)
 
 
 def _isolated_test_check(checks, root, filename, regression_symbols=()):
@@ -1550,7 +1560,8 @@ class Evaluator:
         restore(seeds, target, config)
 
     def _standard_stage(self, label, source, baseline, candidate, checks, directory, config, cancel,
-                        overlay, seeds, hidden, test_first_files=(), test_first_check=None, run_checks=None):
+                        overlay, seeds, hidden, test_first_files=(), test_first_check=None, run_checks=None,
+                        changed_files=(), sealed_samples=()):
         target = copy_source(source, Path(directory) / label, state=self.store.root)
         self._seed_target(target, seeds, config, clear=True)
         harness = candidate if label == "candidate_full" else baseline
@@ -1580,19 +1591,22 @@ class Evaluator:
             result = sandbox.check(setup, target, cancel, protected, hidden)
             if result["exit_code"] or result["error"]:
                 return {"setup": result}
-        effective_checks = list(checks)
-        if label == "candidate_full":
-            from .adapters import detect
-            for check in detect(target)["checks"]:
-                if not any(row["argv"] == check["argv"] and row.get("cwd", ".") == check.get("cwd", ".")
-                           for row in effective_checks):
-                    effective_checks.append(check)
+        effective_checks = (_full_checks(checks, target, check_detection_enabled(config))
+                            if label == "candidate_full" else list(checks))
         if run_checks is not None:
             # The supplementary stage executes only checks that the candidate
             # stage did not run; the configured checks are reused from there.
             effective_checks = [check for check in effective_checks if check in run_checks]
+        candidate_stage = label in {"candidate", "candidate_full"}
+        execution_order = effective_checks
+        if candidate_stage and changed_files and len(effective_checks) > 1:
+            graph = code_graph.build_graph(target, priority=changed_files)
+            execution_order, _ = diagnostics.prioritize_checks(
+                effective_checks, changed_files=changed_files, graph=graph)
+        positions = {id(check): index for index, check in enumerate(effective_checks)}
         rows = []
-        for check in effective_checks:
+        failures = []
+        for check in execution_order:
             result = check_with_fresh_artifacts(sandbox, check, target, cancel, protected, hidden)
             text = result["stdout"] + result["stderr"]
             empty = empty_test_run(text)
@@ -1601,8 +1615,18 @@ class Evaluator:
             result["test_summary"] = (structured_test_summary(text) or junit_test_summary(text) or
                                       clarity_test_summary(text))
             result["test_identities"] = test_identities(text)
+            if candidate_stage and not result["passed"]:
+                failures.extend((positions[id(check)], f.to_dict()) for f in diagnostics.extract_failures(
+                    result, changed_files=changed_files or (), protected=sealed_samples, evidence_ref=label))
             rows.append(result)
+        # Keep the existing report's spec order even when execution was reprioritized.
+        rows = [row for _, row in sorted(zip(execution_order, rows), key=lambda pair: positions[id(pair[0])])]
         outcome = {"rows": rows}
+        if candidate_stage:
+            clean = feedback_redactor(sealed_samples)
+            outcome["check_priority_order"] = [clean(check.get("name"), 200) for check in execution_order]
+            outcome["failures"] = [failure for _, failure in failures]
+            outcome["failure_row_indices"] = [index for index, _ in failures]
         if test_first_check is not None and label in {"baseline", "candidate"}:
             outcome["test_first_rows"] = []
             for check in test_first_check if isinstance(test_first_check, list) else [test_first_check]:
@@ -1711,6 +1735,20 @@ class Evaluator:
         self._cache_put(cache_scope, key, outcome["rows"])
         return {**outcome, "execution_environment": execution_identity}
 
+    def evaluate_frozen(self, baseline, candidate, checks, directory, config, cancel, *, overlay=None):
+        """Build a separate judge tree. Candidate tests and manifests never define the paired metric."""
+        tree = copy_source(candidate, Path(directory) / "judge-input", state=self.store.root)
+        freeze_harness(baseline, tree, checks, state=self.store.root)
+        for parent, dirs, files in os.walk(tree, followlinks=False):
+            for name in files:
+                target = Path(parent) / name
+                path = target.relative_to(tree)
+                if (test_path(path) or _test_data_path(path)) and not (Path(baseline) / path).exists():
+                    target.unlink()
+        seeds = Path(directory).parent / "dependencies"
+        return self.evaluate(baseline, tree, checks, directory, {**config, "detected_checks": False}, cancel,
+                             overlay=overlay, seeds=seeds if seeds.is_dir() else None, changed_files=[])
+
     def evaluate(self, baseline, candidate, checks, directory, config, cancel=None, overlay=None, seeds=None,
                  acceptance=None, acceptance_baseline=None, cache_scope=None, cache_base=None,
                  environment_digest=None, test_first=False, test_first_kind="behavior", changed_files=None, required_test_ids=None):
@@ -1803,7 +1841,7 @@ class Evaluator:
                                   for symbol in _test_symbols(baseline, path)} if test_first else set())
         regression_test_symbols = ([symbol for path in added_tests for symbol in _test_symbols(candidate, path)
                                    if symbol not in existing_test_symbols] if test_first else [])
-        full_checks = _full_checks(checks, candidate, config.get("detected_checks", True))
+        full_checks = _full_checks(checks, candidate, check_detection_enabled(config))
         changed_harness = _changed_harness(changed_files or [], full_checks, baseline, added_tests)
         # Without a repository the harness comparison cannot prove that the
         # candidate did not rewrite tests, so compare the files that the
@@ -1890,14 +1928,17 @@ class Evaluator:
         contract = acceptance.get("contract") if acceptance else None
         graph = contract.get("check_dependencies") if isinstance(contract, dict) else None
         replay_started = time.monotonic() if graph else None
+        sealed_samples = protected_literals(acceptance.get("spec", {}).get("files", ())) if acceptance else ()
         stages["candidate"] = lambda: self._standard_stage(
             "candidate", candidate, baseline, candidate, scheduled if scheduled is not None else checks,
             directory, execution_config, cancel, overlay, seeds, hidden,
-            added_tests if test_first else (), test_first_check)
+            added_tests if test_first else (), test_first_check,
+            changed_files=changed_files, sealed_samples=sealed_samples)
         if not reuse_full:
             stages["candidate_full"] = lambda: self._standard_stage(
                 "candidate_full", candidate, baseline, candidate, full_checks, directory, execution_config, cancel,
-                overlay, seeds, hidden, added_tests if test_first else (), run_checks=additions)
+                overlay, seeds, hidden, added_tests if test_first else (), run_checks=additions,
+                changed_files=changed_files, sealed_samples=sealed_samples)
         if acceptance:
             stages["acceptance_candidate"] = lambda: self._acceptance_stage(
                 "acceptance_candidate", candidate, baseline, acceptance, directory, execution_config, cancel,
@@ -1971,6 +2012,17 @@ class Evaluator:
                 "harness_hash": fingerprint(checks), "candidate_full_reused": reuse_full, "checks": results,
                 "execution_environment": execution_identity,
                 "host_tools": host_tool_versions(checks, execution_identity)}
+        data["check_priority_order"] = {}
+        data["failures"] = []
+        baseline_status = {check_identity(row): "passed" if row.get("passed") else "failed"
+                           for row in results.get("baseline", [])}
+        for label in ("candidate", "candidate_full"):
+            outcome = outcomes.get(label, {})
+            if "check_priority_order" in outcome:
+                data["check_priority_order"][label] = outcome["check_priority_order"]
+            for index, failure in zip(outcome.get("failure_row_indices", ()), outcome.get("failures", ())):
+                identity = check_identity(outcome["rows"][index])
+                data["failures"].append({**failure, "baseline_status": baseline_status.get(identity, "unknown")})
         if interim_failures:
             # Interim snapshots are best effort; keep the failed writes visible
             # on the complete report instead of only in the process log.

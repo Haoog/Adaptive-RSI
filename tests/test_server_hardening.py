@@ -242,6 +242,23 @@ class ServerHardeningTest(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_observatory_assets_require_a_session_and_load_in_dependency_order(self):
+        status, headers, html = self.request("/")
+        self.assertEqual(status, 200)
+        self.assertIn("script-src 'self'", headers["Content-Security-Policy"])
+        self.assertIn("style-src 'self'", headers["Content-Security-Policy"])
+        self.assertLess(html.index(b'/workspace.css'), html.index(b'/observatory.css'))
+        self.assertLess(html.index(b'/app.js'), html.index(b'/visualizations.js'))
+        self.assertLess(html.index(b'/visualizations.js'), html.index(b'/observatory.js'))
+        web = Path(__file__).resolve().parents[1] / "adaptive_rsi" / "web"
+        for name in ("observatory.css", "visualizations.js", "observatory.js"):
+            with self.subTest(asset=name):
+                self.assertEqual(self.request("/" + name, authenticated=False)[0], 401)
+                status, headers, body = self.request("/" + name)
+                self.assertEqual(status, 200)
+                self.assertIn("css" if name.endswith(".css") else "javascript", headers["Content-Type"])
+                self.assertEqual(body, (web / name).read_bytes())
+
     def test_operation_status_distinguishes_a_missing_operation_from_a_missing_route(self):
         path = "/api/operation?id=" + self.identifier
         status, _, payload = self.request(path)

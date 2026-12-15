@@ -81,6 +81,31 @@ Optional `updates.require_provenance=true` additionally verifies GitHub attestat
 
 Mechanical version PRs take a metadata-only path in ordinary CI only when their six changed files exactly match an independently reconstructed release patch. Any source, workflow, classifier or generator change requires the full ordinary CI path. This removes duplicate source checks; automatic release merge still requires the exact-head full Python, browser, desktop build, smoke and provenance gate in `release-verify.yml`. Timing caches affect worker distribution only. Invalid entries fall back to complete discovery, and cached timings never skip tests.
 
+## macOS notarized candidate acceptance
+
+1. After separate authorization, build the specified commit in an isolated macOS ARM64 release environment. Prepare the Xcode command-line tools (including `notarytool` and `stapler`), the repository's desktop build dependencies, an approved `Developer ID Application` signing identity and private key, and Apple notarization access and connectivity. Use controlled credential injection to set `APPLE_SIGNING_IDENTITY` for the existing Tauri build, plus one complete set of notarization variables (`APPLE_ID`, `APPLE_PASSWORD` as an app-specific password, and `APPLE_TEAM_ID`, or `APPLE_API_KEY`, `APPLE_API_ISSUER`, and `APPLE_API_KEY_PATH`). `npm run --prefix desktop build` enables hardened runtime for this build. The independent Tauri updater key still signs the update archive. Keep credentials confined to the authorized build and notarization environment.
+2. Run `xcrun stapler validate "$APP"` on Tauri's `.app` to confirm that it has been notarized and stapled. Use Finder or `ditto` to copy the stapled app into a staging directory containing only distribution files. An alias or symlink to `/Applications` is optional. Run the following only in the authorized release environment. `STAGING` is the staging directory, `DMG` is a new absolute path in the separate candidate directory, and `NOTARY_PROFILE` is an existing, authorized notarization credential profile name. Continue only after each step succeeds, and confirm that Apple returns `Accepted` before stapling. Compute SHA-256 last and freeze the candidate bytes. If testing the updater too, create and sign the archive after app signing and stapling, then verify the feed, signature, and version independently.
+
+   ```sh
+   hdiutil create -srcfolder "$STAGING" -format UDZO "$DMG"
+   codesign --sign "$APPLE_SIGNING_IDENTITY" --timestamp "$DMG"
+   xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
+   # Continue after confirming Accepted
+   xcrun stapler staple "$DMG"
+   shasum -a 256 "$DMG" > "$DMG.sha256"
+   ```
+
+3. On a macOS ARM64 verification machine with `stapler` available and Gatekeeper enabled, use the expected Team ID from a trusted source and the absolute path to the same candidate. The verification machine needs no signing identity, private key, or notarization account. The preflight checks Developer ID Application signing and team membership, stapled tickets, and Gatekeeper assessments for the DMG and app. It also checks for the bundled engine file. It briefly mounts the DMG read-only and executes no bundled programs. A failed check exits nonzero. Success still reports `first_launch: unverified`. Apple ticket or trust assessment may use the network.
+
+   ```sh
+   shasum -a 256 "$DMG"
+   python3 -B scripts/package_desktop.py verify-dmg --image "$DMG" --notarized-team-id "$TEAM_ID"
+   ```
+
+4. Use a separate, clean supported macOS ARM64 machine or fresh VM snapshot. Download the same candidate through a browser from an authorized test distribution endpoint, compare SHA-256 with the frozen digest, and check download quarantine with `xattr -p com.apple.quarantine "$DMG"`. Start with a test account free of prior installs, app data, Gatekeeper approvals, and running Adaptive RSI services. Keep default Gatekeeper protections. In Finder, mount the DMG, drag the app into Applications, eject the DMG, and double-click the installed app in Applications. A normal macOS first-open confirmation is acceptable. A request for a security override in Settings is a failure. Verify that the main window loads, the local service is healthy, the app and engine versions match the expected versions, projects stay paused, and Quit from the menu bar stops the bundled service. Record the source commit, final DMG SHA-256, notarization submission status or ID, macOS version and build, architecture, and each result. Exclude credentials and runtime session data. Restore the test snapshot or use another clean machine for a retry.
+
+Keep these candidates in a dedicated directory. The current `release-verify.yml` GitHub asset path uses the `-adhoc.dmg` name and existing gates. Promoting a notarized candidate to a formal asset, submitting to Apple, publishing to GitHub, and deploying to AWS each require their own authorization. Mock results cover check ordering, failure handling, and compatibility. Record real signing, ticket, and clean Mac first-launch evidence separately.
+
 ## Desktop platform support matrix
 
 `SUPPORTED_TARGETS` in `scripts/package_desktop.py` is the single source of truth. `python3 -B scripts/package_desktop.py --print-support-matrix` prints the same matrix as JSON without building anything. The packaging entry point checks the current `system`/`machine`, and unsupported combinations exit with a clear error (exit code 2 or `ValueError`) instead of silently producing an asset. In the table, “Verified” means reviewable build or verification evidence exists, and “Partial” means only part of the path is covered and manual confirmation is still required.

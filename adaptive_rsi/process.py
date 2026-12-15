@@ -241,7 +241,7 @@ class Sandbox:
                 return "docker"
         raise RuntimeError("No working sandbox. Enable Docker or use macOS sandbox-exec.")
 
-    def worker(self, argv, workspace, protected=(), read_only=False, output_dir=None):
+    def worker(self, argv, workspace, protected=(), read_only=False, output_dir=None, interpreter=None):
         if platform.system() != "Darwin" or not shutil.which("sandbox-exec"):
             raise RuntimeError("Use the isolated Docker CLI worker on Linux")
         workspace = Path(workspace).resolve()
@@ -253,6 +253,10 @@ class Sandbox:
             packages = next((p for p in executable.parents if p.name == "node_modules"), executable.parent)
             allowed.append(packages)
         profile = '(version 1)(deny default)(allow process*)(allow sysctl-read)(allow mach-lookup)(allow network*)'
+        if interpreter:
+            # npm-installed CLIs can use a user-local Node outside the package tree.
+            profile += '(allow file-read* (literal %s))' % quote_sb(interpreter)
+            argv = [interpreter, *argv]
         profile += '(allow file-read-metadata)(allow file-read* (literal "/"))'
         # CLI standalone servers redirect child stdio to this device.
         profile += '(allow file-write-data (literal "/dev/null"))'
@@ -285,12 +289,22 @@ class Sandbox:
             output = Path(output_file).resolve()
             output.relative_to(workspace)
             paths[str(output)] = "write"
+        binary = shutil.which("codex")
+        if binary:
+            resolved = Path(binary).resolve()
+            paths[str(resolved)] = "read"
+            # npm/nvm 安装的 codex 为 Node 入口脚本，需只读放行其包根目录与宿主 node 解释器。
+            package_root = (resolved.parent.parent if resolved.parent.name == "bin" and (resolved.parent.parent / "package.json").is_file()
+                            else resolved.parent if (resolved.parent / "package.json").is_file() else None)
+            home = Path.home().resolve()
+            if package_root and package_root != home and package_root != package_root.parent:
+                paths[str(package_root)] = "read"
+                node = shutil.which("node")
+                if node:
+                    paths[str(Path(node).resolve())] = "read"
         for path in list(protected) + [Path.home() / ".ssh", Path.home() / ".aws", Path.home() / ".codex",
                                         Path.home() / ".config/gh"]:
             paths[str(Path(path).resolve())] = "deny"
-        binary = shutil.which("codex")
-        if binary:
-            paths[str(Path(binary).resolve())] = "read"
         # 使用 Codex 自身的单层 Seatbelt；旧 CLI 不支持命名权限时会明确失败。
         table = "{filesystem={" + ",".join(
             json.dumps(path) + "=" + json.dumps(mode) for path, mode in paths.items()) + "},network={enabled=false}}"

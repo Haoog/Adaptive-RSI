@@ -25,7 +25,8 @@ async function checkEvolution(browser, url, errors) {
     assert.equal(await suites.count(), 3);
     assert.match(await suites.nth(0).innerText(), /^4\s*开发集/m);
     assert.match(await suites.nth(1).innerText(), /已用 6\/9/);
-    assert.match(await suites.nth(2).innerText(), /已用 9\/9/);
+    assert.match(await suites.nth(2).innerText(), /已用 3\/9/);
+    assert.match(await suites.nth(2).innerText(), /可用新鲜样本 · 0/);
 
     // ---------- 2) 只给 ready 候选提供启用按钮，重复运行不冒充独立样本 ----------
     const readyCard = page.locator('#candidates .candidate-card').filter({
@@ -77,6 +78,7 @@ async function checkEvolution(browser, url, errors) {
     assert.equal(await page.locator('#view-evolution .page-heading p').innerText(),
       'The new approach is compared with the old one first and adopted only after it proves better.');
     assert.match(await page.locator('#suite-summary .suite-card').nth(1).innerText(), /Used 6\/9/);
+    assert.match(await suites.nth(2).innerText(), /Fresh cases available · 0/);
     assert.match(await page.locator('#candidates .candidate-card').filter({
       has: page.locator('.badge', {hasText: 'Insufficient evidence'}),
     }).innerText(), /exposure is at its limit/);
