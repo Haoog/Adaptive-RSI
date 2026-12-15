@@ -20,6 +20,7 @@ export type Preview = {
 }
 export type Project = { name: string, path: string, paused: boolean, id: string, config: Config, overrides?: Partial<Config> }
 export type Workspace = {
+  instance?:string,
   event_cursor?:EventCursor,
   config: Config, config_revision: number, global_config_revision: number, projects: Project[], selected_project: string | null,
   runs: {id: string, state: string, started: number, task: string, task_title?: string, project: string, ended: number | null}[],

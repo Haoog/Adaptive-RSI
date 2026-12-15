@@ -124,10 +124,49 @@ const zh = {
   instanceURL: '带令牌的运行端根地址',
   instanceError: '连接失败，请核对实例地址和令牌。',
   shutdown: '正在安全关闭运行端…',
+  notificationError: '系统通知暂时无法显示，请查看收件箱。',
+  exportDiagnostics: '导出诊断包',
+  diagnosticsHint: '请核对以下脱敏预览。诊断包只包含版本、生成时间、记录数和无效证据计数，不含日志或任务内容。',
+  diagnosticRuns: '运行记录',
+  invalidEvidence: '无效证据',
+  diagnosticsConsent: '我已核对预览，同意导出这份诊断包。',
+  exportJSON: '导出 JSON',
+  previewingDiagnostics: '正在生成诊断预览…',
+  previewError: '无法获取有效的诊断预览，请重新生成。',
+  previewExpired: '诊断预览已过期，请重新预览并确认。',
+  previewChanged: '导出内容与预览不一致，已停止下载。请重新预览并确认。',
+  exportError: '未能导出诊断包，请重新预览并确认。',
+  diagnosticsSaved: '已发起诊断包下载',
+  openLogs: '打开本地日志目录',
+  logError: '无法打开本地日志目录',
+  checkUpdate: '检查桌面更新',
+  signedUpdate: '签名更新',
+  manualDMG: '手动 DMG 下载',
+  manualHint: '此版本不支持签名更新。下载后请从 DMG 手动安装。',
+  downloadSigned: '下载签名更新包',
+  downloadingUpdate: '正在下载更新…',
+  verifyingUpdate: '正在校验签名…',
+  signedReady: '签名已验证，可重启并更新',
+  restartUpdate: '重启并更新',
+  drainHint: '确认后，应用会暂停领取新任务，等待现有工作结束，再安装并重启。等待期间可取消。',
+  clientHint: '确认后将安装并重启本机客户端，独立运行的服务不受影响。',
+  waitingUpdate: '正在等待本机任务结束…',
+  installingUpdate: '正在安装更新…',
+  restartingUpdate: '正在重启应用…',
+  releaseNotes: '版本说明',
+  signatureError: '下载或签名验证失败，未安装更新。',
+  authorizationError: '更新授权未生效或已变化，请重新检查并确认。',
+  targetError: '更新包已变化或不可用，请重新检查。',
+  drainError: '本机服务未能安全排空任务，请检查运行状态后重试。',
+  cancelError: '未能确认取消，请检查更新状态。',
+  updateCancelled: '更新已取消，当前版本继续运行。',
+  updateDiskError: '可用空间不足，请清理磁盘后重试。',
+  updateUnsupported: '此构建不支持应用内签名更新，请手动安装。',
+  updateStatusError: '暂时无法读取更新进度，正在重试。',
   logsOpened: '已打开运行日志目录',
   checkingUpdate: '正在检查桌面更新…',
   noUpdate: '当前已是最新版本',
-  updateError: '检查或下载桌面更新失败',
+  updateError: '桌面更新未完成，请重试。',
   updateReady: '有可用更新',
   updateOpened: '已打开更新安装包',
   installer: '安装命令',
@@ -485,10 +524,49 @@ const en: Words = {
   instanceURL: 'Runtime root URL with token',
   instanceError: 'Connection failed. Check the address and token.',
   shutdown: 'Shutting down safely…',
+  notificationError: 'System notifications are unavailable. Check your inbox.',
+  exportDiagnostics: 'Export diagnostics',
+  diagnosticsHint: 'Review this redacted preview. It includes versions, generation time, row counts and invalid evidence counts. Logs and task content are excluded.',
+  diagnosticRuns: 'Runs',
+  invalidEvidence: 'Invalid evidence',
+  diagnosticsConsent: 'I reviewed this preview and agree to export these diagnostics.',
+  exportJSON: 'Export JSON',
+  previewingDiagnostics: 'Preparing diagnostics preview…',
+  previewError: 'Could not load a valid diagnostics preview. Refresh to try again.',
+  previewExpired: 'Preview expired. Refresh and confirm again.',
+  previewChanged: 'Export differs from the preview. Download stopped. Refresh and confirm again.',
+  exportError: 'Could not export diagnostics. Refresh and confirm again.',
+  diagnosticsSaved: 'Diagnostics download started',
+  openLogs: 'Open local log folder',
+  logError: 'Could not open the local log folder',
+  checkUpdate: 'Check for desktop updates',
+  signedUpdate: 'Signed update',
+  manualDMG: 'Manual DMG download',
+  manualHint: 'Signed updates are unavailable in this build. Install manually from the downloaded DMG.',
+  downloadSigned: 'Download signed update',
+  downloadingUpdate: 'Downloading update…',
+  verifyingUpdate: 'Verifying signature…',
+  signedReady: 'Signature verified. Ready to restart and update.',
+  restartUpdate: 'Restart and update',
+  drainHint: 'After confirmation the app will pause new tasks, wait for active work to finish, then install and restart. You can cancel while waiting.',
+  clientHint: 'Confirm to update and restart the local client. Independent services keep running.',
+  waitingUpdate: 'Waiting for local tasks to finish…',
+  installingUpdate: 'Installing update…',
+  restartingUpdate: 'Restarting app…',
+  releaseNotes: 'Release notes',
+  signatureError: 'Download or signature verification failed. No update was installed.',
+  authorizationError: 'Update authorization failed or changed. Check and confirm again.',
+  targetError: 'The package changed or is unavailable. Check again.',
+  drainError: 'The local service could not drain safely. Check its status and try again.',
+  cancelError: 'Cancellation could not be confirmed. Check update status.',
+  updateCancelled: 'Update cancelled. The current version is still running.',
+  updateDiskError: 'Free up disk space and try again.',
+  updateUnsupported: 'This build cannot install signed updates in the app. Install manually.',
+  updateStatusError: 'Update progress unavailable. Retrying…',
   logsOpened: 'Runtime log folder opened',
   checkingUpdate: 'Checking desktop updates…',
   noUpdate: 'Desktop is up to date',
-  updateError: 'Desktop update check or download failed',
+  updateError: 'Desktop update could not finish. Try again.',
   updateReady: 'Update available',
   updateOpened: 'Update installer opened',
   installer: 'Install command',
@@ -728,4 +806,26 @@ export function errorText(t: Words, err: unknown) {
   if (message.includes('runtime_changed')) return t.runtimeChanged
   if (message.includes('config_revision_conflict')) return t.conflict
   return t.failedRequest + ' · ' + message
+}
+
+export function updateErrorText(t:Words, code:string) {
+  switch (code) {
+    case 'update_download_or_signature_failed': return t.signatureError
+    case 'update_authorization_changed':
+    case 'update_authorization_invalid':
+    case 'update_authorization_failed': return t.authorizationError
+    case 'update_target_changed':
+    case 'update_not_downloaded': return t.targetError
+    case 'update_drain_failed':
+    case 'update_barrier_release_failed':
+    case 'update_runtime_shutdown_failed': return t.drainError
+    case 'update_cancel_failed': return t.cancelError
+    case 'update_cancelled':
+    case 'update_wait_cancelled': return t.updateCancelled
+    case 'update_disk_space': return t.updateDiskError
+    case 'updater_key_missing':
+    case 'update_unsupported_platform': return t.updateUnsupported
+    case 'update_status_failed': return t.updateStatusError
+    default: return /^[a-z_]+$/.test(code) ? t.updateError+' ('+code+')' : t.updateError
+  }
 }

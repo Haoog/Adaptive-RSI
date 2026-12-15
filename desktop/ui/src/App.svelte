@@ -6,6 +6,9 @@
   import LineageFilm from './components/LineageFilm.svelte'
   import RepoSection from './components/RepoSection.svelte'
   import RoutingGauge from './components/RoutingGauge.svelte'
+  import DiagnosticsDialog from './components/DiagnosticsDialog.svelte'
+  import UpdateDialog from './components/UpdateDialog.svelte'
+  import { inboxNotifications, notificationPriority } from './lib/notifications'
   import CommandPalette from './components/CommandPalette.svelte'
   import QuickSwitch from './components/QuickSwitch.svelte'
   import InboxPanel from './components/InboxPanel.svelte'
@@ -13,7 +16,7 @@
   import TaskDetail from './components/TaskDetail.svelte'
   import DiffReview from './components/DiffReview.svelte'
   import { capabilities, coalesce, discoverModels, inboxTarget, needsRefresh, runPath, type Task } from './lib/workflows'
-  import { native, localPathsAllowed, runtimeInfo, switchRuntime, checkUpdate, openLogs, downloadUpdate, type RuntimeInfo, type DesktopUpdate } from './lib/api'
+  import { native, localPathsAllowed, runtimeInfo, switchRuntime, type RuntimeInfo } from './lib/api'
   import Icon from './components/Icon.svelte'
   import { api, consolePath, follow, nativeLanguage, syncTray, RequestError, type EventCursor, type FeedStatus } from './lib/api'
   import { languages, errorText, type Language } from './lib/i18n'
@@ -51,9 +54,9 @@
   let version = 0, navigation = 0, discoveryVersion = 0
   let instance: HTMLDialogElement
   let target = $state('local'), address = $state(''), switching = $state(false), connectionError = $state('')
-  let notice = $state(''), update = $state<DesktopUpdate|null>(null), checking = $state(false)
-  let closingApp = $state(false)
-  let updateTimer: ReturnType<typeof setTimeout> | undefined
+  let notice = $state(''), closingApp = $state(false)
+  let diagnostics:DiagnosticsDialog, updates = $state<UpdateDialog>()
+  const notifyInbox = inboxNotifications()
   let connection = $derived(info.mode === 'browser' ? t.browser : !info.connected ? t.offline :
     localPathsAllowed(info) ? t.local : info.scope?.startsWith('ssh:') ? t.ssh : t.remote)
   const macDesktop = native() && /Mac/.test(navigator.platform)
@@ -123,51 +126,38 @@
     catch {connectionError = t.instanceError; switching = false}
     finally {address = ''}
   }
-  async function check(force=true) {
-    if (checking) return
-    clearTimeout(updateTimer)
-    checking = true
-    if (force) notice = t.checkingUpdate
-    try {
-      const response = await checkUpdate(force)
-      if (closingApp) return
-      update = response
-      notice = !update ? t.noUpdate : update.check_error || update.error ? t.updateError :
-        update.opened ? t.updateOpened : t.updateReady+' · '+update.version
-      if (update?.downloading) updateTimer = setTimeout(() => void check(false),1000)
-    } catch {notice = t.updateError; update = null}
-    finally { checking = false }
-  }
-  async function download() {
-    if (checking) return
-    checking = true
-    try {await downloadUpdate()}
-    catch {notice = t.updateError; return}
-    finally {checking = false}
-    await check(false)
-  }
   function command(event:Event) {
+    if (closingApp) return
     const name = (event as CustomEvent).detail?.command
-    if (name === 'check-update') void check()
-    if (name === 'export-diagnostics') void openLogs().then(() => notice = t.logsOpened).catch(e => notice = errorText(t,e))
+    if (name === 'check-update') updates?.open()
+    if (name === 'export-diagnostics') diagnostics.open()
   }
   async function notification(event:Event) {
     const data = (event as CustomEvent).detail
-    if (!data?.project) return
+    if (!data?.project || closingApp) return
+    const ticket = ++navigation
     if (!workspace?.projects.some(p => p.id === data.project)) await load()
-    if (!workspace?.projects.some(p => p.id === data.project)) return
+    if (ticket !== navigation || !workspace?.projects.some(p => p.id === data.project)) return
     reviewId = taskId = ''
     openProject(data.project)
+    const target = navigation
     await tick()
+    if (target !== navigation || project !== data.project) return
     if (data.kind && data.id) pick(data)
     else if (data.run) {
       const value = await api<Run>(runPath(data.run))
-      if (value.project !== project || project !== data.project) return
+      if (target !== navigation || value.project !== project || project !== data.project) return
       outside = value
       selectRun(value.id)
       if (value.state === 'awaiting_approval') reviewId = value.id
-    } else if (data.task) await inspectTask(data.task)
-    else inbox?.open()
+    } else if (data.task) {
+      const items = summary?.project === project ? summary :
+        await api<Pick<Summary,'project'|'priorities'>>('observatory/inbox?project='+encodeURIComponent(project)).catch(() => undefined)
+      if (target !== navigation || project !== data.project) return
+      const item = notificationPriority(items,project,data.task)
+      if (item) pick(item)
+      else await inspectTask(data.task)
+    } else inbox?.open()
   }
   const actions = $derived.by(() => {
     const list: Command[] = []
@@ -187,6 +177,8 @@
       for (const p of presets) list.push({label:t[p],group:t.presets,keywords:p,run:() => quick.open(p)})
       list.push({label:t.models,group:t.engine,run:() => quick.open()})
     }
+    list.push({label:t.exportDiagnostics,group:t.commands,keywords:'export-diagnostics',run:() => diagnostics.open()})
+    if (native()) list.push({label:t.checkUpdate,group:t.commands,keywords:'check-update',run:() => updates?.open()})
     list.push({label:light ? t.dark : t.light,group:t.commands,run:() => light = !light},
       {label:t.language,group:t.commands,run:() => language = language === 'en' ? 'zh' : 'en'},
       {label:t.console,group:t.commands,keywords:t.consoleHint,run:() => location.assign(consolePath())})
@@ -246,7 +238,7 @@
       .catch(e => { problem = errorText(t,e) })
     if (!native()) return
     const notify = (event:Event) => void start.then(() => notification(event)).catch(e => notice = errorText(t,e))
-    const closing = () => {closingApp = true; clearTimeout(updateTimer); update = null; notice = t.shutdown}
+    const closing = () => {closingApp = true; notice = t.shutdown}
     window.addEventListener('rsi-native-command', command)
     window.addEventListener('rsi-notification-open', notify)
     window.addEventListener('rsi-app-shutdown', closing)
@@ -254,7 +246,6 @@
       window.removeEventListener('rsi-native-command', command)
       window.removeEventListener('rsi-notification-open', notify)
       window.removeEventListener('rsi-app-shutdown', closing)
-      clearTimeout(updateTimer)
     }
   })
   $effect(() => {
@@ -281,6 +272,13 @@
         if (id && data.selected_project !== id) { openProject(data.selected_project || ''); return }
         if (level === 3) {
           summary = observed
+          if (native() && !closingApp && observed && observed.project === id) {
+            const name = data.projects.find(p => p.id === id)?.name || ''
+            const focused = document.visibilityState === 'visible' && document.hasFocus()
+            void notifyInbox(data.instance || info.scope || '',observed,name,focused,t).then(ok => {
+              if (!ok && !stopped && !closingApp) notice = t.notificationError
+            })
+          }
           if (observed || setup) summaryError = ''
           const cursor = data.event_cursor
           if (previousCursor && cursor && cursor.runtime_epoch !== previousCursor.runtime_epoch) void readFeatures()
@@ -405,9 +403,6 @@
 </dialog>
 {#if notice}
   <div class="runtime-notice" role="status">{notice}
-    {#if update?.version && !update.opened && !update.check_error && (notice.startsWith(t.updateReady) || notice === t.updateError)}
-      <button disabled={checking || update.downloading} onclick={download}>{t.download} {update.downloading ? update.percent+'%' : ''}</button>
-    {/if}
     <button class="quiet" aria-label={t.close} onclick={() => notice = ''}>×</button>
   </div>
 {/if}
@@ -514,4 +509,6 @@
     </div>
   {/if}
 {/if}
+<DiagnosticsDialog bind:this={diagnostics} {t}/>
+{#if native() && !closingApp}<UpdateDialog bind:this={updates} {t} {info} macOS={macDesktop}/>{/if}
 <CommandPalette bind:this={menu} {t} commands={actions}/>
