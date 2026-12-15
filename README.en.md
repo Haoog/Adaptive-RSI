@@ -178,7 +178,12 @@ POST under the same prefix with the session cookie, matching Origin, `X-RSI-CSRF
 | --- | --- |
 | `learning/decide` | Set `decision` to `confirm` or `dismiss`. Confirmation accepts optional `edits` to `rule`, `reason`, `validation_gap` and optional `supersedes` naming the knowledge it replaces |
 | `knowledge/revoke` | Provide a revocation `reason` |
-| `guardrails/promote` | Advance `tier` one step to `advise` or `enforce`. Enforcement requires independent review and `replay_digest` from the learning view's `replay.digest` after clean replay of mistakes, correct cases and legitimate exceptions |
+| `guardrails/compile` | Pass confirmed knowledge `id`, a `name` and a host check `kind` (`conclusive_arms`, `activation_parity` or `human_takeover`). Optional `tier` sets the target. Returns the new asset `id`, `requested_tier` and actual starting tier `observe` |
+| `guardrails/replay` | Pass the asset `id` and nonempty `mistakes`, `correct` and `exceptions` arrays. Each mistake requires a full locally verifiable `commit_sha`. Returns `replay.digest`, detection and false positive counts. The host retains the cases and specification digest locally |
+| `guardrails/promote` | Pass the asset `id` and advance `tier` one step to `advise` or `enforce`. Enforcement requires the current `replay_digest`, complete detection, zero false positives and independent human approval. Console proposals also require an independent `approval_receipt` |
+| `guardrails/retire` | Pass the asset `id` and a nonblank `reason`. The next production verification omits the asset. Source knowledge, replay evidence and audit history remain available |
+
+`summary.memory_utility` separates pipeline results, human decisions and delayed regressions. It lists observed and effective counts for each randomized arm. Insufficient samples yield a null `utility`. See the [reliability guide](RELIABILITY.en.md) for ranking and independent approval requirements.
 
 Hosts can opt into text comparisons through `Evolution.shadow_compare`. Assignment and input are frozen before execution and results are kept separate. Only human-adjudicated independent families contribute sequential votes. Hard regressions veto the comparison. Ordinary losses count toward net benefit. Shadow results never trigger production promotion.
 

@@ -128,3 +128,44 @@ class PolicyMigrationTest(unittest.TestCase):
         self.addCleanup(reopened.close)
         self.assertEqual(reopened.one("SELECT * FROM routing_difficulty_observations WHERE id='sample'"), sample)
         self.assertFalse(reopened.query("PRAGMA foreign_key_check"))
+
+
+class MemorySettlementMigrationTest(unittest.TestCase):
+    def test_v22_upgrade_rolls_back_atomically_and_never_invents_reviews_or_authority(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        with patch.object(migrations, "SCRIPTS", tuple(s for s in migrations.SCRIPTS if s[0] < 23)):
+            old = Store(root)
+            old.execute("INSERT INTO projects VALUES ('p','P','/fixture','{}',1,1)")
+            old.execute("INSERT INTO memory_exposures VALUES "
+                        "('a','p','r1','t','fact','repository_fact',1,1,.85,1,20,0,1),"
+                        "('b','p','r2','t','fact','repository_fact',0,0,.85,NULL,20,0,2)")
+            before = old.query("SELECT * FROM memory_exposures ORDER BY id")
+            old.close()
+        scripts = [(v, sql) for v, sql in migrations.scripts() if v <= 23]
+        sql = dict(scripts)[23]
+        with patch.object(migrations, "scripts", return_value=scripts[:-1] + [(23, sql + b"INVALID SQL;\n")]):
+            with self.assertRaises(sqlite3.Error):
+                Store(root)
+        with sqlite3.connect(root / "state.sqlite3") as db:
+            self.assertEqual(db.execute("SELECT max(version) FROM schema_migrations").fetchone()[0], 22)
+            self.assertNotIn("pipeline_passed", [r[1] for r in db.execute("PRAGMA table_info(memory_exposures)")])
+        db.close()
+        current = Store(root)
+        rows = current.query("SELECT * FROM memory_exposures ORDER BY id")
+        for row, original in zip(rows, before):
+            self.assertEqual({k: row[k] for k in original}, original)
+            self.assertEqual(row["pipeline_passed"], original["utility_outcome"])
+            self.assertTrue(all(row[k] is None for k in row.keys() - original.keys() - {"pipeline_passed"}))
+        current.execute("DELETE FROM schema_migrations WHERE version=23")
+        current.close()
+        with self.assertLogs(migrations.LOGGER, level="WARNING"):
+            current = Store(root)
+        self.addCleanup(current.close)
+        with current.connect() as db:
+            migrations.apply(db)
+            self.assertEqual(migrations.heal(db), ())
+        self.assertEqual(current.schema_migrations()[22]["checksum"], hashlib.sha256(sql).hexdigest())
+        self.assertEqual(current.query("SELECT * FROM memory_exposures ORDER BY id"), rows)
+        self.assertFalse(current.query("PRAGMA foreign_key_check"))

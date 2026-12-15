@@ -105,7 +105,20 @@ def main():
             request = urllib.request.Request(server.local_origin + "/api/contract",
                 headers={"Cookie": server.cookie + "=" + server.token})
             with urllib.request.urlopen(request, timeout=5) as response:
-                assert json.load(response)["state_schema"] == schema
+                contract = json.load(response)
+                assert contract["state_schema"] == schema
+                assert {"guardrail-lifecycle", "memory-utility"} <= set(contract["descriptor"]["capabilities"])
+            request = urllib.request.Request(server.local_origin + "/api/contract?format=openapi",
+                headers={"Cookie": server.cookie + "=" + server.token})
+            with urllib.request.urlopen(request, timeout=5) as response:
+                paths = json.load(response)["paths"]
+            for action, fields in {"compile": {"name", "kind"}, "replay": {"mistakes", "correct", "exceptions"},
+                                   "promote": {"tier"}, "retire": {"reason"}}.items():
+                post = paths["/api/observatory/guardrails/" + action]["post"]
+                body = post["requestBody"]["content"]["application/json"]["schema"]
+                assert set(body["required"]) == fields | {"project", "id", "source"}
+                assert body["additionalProperties"] is False and body["properties"]["source"]["const"] == "human:console"
+                assert len(post["parameters"]) == 2
         finally:
             server.shutdown()
             server.server_close()

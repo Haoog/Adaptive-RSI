@@ -174,10 +174,11 @@ class PersistedTest(Project):
             knowledge.record_memory_exposure(self.store, self.project, "run", "task", "guard", item_kind="safety",
                                              exposed=False, selected=False, assignment_prob=.8)
         ranked = knowledge.rank_memories_by_utility([
-            {"id": "a", "utility": .8, "n": 5, "relevance": .3, "token_cost": 50},
-            {"id": "b", "utility": -1, "n": 0, "relevance": .4}, {"id": "c", "kind": "guardrail"}])
+            {"id": "a", "utility": .8, "n": 20, "kept_n": 10, "dropped_n": 10, "eligible": True,
+             "relevance": .3, "token_cost": 50},
+            {"id": "b", "utility": -1, "n": 20, "kept_n": 10, "dropped_n": 10, "eligible": True, "relevance": .4}, {"id": "c", "kind": "guardrail"}])
         self.assertEqual([r["id"] for r in ranked], ["c", "a", "b"])
-        self.assertAlmostEqual(ranked[1]["score"], .45)
+        self.assertAlmostEqual(ranked[1]["score"], .57)
 
     def test_weighted_memory_effect_excludes_unfinished_and_deterministic_rows(self):
         for i, (kept, p, y) in enumerate([(True, .25, 1), (True, .5, 0), (False, .5, 1),
@@ -187,7 +188,8 @@ class PersistedTest(Project):
             if y is not None:
                 self.assertEqual(knowledge.record_memory_outcome(self.store, str(i), y), 1)
                 self.assertEqual(knowledge.record_memory_outcome(self.store, str(i), 1-y), 0)
-        effect = knowledge.estimate_memory_utility(self.store, self.project, "fact")
+        self.assertFalse(knowledge.estimate_memory_utility(self.store, self.project, "fact")["eligible"])
+        effect = knowledge.estimate_memory_utility(self.store, self.project, "fact", diagnostic=True)
         self.assertAlmostEqual(effect["utility"], 1/3)
         self.assertAlmostEqual(effect["n"], 144/40)
         self.assertEqual(effect["sample_count"], 4)

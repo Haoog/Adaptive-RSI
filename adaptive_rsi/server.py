@@ -28,7 +28,7 @@ from .credentials import CredentialError
 from .model_center import CenterError
 from .telemetry import quality_summary
 from .config import BUILTIN_PROVIDERS
-from .contracts import API_VERSION, descriptor
+from .contracts import API_VERSION, GUARDRAIL_REQUESTS, descriptor
 from .evolution import Evolution
 from .maintenance import MAINTENANCE_INTERVAL
 from .operations import OperationNotFound
@@ -104,7 +104,10 @@ GET /api/observatory/repo-map
 GET /api/observatory/learning
 POST /api/observatory/learning/decide
 POST /api/observatory/knowledge/revoke
+POST /api/observatory/guardrails/compile
+POST /api/observatory/guardrails/replay
 POST /api/observatory/guardrails/promote
+POST /api/observatory/guardrails/retire
 GET /api/operation
 GET /api/operations
 POST /api/operations
@@ -208,7 +211,7 @@ def openapi_paths():
             operation["requestBody"] = {
                 "required": True,
                 "description": "JSON object with Content-Type application/json and a non-empty body",
-                **_openapi_json({"type": "object"})}
+                **_openapi_json(GUARDRAIL_REQUESTS.get(path.removeprefix("/api/observatory/"), {"type": "object"}))}
         paths.setdefault(path, {})[method.lower()] = operation
     return paths
 
@@ -1598,7 +1601,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise RequestError("Expected application/json")
             parsed = urlparse(self.path)
             observatory_write = parsed.path in ("/api/observatory/learning/decide", "/api/observatory/knowledge/revoke",
-                                                "/api/observatory/guardrails/promote")
+                                                "/api/observatory/guardrails/compile", "/api/observatory/guardrails/replay",
+                                                "/api/observatory/guardrails/promote", "/api/observatory/guardrails/retire")
             if observatory_write:
                 from .observatory import unique_fields, write
                 if parsed.query:
@@ -1627,8 +1631,14 @@ class Handler(BaseHTTPRequestHandler):
                         raise RequestError(key + " must contain 1..100 characters")
             response_code, response_headers, response_lock = 200, None, None
             if observatory_write:
-                with runtime.operations.guard("observatory"):
-                    result = write(runtime, path.split("/", 3)[-1], body)
+                action = path.split("/", 3)[-1]
+                if action in GUARDRAIL_REQUESTS:
+                    with runtime.dispatch_lock:
+                        runtime.updates.require_ready()
+                        result = write(runtime, action, body)
+                else:
+                    with runtime.operations.guard("observatory"):
+                        result = write(runtime, action, body)
                 self.respond(result)
                 return
             if path == "/api/maintenance-review":

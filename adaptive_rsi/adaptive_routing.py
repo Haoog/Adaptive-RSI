@@ -351,6 +351,10 @@ def observe_terminal(store, project, run, outcome, *, source="automatic", db=Non
         with store.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             return observe_terminal(store, project, run, outcome, source=source, db=connection)
+    # These terminal observations also belong to runs with no adaptive model route.
+    if outcome == "reverted" or source == "human_action" and outcome in ("adopted", "rejected", "rework"):
+        from .knowledge import record_memory_feedback
+        record_memory_feedback(db, project, run, outcome)
     rows = db.execute("SELECT d.id,d.excluded_json FROM routing_decisions d JOIN runs r "
                       "ON r.id=d.run_id AND r.project=d.project WHERE d.project=? AND d.run_id=? "
                       "AND d.selected_model IS NOT NULL AND r.ended IS NOT NULL", (project, run)).fetchall()

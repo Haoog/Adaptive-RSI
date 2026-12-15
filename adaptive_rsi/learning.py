@@ -310,12 +310,31 @@ def replay_guardrail(kind, mistakes, correct, exceptions):
     started = time.perf_counter()
     if kind not in GUARDRAILS or not all(isinstance(group, list) and group for group in (mistakes, correct, exceptions)):
         raise ValueError("Replay requires mistakes, correct implementations and legitimate exceptions")
-    catches, alarms, exempt = [sum(violation(kind, case) for case in group)
-                               for group in (mistakes, correct, exceptions)]
+    try:
+        json.dumps([mistakes, correct, exceptions], allow_nan=False)
+        catches, alarms, exempt = [sum(violation(kind, case) for case in group)
+                                   for group in (mistakes, correct, exceptions)]
+    except (KeyError, TypeError, RecursionError, ValueError) as exc:
+        raise ValueError("Invalid historical replay") from exc
     return {"kind": kind, "mistakes": len(mistakes), "correct": len(correct), "exceptions": len(exceptions),
             "detected": catches, "false_positives": alarms + exempt, "exception_failures": exempt,
             "detection_rate": catches / len(mistakes), "false_positive_rate": (alarms + exempt) / (len(correct) + len(exceptions)),
             "elapsed_seconds": time.perf_counter() - started, "digest": fingerprint([kind, mistakes, correct, exceptions])}
+
+
+def _verify_commits(repository, history):
+    if not history:
+        return
+    if not all(full_sha(sha) for sha in history):
+        raise ValueError("Historical mistakes require a full commit SHA")
+    try:
+        # Resolve the whole batch locally, without one subprocess per HTTP sample.
+        commits = git(repository, "--no-replace-objects", "rev-list", "--no-walk", *sorted(history), "--",
+                      local_only=True, timeout=10)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("Cannot verify the reviewed commit") from exc
+    if set(commits.splitlines()) != history:
+        raise ValueError("Cannot verify the reviewed commit")
 
 
 class Guardrails:
@@ -324,28 +343,51 @@ class Guardrails:
         self.store = store
         self.verify_human = verify_human
 
-    def compile(self, project, knowledge_id, name, kind, *, proposed_by):
-        if kind not in GUARDRAILS or not name.strip() or not proposed_by.strip():
+    @staticmethod
+    def _lessons(db, project, knowledge_id, bound=None):
+        source = db.execute("SELECT * FROM project_knowledge WHERE project=? AND id=? AND status='confirmed'",
+                            (project, knowledge_id)).fetchone()
+        if not source:
+            raise ValueError("Confirmed knowledge required")
+        peers = db.execute("SELECT id,provenance_json FROM project_knowledge k WHERE project=? AND branch=? "
+                           "AND kind=? AND scope_json=? AND title=? AND content=? AND validity_json=? AND "
+                           "(status='confirmed' OR (status='superseded' AND EXISTS (SELECT 1 FROM knowledge_events e "
+                           "WHERE e.project=k.project AND e.knowledge_id=k.id AND e.kind='superseded' "
+                           "AND json_extract(e.evidence_json,'$.duplicate_of')=?))) ORDER BY id",
+                           (project, source["branch"], source["kind"], source["scope_json"], source["title"],
+                            source["content"], source["validity_json"], knowledge_id)).fetchall()
+        lessons = {}
+        for row in peers:
+            if bound is not None and row["id"] not in bound:
+                continue
+            origin = decode_object(row["provenance_json"])
+            sha, run = origin.get("commit_sha"), origin.get("run_id")
+            if sha:
+                if not full_sha(sha):
+                    raise ValueError("Invalid lesson commit")
+                lessons[row["id"]] = ("commit", sha)
+            elif run and db.execute("SELECT 1 FROM runs WHERE project=? AND id=?", (project, run)).fetchone():
+                lessons[row["id"]] = ("run", run)
+        if len(set(lessons.values())) < 2:
+            raise ValueError("Repeated independent lessons required")
+        return source["branch"], lessons
+
+    def compile(self, project, knowledge_id, name, kind, *, proposed_by, tier="observe"):
+        if (kind not in GUARDRAILS or tier not in ("observe", "advise", "enforce")
+                or not isinstance(name, str) or not name.strip() or len(name) > 200 or "\0" in name
+                or not isinstance(proposed_by, str) or not proposed_by.strip()):
             raise ValueError("Choose a named host check and proposer")
         with self.store.connect() as db:
+            branch, lessons = self._lessons(db, project, knowledge_id)
+            path = db.execute("SELECT path FROM projects WHERE id=?", (project,)).fetchone()[0]
+        _verify_commits(path, {value for origin, value in lessons.values() if origin == "commit"})
+        with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            source = db.execute("SELECT * FROM project_knowledge WHERE project=? AND id=? AND status='confirmed'",
-                                (project, knowledge_id)).fetchone()
-            if not source:
-                raise ValueError("Confirmed knowledge required")
-            peers = db.execute("SELECT id,provenance_json FROM project_knowledge k WHERE project=? AND branch=? "
-                               "AND kind=? AND scope_json=? AND title=? AND content=? AND validity_json=? AND "
-                               "(status='confirmed' OR (status='superseded' AND EXISTS (SELECT 1 FROM knowledge_events e "
-                               "WHERE e.project=k.project AND e.knowledge_id=k.id AND e.kind='superseded' "
-                               "AND json_extract(e.evidence_json,'$.duplicate_of')=?)))",
-                               (project, source["branch"], source["kind"], source["scope_json"], source["title"],
-                                source["content"], source["validity_json"], knowledge_id)).fetchall()
-            origins = [json.loads(row["provenance_json"]) for row in peers]
-            if len({o.get("commit_sha") or o.get("run_id") for o in origins} - {None}) < 2:
-                raise ValueError("Repeated independent lessons required")
+            if (branch, lessons) != self._lessons(db, project, knowledge_id):
+                raise ValueError("Guardrail changed during review")
             identifier, now = uid(), time.time()
-            spec = {"kind": kind, "version": 1, "branch": source["branch"]}
-            evidence = {"lessons": [row["id"] for row in peers], "proposed_by": proposed_by}
+            spec = {"kind": kind, "version": 1, "branch": branch}
+            evidence = {"lessons": list(lessons), "proposed_by": proposed_by.strip(), "requested_tier": tier}
             db.execute("INSERT INTO guardrail_assets(id,project,knowledge_id,name,kind,tier,spec_json,evidence_json,"
                        "status,created,updated) VALUES (?,?,?,?,?,'observe',?,?,'active',?,?)",
                        (identifier, project, knowledge_id, name, kind, encode(spec), encode(evidence), now, now))
@@ -365,14 +407,12 @@ class Guardrails:
         if row["tier"] == "enforce":
             raise ValueError("Replay changes require a new review")
         report = replay_guardrail(row["kind"], mistakes, correct, exceptions)
-        history = {case.get("commit_sha") for case in mistakes}
-        for sha in history:
-            if not full_sha(sha):
-                raise ValueError("Historical mistakes require a full commit SHA")
-            git(row["path"], "--no-replace-objects", "cat-file", "-e", sha + "^{commit}", local_only=True)
         cases = [mistakes, correct, exceptions]
-        if len(encode(cases)) > 512000:
+        if len(encode(cases).encode()) > 512000:
             raise ValueError("Replay evidence exceeds the asset budget")
+        history = {case.get("commit_sha") for case in mistakes}
+        _verify_commits(row["path"], history | {c["commit_sha"] for group in (correct, exceptions)
+                                                for c in group if "commit_sha" in c})
         report.update(history=sorted(history), spec=fingerprint(row["spec_json"]), cases=cases)
         evidence = {**json.loads(row["evidence_json"]), "replay": report}
         with self.store.connect() as db:
@@ -380,9 +420,28 @@ class Guardrails:
                               "AND updated=? AND tier=?", (encode(evidence), time.time(), identifier,
                                                           row["updated"], row["tier"])).rowcount:
                 raise ValueError("Guardrail changed during replay")
+            self.store.event("guardrail_replayed", "Guardrail replay completed", project,
+                             data={"asset": identifier, **{k: v for k, v in report.items() if k != "cases"}}, db=db)
         return report
 
-    def promote(self, project, identifier, tier, *, receipt=None, source=None):
+    def retire(self, project, identifier, reason, *, reviewer):
+        if (not isinstance(reason, str) or not reason.strip() or len(reason) > 2000 or "\0" in reason
+                or not isinstance(reviewer, str) or not reviewer.strip()):
+            raise ValueError("A revocation reason is required")
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT knowledge_id,tier,evidence_json FROM guardrail_assets "
+                             "WHERE project=? AND id=? AND status='active'", (project, identifier)).fetchone()
+            if not row:
+                raise ValueError("No active guardrail")
+            retirement = {"asset": identifier, "knowledge_id": row["knowledge_id"], "tier": row["tier"],
+                          "reason": reason, "reviewer": reviewer, "at": time.time()}
+            evidence = {**json.loads(row["evidence_json"]), "retirement": retirement}
+            db.execute("UPDATE guardrail_assets SET status='retired',evidence_json=?,updated=? "
+                       "WHERE project=? AND id=?", (encode(evidence), retirement["at"], project, identifier))
+            self.store.event("guardrail_retired", "Guardrail retired", project, data=retirement, db=db)
+
+    def promote(self, project, identifier, tier, *, receipt=None, source=None, replay_digest=None):
         row = self._asset(project, identifier)
         if (row["tier"], tier) not in (("observe", "advise"), ("advise", "enforce")):
             raise ValueError("Guardrail promotion must advance one tier")
@@ -404,14 +463,20 @@ class Guardrails:
                     or checked["detected"] != checked["mistakes"] or checked["false_positives"]
                     or any(report.get(key) != value for key, value in checked.items() if key != "elapsed_seconds")):
                 raise ValueError("Clean, complete historical replay required")
+            if replay_digest is not None and replay_digest != checked["digest"]:
+                raise ValueError("A matching replay digest is required for enforcement")
+            _verify_commits(row["path"], history)
             identity = self.verify_human(project, identifier, report["digest"], receipt) if (
                 self.verify_human and receipt is not None) else None
             if isinstance(identity, dict) and identity.get("type") == "human":
                 reviewer = identity.get("id")
-            if not isinstance(reviewer, str) or not reviewer.strip() or reviewer == evidence["proposed_by"]:
+            if (not isinstance(reviewer, str) or not reviewer.strip()
+                    or reviewer.strip() == evidence["proposed_by"].strip()):
                 raise ValueError("Independent human confirmation required")
+            reviewer = reviewer.strip()
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            self._lessons(db, project, row["knowledge_id"], evidence["lessons"])
             if not db.execute("UPDATE guardrail_assets SET tier=?,confirmed_by=?,updated=? WHERE project=? AND id=? "
                               "AND tier=? AND status='active' AND updated=?",
                               (tier, reviewer, time.time(), project, identifier, row["tier"], row["updated"])).rowcount:
@@ -424,6 +489,9 @@ class Guardrails:
         from .graph_engine import _takeover
         from .pipeline import experiment_skill_context
 
+        # Reused evaluations may carry the previous round's observations.
+        if "guardrails" in evaluation:
+            evaluation = {key: value for key, value in evaluation.items() if key != "guardrails"}
         assets = self.store.query("SELECT g.id,g.kind FROM guardrail_assets g JOIN project_knowledge k "
                                   "ON k.id=g.knowledge_id AND k.project=g.project WHERE g.project=? "
                                   "AND g.status='active' AND k.status='confirmed' AND k.branch=? ORDER BY g.id",

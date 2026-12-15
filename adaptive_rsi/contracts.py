@@ -3,6 +3,8 @@
 API_VERSION = 2
 
 CAPABILITIES = {
+    "guardrail-lifecycle": "compile, replay, promote and retire project guardrails",
+    "memory-utility": "randomized memory evidence and staged outcomes",
     "desktop-queue": "paged desktop task queue and readiness",
     "single-goal": "explicit single-task execution on paused projects",
     "candidate-review-version": "version-bound patch review and approval",
@@ -21,6 +23,27 @@ CAPABILITIES = {
     "documented-state": "JSON schema for the state response",
     "diagnostics-preview": "minimal allowlisted diagnostic preview with explicit-consent export",
     "shutdown-progress": "readable graceful shutdown phase and remaining work",
+}
+
+def _guardrail_body(required, **fields):
+    return {"type": "object", "additionalProperties": False, "required": ["project", "id", "source", *required],
+            "properties": {"project": {"type": "string"}, "id": {"type": "string"},
+                           "source": {"const": "human:console"}, **fields}}
+
+
+_CASES = {"type": "array", "minItems": 1, "items": {"type": "object"}}
+GUARDRAIL_REQUESTS = {
+    "guardrails/compile": _guardrail_body(
+        ["name", "kind"], name={"type": "string", "maxLength": 200},
+        kind={"enum": ["conclusive_arms", "activation_parity", "human_takeover"]},
+        tier={"enum": ["observe", "advise", "enforce"], "description": "Requested only. Starts in observe."}),
+    "guardrails/replay": _guardrail_body(["mistakes", "correct", "exceptions"],
+                                         mistakes=_CASES, correct=_CASES, exceptions=_CASES),
+    "guardrails/promote": _guardrail_body(
+        ["tier"], tier={"enum": ["advise", "enforce"]},
+        replay_digest={"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Required for enforce"},
+        approval_receipt={"type": "string", "maxLength": 4096, "description": "For the host identity verifier"}),
+    "guardrails/retire": _guardrail_body(["reason"], reason={"type": "string", "minLength": 1, "maxLength": 2000}),
 }
 
 ERRORS = {

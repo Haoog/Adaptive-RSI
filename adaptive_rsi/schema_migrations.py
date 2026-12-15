@@ -18,7 +18,8 @@ SCRIPTS = ((3, "003_seal_bootstrap.sql"), (4, "004_revision_snapshots.sql"),
            (15, "015_knowledge_and_learning.sql"), (16, "016_shadow_observatory.sql"),
            (17, "017_execution_graph.sql"), (18, "018_adaptive_evolution_phase_d.sql"),
            (19, "019_core_algorithms_v2.sql"), (20, "020_call_settlement.sql"),
-           (21, "021_policy_lifecycle.sql"), (22, "022_difficulty_observation.sql"))
+           (21, "021_policy_lifecycle.sql"), (22, "022_difficulty_observation.sql"),
+           (23, "023_memory_settlement.sql"))
 
 # _bootstrap() 的建表 DDL：executescript 会隐式提交，与后续补列/数据迁移事务分离，
 # 进程可能在两者之间中断。提取为常量供 Store 复用，也让回归测试能直接构造
@@ -215,6 +216,10 @@ MIGRATION_TRACES = {
          lambda db, tables, indexes: {"difficulty_run", "difficulty_recent", "difficulty_model"} <= indexes and
          {"decision_id", "predicted_probability", "quality_lower_bound", "cold_start", "verification_passed",
           "terminal_outcome", "outcome_source", "settled"} <= set(_columns(db, "routing_difficulty_observations"))),
+    23: ("memory policy assignment and staged outcomes",
+         lambda db, tables, indexes: "memory_randomized" in indexes and
+         {"policy_id", "pipeline_passed", "adopted_at", "rejected_at", "rework_at", "regressed_at", "reverted_at"}
+         <= set(_columns(db, "memory_exposures"))),
 }
 
 # Keep the existing ledger inspection API on the same registry.
@@ -392,7 +397,7 @@ def apply(db):
         # An earlier missing schema effect can stop heal() before it reaches an
         # already-applied later migration. Recheck non-idempotent migrations
         # after applying earlier versions, under the same lock as the ledger write.
-        recovery_schema_exists = version in (11, 21, 22) and _effect_visible(db, version, _tables(db), _indexes(db))
+        recovery_schema_exists = version in (11, 21, 22, 23) and _effect_visible(db, version, _tables(db), _indexes(db))
         if not recovery_schema_exists:
             if version == 6:
                 # 清理与迁移共用同一事务，失败时隔离记录一并回滚。
@@ -407,6 +412,8 @@ def apply(db):
                     statement = ""
             if statement.strip():
                 raise RuntimeError("Incomplete database migration statement")
+        if version == 23 and not _effect_visible(db, version, _tables(db), _indexes(db)):
+            raise RuntimeError("Incomplete memory settlement migration")
         if version == 22 and not _effect_visible(db, version, _tables(db), _indexes(db)):
             raise RuntimeError("Incomplete difficulty observation migration")
         if version == 21 and not recovery_schema_exists:

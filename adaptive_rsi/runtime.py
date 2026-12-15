@@ -202,7 +202,7 @@ def attempt_diagnosis(result):
 
 class Runtime(Maintenance):
     @classmethod
-    def open(cls, root, agent=None):
+    def open(cls, root, agent=None, *, verify_guardrail_human=None):
         """Claim service ownership before any schema or operation initialization."""
         from .store import Store
         root = Path(root).expanduser().resolve()
@@ -212,7 +212,7 @@ class Runtime(Maintenance):
         try:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             store = Store(root)
-            runtime = cls(store, agent=agent)
+            runtime = cls(store, agent=agent, verify_guardrail_human=verify_guardrail_human)
             runtime.lockfile = lock
             return runtime
         except BaseException as error:
@@ -223,9 +223,11 @@ class Runtime(Maintenance):
                 raise RuntimeError("Another runtime already owns this state directory") from None
             raise
 
-    def __init__(self, store, agent=None):
+    def __init__(self, store, agent=None, *, verify_guardrail_human=None):
+        from .learning import Guardrails
         self.store = store
         self.knowledge = Knowledge(store)
+        self.guardrails = Guardrails(store, verify_guardrail_human)
         self.agent = agent or CodexAgent(store)
         self.evaluator = Evaluator(store)
         self._shutdown = {"phase": "running", "started": None, "ended": None,

@@ -178,7 +178,12 @@ python3 scripts/rsi doctor
 | --- | --- |
 | `learning/decide` | `decision` 取 `confirm` 或 `dismiss`。确认时可用 `edits` 修改 `rule`、`reason`、`validation_gap`，可传 `supersedes` 指定被替代的知识 |
 | `knowledge/revoke` | `reason` 为撤销原因 |
-| `guardrails/promote` | `tier` 逐级升到 `advise`、`enforce`。后者需独立审核并提交学习视图中已通过正反例和合法例外回放的 `replay_digest`，其值取自 `replay.digest` |
+| `guardrails/compile` | 用已确认知识的 `id`、名称 `name` 和宿主检查 `kind`（`conclusive_arms`、`activation_parity` 或 `human_takeover`）编译。可传目标 `tier`，返回新资产 `id`、`requested_tier` 与实际初始等级 `observe` |
+| `guardrails/replay` | 用资产 `id` 提交非空数组 `mistakes`、`correct`、`exceptions`。每个错例须有本地可验证的完整 `commit_sha`。返回 `replay.digest`、检出数和误报数，原样本与检查规格摘要保存在本地 |
+| `guardrails/promote` | 用资产 `id` 逐级指定 `tier` 为 `advise`、`enforce`。强制执行须提交当前 `replay_digest`，全检出、零误报且独立人工审核通过。控制台提出的资产还须传独立审核的 `approval_receipt` |
+| `guardrails/retire` | 用资产 `id` 和非空 `reason` 退休护栏。保留来源知识、回放与审计历史，下一轮生产验证立即停用 |
+
+`summary.memory_utility` 分开列出流水线结果、人工反馈、延迟回归，以及随机对照的两组样本量与有效样本量。样本不足时 `utility` 为 `null`。有关排序条件和独立审批凭据，见[可靠性说明](RELIABILITY.md)。
 
 宿主可通过 `Evolution.shadow_compare` 显式运行文本对照。输入在执行前冻结，结果单独保存。独立任务族经人工裁决后才计入序贯统计。硬约束回归直接否决，普通损失进入净收益。影子结果不触发生产晋升。
 

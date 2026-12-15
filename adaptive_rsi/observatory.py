@@ -5,10 +5,12 @@ import re
 import time
 
 from .config import compatibility
+from .contracts import GUARDRAIL_REQUESTS
 from .discovery import evidence_anchors
 from .evolution import ELIGIBLE_CASE, case_spec, overlay_available
 from .gitops import git
-from .knowledge import PRODUCTION_STOP, _path
+from .knowledge import (MEMORY_MIN_EFFECTIVE, MEMORY_MIN_PER_ARM, MEMORY_SHRINKAGE, PRODUCTION_STOP,
+                        _path, memory_utilities)
 from .learning import Guardrails, decide_candidate
 from .maintenance_evidence import full_sha
 from .pareto_archive import ledgers
@@ -173,6 +175,20 @@ def _sleep_brief(store, project):
     return row
 
 
+def _memory_summary(store, project):
+    effects = memory_utilities(store, project)
+    stages = store.one("SELECT count(*) AS assignments,count(CASE WHEN pipeline_passed=1 THEN 1 END) AS passed,"
+                       "count(CASE WHEN pipeline_passed=0 THEN 1 END) AS failed,count(adopted_at) AS adopted,"
+                       "count(rejected_at) AS rejected,count(rework_at) AS rework,count(regressed_at) AS regressed,"
+                       "count(reverted_at) AS reverted FROM memory_exposures WHERE project=?", (project,))
+    eligible = sum(row["eligible"] for row in effects.values())
+    return {"status": "eligible" if eligible else "insufficient_samples", "eligible_items": eligible,
+            "min_effective": MEMORY_MIN_EFFECTIVE, "min_per_arm": MEMORY_MIN_PER_ARM,
+            "shrinkage": MEMORY_SHRINKAGE, "exposure_stages": stages,
+            "randomized_items": len(effects), "truncated": len(effects) > 50,
+            "items": sorted(effects.values(), key=lambda row: (not row["eligible"], row["item_id"]))[:50]}
+
+
 def summary(runtime, project):
     now = time.time()
     store, identifier = runtime.store, project["id"]
@@ -191,6 +207,7 @@ def summary(runtime, project):
             "learning": _weekly(store, identifier, now - WEEK, now),
             "maintenance": windows[-1]["maintenance"],
             "trend": [{k: w[k] for k in ("start", "end", "maintenance")} for w in windows],
+            "memory_utility": _memory_summary(store, identifier),
             "routing_decisions": _routing_decisions(store, identifier),
             "difficulty_observations": _difficulty_observations(store, identifier),
             "selection_regret": store_selection_regret(store, identifier),
@@ -218,9 +235,12 @@ def learning(store, project):
     for row in facts:
         row["scope"] = decode_object(row.pop("scope_json"))
     for row in guards:
-        replay = decode_object(row.pop("evidence_json")).get("replay")
-        row["replay"] = {k: replay.get(k) for k in ("digest", "mistakes", "detected", "correct", "exceptions",
-                          "false_positives")} if isinstance(replay, dict) else None
+        evidence = decode_object(row.pop("evidence_json"))
+        row["requested_tier"] = evidence.get("requested_tier")
+        row["proposed_by"] = evidence.get("proposed_by")
+        row["retirement"] = evidence.get("retirement")
+        replay = evidence.get("replay")
+        row["replay"] = _replay_summary(replay) if isinstance(replay, dict) else None
     return {"learning_candidates": drafts, "project_knowledge": facts,
             "guardrail_assets": guards, "shadow": _recent_shadow(store, project)}
 
@@ -411,10 +431,17 @@ def unique_fields(pairs):
     return result
 
 
+def _replay_summary(report):
+    return {k: report.get(k) for k in ("digest", "mistakes", "detected", "correct", "exceptions",
+                                       "false_positives", "exception_failures", "detection_rate",
+                                       "false_positive_rate", "spec", "history")}
+
+
 def write(runtime, action, body):
     """Only called by the authenticated console after Origin and CSRF checks."""
     fields = {"learning/decide": {"decision", "edits", "supersedes"},
-              "knowledge/revoke": {"reason"}, "guardrails/promote": {"tier", "replay_digest"}}
+              "knowledge/revoke": {"reason"},
+              **{key: set(schema["properties"]) for key, schema in GUARDRAIL_REQUESTS.items()}}
     if (action not in fields or set(body) - {"project", "id", "source"} - fields[action]
             or body.get("source") != CONSOLE):
         raise ValueError("Invalid fields or console source")
@@ -440,13 +467,34 @@ def write(runtime, action, body):
         runtime.knowledge.revoke(project, identifier, reason, reviewer=CONSOLE)
         return {"id": identifier, "status": "revoked"}
 
+    if action == "guardrails/compile":
+        tier = body.get("tier", "observe")
+        asset = runtime.guardrails.compile(project, identifier, body["name"], body["kind"],
+                                           proposed_by=CONSOLE, tier=tier)
+        return {"id": asset, "knowledge_id": identifier, "tier": "observe", "requested_tier": tier}
+    if action == "guardrails/replay":
+        report = runtime.guardrails.replay(project, identifier, body["mistakes"], body["correct"], body["exceptions"])
+        return {"id": identifier, "replay": _replay_summary(report)}
+    if action == "guardrails/retire":
+        runtime.guardrails.retire(project, identifier, body["reason"], reviewer=CONSOLE)
+        return {"id": identifier, "status": "retired"}
+
     def verify(owner, asset, digest, receipt):
         if (owner, asset, digest) == (project, identifier, receipt):
             return {"type": "human", "id": CONSOLE}
 
     tier, digest = body["tier"], body.get("replay_digest")
-    if (tier not in ("advise", "enforce") or tier == "advise" and "replay_digest" in body
+    if (tier not in ("advise", "enforce") or tier == "advise" and ("replay_digest" in body or "approval_receipt" in body)
             or tier == "enforce" and (not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest))):
         raise ValueError("A matching replay digest is required for enforcement")
-    Guardrails(runtime.store, verify).promote(project, identifier, tier, receipt=digest, source=CONSOLE)
+    if "approval_receipt" in body:
+        receipt = body["approval_receipt"]
+        if not isinstance(receipt, str) or not receipt.strip() or len(receipt) > 4096:
+            raise ValueError("Independent human confirmation required")
+        engine = runtime.guardrails
+    else:
+        # A console digest attests only the console identity. A console-proposed
+        # asset needs a separate, host-verified human receipt.
+        engine, receipt = Guardrails(runtime.store, verify), digest
+    engine.promote(project, identifier, tier, receipt=receipt, source=CONSOLE, replay_digest=digest)
     return {"id": identifier, "tier": tier}

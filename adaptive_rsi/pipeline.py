@@ -739,8 +739,6 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                 or trial.seal != trial.binding(frozen, run, directory, source, policy, config, strategies,
                                                trial.ceiling, trial.before, trial.history_json)):
             raise ValueError("Paired experiments require a separately frozen search assignment")
-    if policy.memory_drop_prob and "memory_drop_prob" not in options:
-        options = {**options, "memory_drop_prob": policy.memory_drop_prob}
     dual = bool(policy.hypothesis_limit == 2 or options.get("h2")) and task["source"] != "rollback"
     cross = bool(policy.review_mode == "cross_model_counterexample" or options.get("counterexample"))
     from .hypothesis_search import SearchBudget
@@ -920,13 +918,16 @@ def _execute_candidate(runtime, run, project, task, source, base, directory, wor
     search_text = "\n".join((task["title"], task["body"]))
 
     from .maintenance_evidence import applicable_rules
-    from .knowledge import Knowledge
+    from .knowledge import Knowledge, memory_policy_id, record_memory_exposure, select_memories_with_attribution
     knowledge = getattr(runtime, "knowledge", None) or Knowledge(runtime.store)
     branch = knowledge.branch(project["id"], source, base, run.get("_knowledge_branch"))
     if branch and not experiment:
         knowledge.refresh(project["id"], branch, workspace, source, base)
 
     assignments, stage_items, recorded = {}, {}, set()
+    policy_id = None
+    if branch and not experiment and task["source"] in ("goal", "issue", "inspection", "rollback"):
+        policy_id = memory_policy_id(runtime.store, project["id"], run["id"], policy, config)
 
     def knowledge_context(paths, stage, target=None):
         if not branch:
@@ -934,16 +935,14 @@ def _execute_candidate(runtime, run, project, task, source, base, directory, wor
         items = knowledge.retrieve(project["id"], branch, target or workspace, paths, search_text,
                                    repository=source, base=base, persist=not (stage == "review" or experiment),
                                    **({"frozen_rows": frozen_knowledge["facts"]} if experiment else {}))
-        if experiment or "memory_drop_prob" not in options:
+        if experiment:
             return {"project_knowledge": items} if items else {}
-        from .knowledge import select_memories_with_attribution
         # Assign once per run. Cache hits are never counted as actual interventions.
         for item in items:
             if item["id"] not in assignments:
-                protected = item["kind"] == "maintenance_rule" or item.get("risk_level") in ("high", "critical")
                 _, rows = select_memories_with_attribution(
-                    [{**item, "mandatory": protected, "token_cost": (len(encode(item).encode()) + 3) // 4}],
-                    drop_prob=options["memory_drop_prob"])
+                    [{**item, "token_cost": (len(encode(item).encode()) + 3) // 4}],
+                    drop_prob=policy.memory_drop_prob if policy_id else 0.)
                 assignments[item["id"]] = rows[0]
         kept = [i for i in items if assignments[i["id"]]["selected"]]
         stage_items[stage] = [i["id"] for i in items]
@@ -952,7 +951,6 @@ def _execute_candidate(runtime, run, project, task, source, base, directory, wor
     def invoke_with_knowledge(stage, data, prompt, *, target=None, **kwargs):
         for key in stage_items.get("review" if stage == "risk_review" else stage, ()):
             if key not in recorded:
-                from .knowledge import record_memory_exposure
                 record_memory_exposure(runtime.store, project["id"], run["id"], task["id"], **assignments[key])
                 recorded.add(key)
         if budget and budget.expires is not None:
@@ -1494,8 +1492,7 @@ def _execute_candidate(runtime, run, project, task, source, base, directory, wor
                 else:
                     evaluation = {**evaluation, "execution_environment": identity}
             if branch and evaluation["decision"] == "pass":
-                from .learning import Guardrails
-                evaluation = Guardrails(runtime.store).verify_candidate(
+                evaluation = runtime.guardrails.verify_candidate(
                     project["id"], branch, run["id"], task["id"], base, fingerprint(patch), evaluation, strategies, skills)
             checkpoint_stage("evaluation", evaluation, candidate_key)
         if acceptance and not acceptance_future:
