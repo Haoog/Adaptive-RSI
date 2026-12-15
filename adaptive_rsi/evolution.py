@@ -2026,7 +2026,11 @@ class Evolution:
                 self.runtime.propagate_deadline(run, trial_run)
         calls = self.store.query("SELECT " + HISTORY_CALL_COLUMNS + " FROM calls c WHERE c.run=? AND c.rowid>? "
                                  "ORDER BY c.rowid", (run["id"], before))
-        decision = judge["decision"] if judge else outcome.get("decision")
+        pipeline_decision = outcome.get("decision")
+        # 共享隐藏裁判只能收紧、绝不能豁免生产门禁（如评审、护栏或独立验收失败）。
+        decision = judge["decision"] if pipeline_decision == "pass" and judge else pipeline_decision
+        reason = (judge.get("reason") if pipeline_decision == "pass" and judge and judge.get("decision") != "pass"
+                  else outcome.get("reason")) or (judge or {}).get("reason") or "No change"
         interruptions = self.store.one("SELECT count(*) AS n FROM graph_interrupts WHERE run=? AND branch=?",
                                        (run["id"], "experiment/" + fingerprint(str(trial_dir))))["n"]
         # 只保留布尔 pass 会把「用例确实失败」和「这一臂没跑成」压成同一结论；
@@ -2034,7 +2038,7 @@ class Evolution:
         return {"pass": decision == "pass" if decision in CONCLUSIVE_DECISIONS else None,
                 "decision": decision if isinstance(decision, str) and decision else "error",
                 "no_change": bool(outcome.get("no_change")), "review": outcome.get("review", {}),
-                "reason": (judge or outcome).get("reason", "No change"),
+                "reason": reason,
                 "seconds": time.monotonic() - started, "tokens": sum(c["tokens"] or 0 for c in calls),
                 "usage_known": bool(calls) and all(c["usage_known"] == 1 for c in calls),
                 "calls": [{"id": c["call"], "tokens": c["tokens"] if c["usage_known"] else None,

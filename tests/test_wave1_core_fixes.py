@@ -385,3 +385,27 @@ class PipelineTest(Project):
         evidence = json.loads(self.store.one("SELECT evidence FROM candidates WHERE id=?", (result["candidate"],))["evidence"])
         self.assertEqual(evidence["paired_bootstrap"]["estimate"], 1)
         self.assertEqual(len(evidence["preregistered_plan"]["data"]["frozen_cases"]), 6)
+
+    def test_shared_judge_cannot_waive_failed_production_pipeline_gate(self):
+        engine = Evolution(self.runtime)
+        spec = {"task": "Fix addition", "base": self.sha, "source": "real", "checks": CHECKS,
+                "repository": str(self.repo), "overlay": None}
+        case = {"id": "case-review-fail", "family": "review-fail", "split": "holdout"}
+        task, run = self.claim()
+        config = self.runtime.config(self.project)
+        run["config"] = encode(config)
+        def execute(trial, project, task, source, base, directory, workspace, guide, **kwargs):
+            (directory / "candidate").mkdir()
+            snapshot(self.repo, directory / "baseline", self.sha)
+            return {"decision": "fail", "reason": "Review rejected candidate",
+                    "review": {"decision": "fail", "reason": "Missing boundary check"}}
+        with patch.object(self.runtime, "execute_candidate", side_effect=execute), \
+             patch.object(self.runtime.evaluator, "evaluate", return_value={"decision": "pass", "reason": "Checks passed"}):
+            arm = engine.run_configuration(run, self.runtime.project(self.project), case, spec, "candidate",
+                                           0, [], self.root / "judge-no-waiver", "cand-1", config)
+        self.assertIs(arm["pass"], False)
+        self.assertEqual(arm["decision"], "fail")
+        self.assertEqual(arm["pipeline_decision"], "fail")
+        self.assertEqual(arm["review"]["decision"], "fail")
+        self.assertEqual(arm["reason"], "Review rejected candidate")
+        self.assertEqual(arm["judge"]["decision"], "pass")

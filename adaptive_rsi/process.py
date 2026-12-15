@@ -289,12 +289,22 @@ class Sandbox:
             output = Path(output_file).resolve()
             output.relative_to(workspace)
             paths[str(output)] = "write"
+        binary = shutil.which("codex")
+        if binary:
+            resolved = Path(binary).resolve()
+            paths[str(resolved)] = "read"
+            # npm/nvm 安装的 codex 为 Node 入口脚本，需只读放行其包根目录与宿主 node 解释器。
+            package_root = (resolved.parent.parent if resolved.parent.name == "bin" and (resolved.parent.parent / "package.json").is_file()
+                            else resolved.parent if (resolved.parent / "package.json").is_file() else None)
+            home = Path.home().resolve()
+            if package_root and package_root != home and package_root != package_root.parent:
+                paths[str(package_root)] = "read"
+                node = shutil.which("node")
+                if node:
+                    paths[str(Path(node).resolve())] = "read"
         for path in list(protected) + [Path.home() / ".ssh", Path.home() / ".aws", Path.home() / ".codex",
                                         Path.home() / ".config/gh"]:
             paths[str(Path(path).resolve())] = "deny"
-        binary = shutil.which("codex")
-        if binary:
-            paths[str(Path(binary).resolve())] = "read"
         # 使用 Codex 自身的单层 Seatbelt；旧 CLI 不支持命名权限时会明确失败。
         table = "{filesystem={" + ",".join(
             json.dumps(path) + "=" + json.dumps(mode) for path, mode in paths.items()) + "},network={enabled=false}}"
