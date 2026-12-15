@@ -1,6 +1,25 @@
 'use strict';
 // 界面文案独立于任务内容；切换语言不会改写用户数据和运行证据。
 const english = {
+
+  "核对请求": "Reconcile request",
+  "模型请求结算未知": "Model request settlement unknown",
+  "已确认执行，请人工接管此任务。": "Execution confirmed. Take over this task manually.",
+  "任务或核对记录已变化，请刷新后重新核对。": "The task or receipt changed. Refresh before reconciling.",
+  "请求可能已计费，自动重试已停止。请先核对供应商的请求记录和账单。": "This request may have been billed. Automatic retries are blocked. Check the provider’s request log and billing history.",
+  "仅重试此任务": "Retry only this task",
+  "核对依据（必填）": "Evidence for this decision (required)",
+  "选择核对结论": "Choose a resolution",
+  "确认未执行，可重新入队": "Confirmed not executed — allow requeue",
+  "确认已执行，转人工接管": "Confirmed executed — take over manually",
+  "接受重复计费风险，授权重试": "Authorize retry with risk of duplicate charges",
+  "提交核对结论": "Save resolution",
+  "待核对请求": "Pending requests",
+  "调用编号": "Call ID",
+  "供应商请求编号": "Provider request ID",
+  "仍有其他请求待核对，任务将继续阻塞。": "Other requests still need reconciliation. The task will stay blocked.",
+  "核对通过后任务会重新入队，暂停的项目仍保持暂停。": "Once cleared, the task returns to the queue. Paused projects stay paused.",
+  "已保存核对结论": "Resolution saved",
   "确定性护栏 · 实际拦截": "Guardrails · enforced stops",
   "预计本次路线费用": "Expected route cost",
   "本次路线费用未知": "Route cost unknown",

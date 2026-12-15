@@ -113,12 +113,17 @@ def run_process(argv, cwd=None, timeout=300, cancel=None, output_mb=12, env=None
     output_mb = max(1, int(output_mb or 12))
     limit_bytes = output_mb * 1024 * 1024
     started = time.monotonic()
-    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr, tempfile.TemporaryFile() as stdin:
-        if input_data is not None:
-            stdin.write(input_data)
-            stdin.seek(0)
-        process = subprocess.Popen([str(x) for x in argv], cwd=cwd, stdin=subprocess.DEVNULL if input_data is None else stdin,
-                                   stdout=stdout, stderr=stderr, env=env, start_new_session=True)
+    with contextlib.ExitStack() as streams:
+        try:
+            stdout, stderr, stdin = (streams.enter_context(tempfile.TemporaryFile()) for _ in range(3))
+            if input_data is not None:
+                stdin.write(input_data)
+                stdin.seek(0)
+            process = subprocess.Popen([str(x) for x in argv], cwd=cwd, stdin=subprocess.DEVNULL if input_data is None else stdin,
+                                       stdout=stdout, stderr=stderr, env=env, start_new_session=True)
+        except (ValueError, OSError) as exc:
+            exc.request_outcome = "not_sent"
+            raise
         reason = None
         while process.poll() is None:
             if reason is None:

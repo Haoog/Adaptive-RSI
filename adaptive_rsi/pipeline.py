@@ -1071,7 +1071,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
     (directory / "plan.json").write_text(encode(plan), encoding="utf-8")
     if not experiment:
         save(runtime, run, "planning", plan, plan_key)
-        if saved_plan is None and plan.get("value"):
+        if saved_plan is None and plan.get("value") and not run.get("_single_goal"):
             higher = runtime.store.one("SELECT id FROM tasks WHERE project=? AND id<>? "
                                        "AND source NOT LIKE 'system_%' AND " + runtime.store.ready_clause() +
                                        " AND (urgency>? OR (urgency=? AND priority>?)) LIMIT 1",

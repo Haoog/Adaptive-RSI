@@ -1,4 +1,21 @@
 const zh = {
+  settlement_unknown: '模型请求结算未知，已阻止换路和重试',
+  settlement_executed: '已确认执行，请人工接管此任务。',
+  settlement_conflict: '任务或核对记录已变化，请刷新后重新核对。',
+  settlementHint: '请求可能已计费，自动重试已停止。请先核对供应商的请求记录和账单。',
+  retryOnce: '仅重试此任务',
+  settlementReason: '核对依据（必填）',
+  settlementChoice: '选择核对结论',
+  notExecuted: '确认未执行，可重新入队',
+  executed: '确认已执行，转人工接管',
+  acceptCharge: '接受重复计费风险，授权重试',
+  saveSettlement: '提交核对结论',
+  receiptCount: '待核对请求',
+  callRef: '调用编号',
+  providerRef: '供应商请求编号',
+  settlementRemaining: '仍有其他请求待核对，任务将继续阻塞。',
+  settlementQueue: '核对通过后任务会重新入队，暂停的项目仍保持暂停。',
+  settlementSaved: '已保存核对结论',
   resource_pressure: '等待磁盘或内存资源',
   releasing: '正在发布',
   deploying: '正在部署',
@@ -68,7 +85,7 @@ const zh = {
   cancelTask: '取消任务',
   cancelHint: '仅取消当前任务，下游依赖可能受阻。',
   openPR: '查看远端 PR',
-  pausedDelivery: '项目已暂停，批准或重试后任务将排队，恢复项目后执行。',
+  pausedDelivery: '项目已暂停。普通重试和批准的交付会排队等待项目恢复。',
   reviewAgain: '候选版本已变化，请重新加载并审阅补丁。',
   evidenceMismatch: '补丁与封存证据不符，请重新加载并核对候选。',
   sensitivePaths: '敏感路径',
@@ -161,7 +178,6 @@ const zh = {
   lowest_cost: '通过质量和打扰限制的最低费用路线',
   cheaper_suggestion: '保留预设，另有符合条件的建议路线',
   workspace_written: '工作区已有写入，禁止换路',
-  settlement_unknown: '调用结算不明，禁止换路',
   manual_lock: '手动锁定',
   user_choice_required: '请先选择可核定费用上限的路线',
   no_eligible_route: '无合格路线',
@@ -334,6 +350,23 @@ const zh = {
 }
 export type Words = typeof zh
 const en: Words = {
+  settlement_unknown: 'Settlement unknown. Switching and retries blocked.',
+  settlement_executed: 'Execution confirmed. Take over this task manually.',
+  settlement_conflict: 'The task or receipt changed. Refresh before reconciling.',
+  settlementHint: 'This request may have been billed. Automatic retries are blocked. Check the provider’s request log and billing history.',
+  retryOnce: 'Retry only this task',
+  settlementReason: 'Evidence for this decision (required)',
+  settlementChoice: 'Choose a resolution',
+  notExecuted: 'Confirmed not executed — allow requeue',
+  executed: 'Confirmed executed — take over manually',
+  acceptCharge: 'Authorize retry with risk of duplicate charges',
+  saveSettlement: 'Save resolution',
+  receiptCount: 'Pending requests',
+  callRef: 'Call ID',
+  providerRef: 'Provider request ID',
+  settlementRemaining: 'Other requests still need reconciliation. The task will stay blocked.',
+  settlementQueue: 'Once cleared, the task returns to the queue. Paused projects stay paused.',
+  settlementSaved: 'Resolution saved',
   resource_pressure: 'Waiting for disk space or memory',
   releasing: 'Releasing',
   deploying: 'Deploying',
@@ -403,7 +436,7 @@ const en: Words = {
   cancelTask: 'Cancel task',
   cancelHint: 'Cancel only this task. Dependents may be blocked.',
   openPR: 'Open remote PR',
-  pausedDelivery: 'Project paused. Approved or retried work waits until the project resumes.',
+  pausedDelivery: 'Project paused. Standard retries and approved deliveries wait until the project resumes.',
   reviewAgain: 'The candidate version changed. Reload and review the patch again.',
   evidenceMismatch: 'The patch does not match the sealed evidence. Reload and check the candidate.',
   sensitivePaths: 'Sensitive paths',
@@ -496,7 +529,6 @@ const en: Words = {
   lowest_cost: 'Lowest cost within quality and interruption limits',
   cheaper_suggestion: 'Keeping the preset. An eligible alternative is available.',
   workspace_written: 'Workspace modified. Switching blocked.',
-  settlement_unknown: 'Settlement unknown. Switching blocked.',
   manual_lock: 'Manually locked',
   user_choice_required: 'Choose a route with a verified cost ceiling',
   no_eligible_route: 'No eligible route',
@@ -671,6 +703,8 @@ export const languages = { zh, en }
 export type Language = keyof typeof languages
 export function errorText(t: Words, err: unknown) {
   const message = err instanceof Error ? err.message : String(err)
+  if (message === 'settlement_unknown' || message === 'settlement_executed' || message === 'settlement_conflict') return t[message]
+  if (message === 'settlement_unknown' || message === 'settlement_executed' || message === 'settlement_conflict') return t[message]
   if (message.includes('runtime_changed')) return t.runtimeChanged
   if (message.includes('config_revision_conflict')) return t.conflict
   return t.failedRequest + ' · ' + message

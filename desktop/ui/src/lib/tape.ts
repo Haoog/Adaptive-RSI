@@ -5,7 +5,12 @@ export type Failure = {summary?:string,failure_kind?:string,detail?:string,code?
 type Checks = Record<string,{name?:string,passed?:boolean,error?:string,exit_code?:number,argv?:string[],stderr?:string}[]>
 export type Checkpoint = {run:string,seq:number,branch:string,node:string,created:number,status:string,
   input_digest:string,output_ref:string,parent_ids:number[],attempt:number}
+export type Settlement = {
+  code:'settlement_unknown'|'settlement_executed', pending:number, manual_takeover:number, created:number,
+  provider:string, model:string, role:string, call_id:string, run:string, provider_request_id?:string
+}
 export type Run = {
+  settlement?:Settlement,
   id: string, task:string, project:string, state: string, started: number, ended: number | null, observed_at: number,
   task_status?: {state:string, source:string},
   phases: {phase: string, started: number, ended: number | null, duration?: number | null}[],

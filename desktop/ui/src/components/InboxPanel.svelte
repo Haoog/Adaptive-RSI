@@ -97,7 +97,7 @@
   {:else}
     {#each rows as item}
       <button class="queue-row" disabled={busy} onclick={() => { dialog.close(); onPick(item) }}>
-        <small>{t[item.kind]}</small>{item.title || item.id}
+        <small>{t[item.settlement_code || item.kind]}</small>{item.title || item.id}
       </button>
     {:else}<p>{t.clearInbox}</p>{/each}
     {#if rows.length < (count ?? 0)}<button disabled={loading} onclick={more}>{t.loadMore}</button>{/if}

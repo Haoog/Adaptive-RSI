@@ -61,6 +61,9 @@ const configReasonLabels={
  "config_invalid": "设置格式或字段无效，请检查配置后重试。"
 };
 const apiErrors={
+ "settlement_unknown":"模型请求结算未知",
+ "settlement_executed":"已确认执行，请人工接管此任务。",
+ "settlement_conflict":"任务或核对记录已变化，请刷新后重新核对。",
  "candidate_revision_conflict":"候选版本已变化，请重新加载并审阅补丁。",
  "candidate_revision_required":"候选版本已变化，请重新加载并审阅补丁。",
  "candidate_evidence_mismatch":"补丁与封存证据不符，请重新加载并核对候选。",
@@ -854,12 +857,12 @@ function savedViewControls(){
  box.append(action(t('导出当前视图'),()=>{const url=URL.createObjectURL(new Blob([exportSavedView()],{type:'application/json'})),link=el('a');link.href=url;link.download='rsi-view.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);},'text-button'),input);$('tasks-page').after(box);
 }
 // 列表与详情只登记当前按钮，重绘时仍沿用同一笔未确认请求。
-const taskRetries=new Map(),listTaskRetryButtons=new Map(),detailTaskRetryButtons=new Map();
+const taskRetries=new Map(),listTaskRetryButtons=new Map(),detailTaskRetryButtons=new Map(),singleTaskRetryButtons=new Map();
 function taskRetryKey(task){return JSON.stringify([window.__RSI_MACHINE_KEY__||'',task.project,task.id]);}
 function taskRetryButton(task,buttons,label,body,current,onAccepted,cls){
  const key=taskRetryKey(task),machine=window.__RSI_MACHINE_KEY__,sameRuntime=()=>window.__RSI_MACHINE_KEY__===machine;
  const updateButtons=update=>{
-  for(const registered of [listTaskRetryButtons,detailTaskRetryButtons]){
+  for(const registered of [listTaskRetryButtons,detailTaskRetryButtons,singleTaskRetryButtons]){
    const visible=registered.get(key);
    if(visible)update(visible,registered);
   }
@@ -891,6 +894,49 @@ function taskRetryButton(task,buttons,label,body,current,onAccepted,cls){
 function listTaskRetryButton(task,label,body){
  return taskRetryButton(task,listTaskRetryButtons,t(label),body,()=>projectId===task.project,()=>refresh(),'text-button');
 }
+function settlementControls(task,current,refreshTask){
+ const receipt=task.settlement,box=el('section',undefined,'detail-section settlement-review');
+ box.append(el('h3',t(failureMessages[receipt.code])));
+ if(!receipt.pending)return box;
+ box.append(el('p',t('请求可能已计费，自动重试已停止。请先核对供应商的请求记录和账单。'),'form-error'),
+  el('p',t('待核对请求')+' · '+receipt.pending+'　'+receipt.provider+' / '+receipt.model+' · '+receipt.role),
+  el('p',stamp(receipt.created)+' · '+receipt.run,'muted'),el('p',t('调用编号')+' · '+receipt.call_id));
+ if(receipt.provider_request_id)box.append(el('p',t('供应商请求编号')+' · '+receipt.provider_request_id));
+ const choice=el('select'),reason=el('textarea'),once=el('input'),hint=el('p','','muted');
+ for(const [value,label] of [['','选择核对结论'],['confirmed_not_executed','确认未执行，可重新入队'],
+    ['confirmed_executed','确认已执行，转人工接管'],['retry_authorized','接受重复计费风险，授权重试']]){
+  const option=el('option',t(label));option.value=value;choice.append(option);
+ }
+ const choiceLabel=el('label',t('选择核对结论')),reasonLabel=el('label',t('核对依据（必填）')),onceLabel=el('label',t('仅重试此任务'));
+ reason.rows=2;reason.maxLength=2000;once.type='checkbox';choiceLabel.append(choice);reasonLabel.append(reason);onceLabel.prepend(once);
+ let signature='',request='',busy=false,saved=false;
+ const canQueue=()=>receipt.pending===1&&!receipt.manual_takeover&&choice.value!=='confirmed_executed'&&task.state!=='cancelled';
+ const canRun=()=>canQueue()&&task.project_paused&&!task.source.startsWith('system_');
+ const submit=action(t('提交核对结论'),async()=>{
+  if(!current()||busy||saved||!choice.value||!reason.value.trim())return;
+  const payload={task:task.id,call_id:receipt.call_id,expected_run_id:receipt.run,resolution:choice.value,
+    reason:reason.value.trim(),run_once:canRun()&&once.checked};
+  const next=JSON.stringify(payload);
+  if(next!==signature){request=crypto.randomUUID();signature=next;}
+  busy=true;update();
+  try{
+   const result=await sendApi('task/settlement/resolve',{...payload,request_id:request},undefined,{current});
+   if(!current())return;
+   if(!result?.saved||result.call_id!==receipt.call_id)throw Error(t('任务或核对记录已变化，请刷新后重新核对。'));
+   saved=true;toast(t('已保存核对结论'));await refreshTask();
+  }finally{busy=false;update();}
+ });
+ function update(){
+  choice.disabled=reason.disabled=once.disabled=busy||saved;
+  onceLabel.hidden=!canRun();
+  submit.disabled=busy||saved||!choice.value||!reason.value.trim();
+  hint.textContent=receipt.pending>1?t('仍有其他请求待核对，任务将继续阻塞。'):
+    canQueue()?t('核对通过后任务会重新入队，暂停的项目仍保持暂停。'):
+    receipt.manual_takeover||choice.value==='confirmed_executed'?t('已确认执行，请人工接管此任务。'):'';
+ }
+ choice.addEventListener('change',update);reason.addEventListener('input',update);
+ box.append(choiceLabel,reasonLabel,hint,onceLabel,submit);update();return box;
+}
 function renderTasks(){
  savedViewControls();
  const list=$('tasks-list'),filter=$('task-filter').value;
@@ -919,14 +965,16 @@ function renderTasks(){
   const latest=scoped(state.runs).find(run=>run.task===task.id),
         decisionReason=['deferred','rejected'].includes(task.state)&&task.decision_reason?task.decision_reason:'',
         reason=latest?.reason||latest?.plan_reason||decisionReason;
-  if(reason)title.append(el('p',latest?.failure?failureCopy(latest.failure):reason,'task-reason'));
+  if(task.settlement_code)title.append(el('p',t(failureMessages[task.settlement_code]),'task-reason'));
+  else if(reason&&latest?.failure?.code!=='settlement_unknown')title.append(el('p',latest?.failure?failureCopy(latest.failure):reason,'task-reason'));
   if(latest?.summary&&latest.summary!==reason)title.append(el('p',latest.summary,'task-result-summary'));
   const proof=[];if(latest?.evaluation_decision)proof.push(t('运行检查')+' '+t(statusNames[latest.evaluation_decision]||latest.evaluation_decision));if(latest?.review_decision)proof.push(t('代码评审')+' '+t(statusNames[latest.review_decision]||latest.review_decision));
   for(const [kind,label]of [['release','发布'],['deploy','部署']]){const operation=latest?.automation?.[kind];if(operation)proof.push(t(label)+' '+t(releaseStates[operation.state]||operation.state));}if(proof.length)title.append(el('p',proof.join(' · '),'task-meta'));
 
-  if(latest?.failure?.code!=='candidate_static_review'&&['waiting_budget','blocked','failed','interrupted','cancelled','insufficient_evidence','deferred','rejected','expired','obsolete'].includes(task.state))actions.append(listTaskRetryButton(task,'重试',{task:task.id,force:task.source==='system_evolve'}));
+  if(task.settlement_code==='settlement_unknown')actions.append(action(t('核对请求'),()=>showTask(task),'text-button'));
+  else if(!task.settlement_code&&latest?.failure?.code!=='candidate_static_review'&&['waiting_budget','blocked','failed','interrupted','cancelled','insufficient_evidence','deferred','rejected','expired','obsolete'].includes(task.state))actions.append(listTaskRetryButton(task,'重试',{task:task.id,force:task.source==='system_evolve'}));
   // 仅自动退避（有未来 available）的排队任务可提前重试；普通排队任务没有可用操作。
-  else if(task.state==='queued'&&task.wait_reason!=='working_hours'&&task.available>Date.now()/1000)actions.append(listTaskRetryButton(task,'立即重试',{task:task.id}));
+  else if(!task.settlement_code&&task.state==='queued'&&task.wait_reason!=='working_hours'&&task.available>Date.now()/1000)actions.append(listTaskRetryButton(task,'立即重试',{task:task.id}));
   actions.append(action(t('查看详情'),()=>showTask(task),'text-button'));
   if(!task.source.startsWith('system_')&&window.RSIBatch)row.append(window.RSIBatch.row(task));
   const metrics=el('div',undefined,'task-metrics');
@@ -1038,8 +1086,8 @@ function taskOutcome(data){
  outcome.append(el('p',t('交付状态')+' · '+next));
  for(const panel of [ciAttention(data),deliveryRecord(data.delivery_record),observationPanel(data.delivery_observation)])if(panel)outcome.append(panel);
  const guidance={awaiting_approval:'修改保存在本机；确认后可推送并创建 PR。',pr_open:'可以打开 GitHub 查看合并进度。',merged:'修改已合并；合并后的运行情况会继续复查。',failed:'查看检查结果，解决问题后可以重试。',blocked:'按错误提示调整设置后重试。',insufficient_evidence:'需要补充能证明问题已解决的检查。'}[data.state];
- if(guidance&&!result.candidate_static_review)outcome.append(el('p',t(guidance),'muted'));
- if(result.failure&&result.failure.code!=='candidate_static_review'){const target=['credentials','provider'].includes(result.failure.code)?'models':'settings';outcome.append(el('p',t(failureNext[result.failure.code]||failureNext.execution),'muted'));outcome.append(action(t(target==='models'?'修复模型连接':'检查项目设置'),()=>{closeTaskDetail();showView(target);},'text-button'));}
+ if(guidance&&!result.candidate_static_review&&!['settlement_unknown','settlement_executed'].includes(result.failure?.code))outcome.append(el('p',t(guidance),'muted'));
+ if(result.failure&&!['candidate_static_review','settlement_unknown','settlement_executed'].includes(result.failure.code)){const target=['credentials','provider'].includes(result.failure.code)?'models':'settings';outcome.append(el('p',t(failureNext[result.failure.code]||failureNext.execution),'muted'));outcome.append(action(t(target==='models'?'修复模型连接':'检查项目设置'),()=>{closeTaskDetail();showView(target);},'text-button'));}
  if(window.RSIProduct){outcome.append(window.RSIProduct.checkList(result.evaluation?.checks));if(data.state==='awaiting_approval')outcome.append(window.RSIProduct.approval(data));}
  const evidence=data.evidence_summary;
  if(evidence){
@@ -1514,7 +1562,7 @@ async function renderCapabilities(){
 }
 
 const readinessNames={checks:'项目检查命令',worker:'模型执行环境',sandbox:'独立运行环境',dependencies:'项目依赖',tools:'执行工具',model:'模型连接配置',budget:'模型服务用量'};
-const failureMessages={candidate_static_review:'等待候选补丁人工复核',checks:'代码检查没有通过，请查看运行与效果检查。',review:'代码评审发现了需要修改的问题，请查看评审建议。',improvement:'修改后的检查通过了，但还缺少解决问题的前后对照证据。',budget:'模型服务暂未提供本次运行所需的用量，请检查连接后重试。',credentials:'模型认证失效，请检查模型连接设置。',provider:'模型服务暂不可用，请稍后重试。',environment:'运行条件不完整，请查看运行准备检查。',baseline:'项目内容已更新，请基于最新版本重新执行。',execution:'这次执行没有完成，请展开运行详情查看原因。'};
+const failureMessages={settlement_unknown:'模型请求结算未知',settlement_executed:'已确认执行，请人工接管此任务。',candidate_static_review:'等待候选补丁人工复核',checks:'代码检查没有通过，请查看运行与效果检查。',review:'代码评审发现了需要修改的问题，请查看评审建议。',improvement:'修改后的检查通过了，但还缺少解决问题的前后对照证据。',budget:'模型服务暂未提供本次运行所需的用量，请检查连接后重试。',credentials:'模型认证失效，请检查模型连接设置。',provider:'模型服务暂不可用，请稍后重试。',environment:'运行条件不完整，请查看运行准备检查。',baseline:'项目内容已更新，请基于最新版本重新执行。',execution:'这次执行没有完成，请展开运行详情查看原因。'};
 const failureNext={checks:'先查看失败的检查项，修正代码或补充验收条件后重试。',review:'先处理评审指出的问题，再让系统重新检查和评审。',improvement:'补充能实际运行、能证明问题已解决的验收检查。',budget:'检查模型连接和用量设置，恢复后再重试。',credentials:'检查模型连接或刷新登录凭据。',provider:'稍后重试；如果是持续故障，请切换备用模型。',environment:'检查项目依赖、执行工具和独立运行环境。',baseline:'基于最新主线重新执行，不要继续使用旧候选。',execution:'展开原始运行记录，按失败步骤修正后重试。'};
 const stopMessages={output_limit:'模型输出达到上限，请检查输出限制后重试。',safety:'模型服务的安全策略中止了响应，请查看原始诊断并核对请求。',refusal:'模型拒绝了本次请求，请查看诊断并核对模型能力与服务策略。',paused:'模型暂停了本次响应，请查看运行诊断。',stop_sequence:'响应被停止序列提前截断，请检查模型设置。',text_only:'模型只返回了文本，未返回所需工具调用，请检查模型的工具能力。'};
 function failureCopy(problem){return t(stopMessages[problem.stop_reason]||failureMessages[problem.code]||failureMessages.execution);}

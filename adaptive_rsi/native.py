@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import stat
+import socket
 import sqlite3
 import threading
 import uuid
@@ -20,6 +21,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from .settlement import CallSettlement
 from .agent import SCHEMAS, TEXT, model_capabilities, object_schema, request_output_budget, validate_output
 from .config import relative_path
 from .credentials import Credentials
@@ -48,6 +50,13 @@ class ProviderUnavailable(ModelFailure):
         self.failure_code = "provider"
 
 
+def conversation_timeout():
+    error = ProviderUnavailable("Native conversation timed out", "timeout")
+    error.request_outcome = "not_sent"
+    error.possibly_billed = error.retry_may_duplicate = False
+    return error
+
+
 class ProviderInterrupted(ModelFailure):
     fallback_allowed = False
 
@@ -57,6 +66,8 @@ class ProviderInterrupted(ModelFailure):
         self.retry_after = getattr(cause, "retry_after", 0)
         self.provider_id = getattr(cause, "provider_id", None)
         self.provider_request_id = getattr(cause, "provider_request_id", None)
+        self.call_id = getattr(cause, "call_id", None)
+        self.settlement_unknown = getattr(cause, "settlement_unknown", False)
         for field in ("request_outcome", "possibly_billed", "retry_may_duplicate"):
             setattr(self, field, getattr(cause, field, "unknown" if field == "request_outcome" else True))
 
@@ -234,7 +245,7 @@ def post_json(url, payload, headers, timeout, max_bytes, cancel=None):
         reason = getattr(exc, "reason", exc)
         code = "timeout" if isinstance(reason, TimeoutError) else "connection"
         problem = ProviderUnavailable("Model API connection failed or timed out", code)
-        if isinstance(reason, ConnectionRefusedError):
+        if isinstance(reason, (ConnectionRefusedError, socket.gaierror)):
             problem.request_outcome = "not_sent"
             problem.possibly_billed = False
             problem.retry_may_duplicate = False
@@ -350,7 +361,7 @@ class WorkspaceTools:
             return self.config["limits"]["command_seconds"]
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
-            raise ProviderUnavailable("Native conversation timed out", "timeout")
+            raise conversation_timeout()
         return remaining
 
     @contextlib.contextmanager
@@ -1201,7 +1212,7 @@ class NativeAgent:
         for turn in range(1 if role == "delegation" else 200):
             remaining = config["limits"]["command_seconds"] - (time.monotonic() - began)
             if remaining <= 0:
-                raise ProviderUnavailable("Native conversation timed out", "timeout")
+                raise conversation_timeout()
             if cancel and cancel():
                 raise Cancelled("Model call cancelled")
             conversation.trim_history(context_bytes)
@@ -1209,16 +1220,18 @@ class NativeAgent:
             if len(json.dumps(payload).encode()) > context_bytes:
                 raise RuntimeError("Native model input exceeds context capacity")
             call = self.store.reserve_call(project, run, role, route, config)
+            settlement = CallSettlement(self.store, call)
             started = time.monotonic()
-            self.store.event("model", role + ": " + provider["id"] + " / " + route["model"], project, run)
             response = None
             try:
+                self.store.event("model", role + ": " + provider["id"] + " / " + route["model"], project, run)
                 request_args = (provider["base_url"].rstrip("/") + suffix, payload, headers, min(timeout, remaining), max_bytes)
                 if cancel is not None and cancel():
                     raise Cancelled("Run cancelled before model transport")
-                self.store.execute("UPDATE calls SET remote_attempt=1 WHERE id=?", (call,))
+                settlement.start()
                 response = post_json(*request_args, **({"cancel": cancel} if cancel is not None else {}))
                 request_id = getattr(response, "provider_request_id", None)
+                settlement.finish(provider_id=request_id)
                 if request_id:
                     self.store.event("model_response", "Model provider response received", project, run,
                                      {"call": call, "provider_request_id": request_id})
@@ -1296,13 +1309,13 @@ class NativeAgent:
                 results = execute_tools(tools, calls)
                 conversation.results(results)
             except ProviderUnavailable as exc:
+                settlement.failed(exc, time.monotonic() - started)
                 self.store.event("model_transport", "Model request retry safety", project, run,
                                  {"call": call, "request_outcome": exc.request_outcome,
                                   "possibly_billed": exc.possibly_billed, "retry_may_duplicate": exc.retry_may_duplicate})
                 if getattr(exc, "provider_request_id", None):
                     self.store.event("model_response", "Model provider request failed", project, run,
                                      {"call": call, "provider_request_id": exc.provider_request_id})
-                self.store.execute("UPDATE calls SET state='failed',seconds=? WHERE id=?", (time.monotonic() - started, call))
                 if tools.changed:
                     raise ProviderInterrupted(exc) from None
                 raise
@@ -1312,6 +1325,6 @@ class NativeAgent:
                 if not getattr(exc, "failure_code", None) and not isinstance(exc, Cancelled):
                     exc.failure_code = "execution"
                     exc.code = "tool_format"
-                self.store.execute("UPDATE calls SET state='failed',seconds=? WHERE id=?", (time.monotonic() - started, call))
+                settlement.failed(exc, time.monotonic() - started)
                 raise
         raise RuntimeError("Native model exceeded the maximum tool-call turns")

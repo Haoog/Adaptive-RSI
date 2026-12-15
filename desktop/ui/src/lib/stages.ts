@@ -6,6 +6,7 @@ export type Stage = typeof stages[number]
 export const roleKeys = ['planning', 'implementation', 'review', 'analysis', 'evolution'] as const
 export type Role = typeof roleKeys[number]
 export type Priority = {
+  settlement_code?: 'settlement_unknown'|'settlement_executed',
   id: string, title: string, task?: string,
   kind: 'candidate' | 'awaiting_approval' | 'policy_ready' | 'human_takeover' | 'blocked' | 'needs_reverify' | 'pending_learning'
 }

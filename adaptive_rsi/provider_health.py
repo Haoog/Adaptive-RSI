@@ -55,7 +55,13 @@ def text_error_code(message):
 def http_failure(message, status):
     code = {401: "auth", 403: "auth", 404: "model_missing", 429: "rate_limit",
             502: "connection", 503: "connection", 504: "timeout"}.get(status, "execution")
-    return ModelFailure(message, code)
+    problem = ModelFailure(message, code)
+    # A CLI diagnostic alone has no send context. Only a definitive rejection
+    # can release a pending intent in the calling adapter.
+    if status in (400, 401, 403, 404, 429):
+        problem.request_outcome = "rejected"
+        problem.possibly_billed = problem.retry_may_duplicate = False
+    return problem
 
 
 def provider_text_code(message):
@@ -115,7 +121,13 @@ def cli_failure(backend, result):
     if result.get("exit_code") or result.get("error"):
         # Older CLIs report their own failures only on stderr. stdout can contain
         # arbitrary command output and is deliberately excluded from this fallback.
-        return ModelFailure(message, provider_text_code(result.get("stderr") or ""))
+        diagnostic = (result.get("stderr") or "").strip().lower()
+        problem = ModelFailure(message, provider_text_code(diagnostic))
+        if (not result.get("error") and not (result.get("stdout") or "").strip() and
+                diagnostic in {"model not found", "http 400", "http 401", "http 403", "http 404", "http 429"}):
+            problem.request_outcome = "rejected"
+            problem.possibly_billed = problem.retry_may_duplicate = False
+        return problem
     return None
 
 

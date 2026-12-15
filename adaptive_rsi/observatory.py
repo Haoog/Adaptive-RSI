@@ -13,6 +13,7 @@ from .learning import Guardrails, decide_candidate
 from .maintenance_evidence import full_sha
 from .pareto_archive import ledgers
 from .shadow import cohort_summary
+from .settlement import CODE_SQL
 from .store import decode_evidence, decode_object
 from .task_value_report import report
 from .usage_report import HISTORY_CALL_COLUMNS, _history_cost
@@ -78,7 +79,7 @@ def _priorities(store, project, offset=0):
          "ON t.id=r.task AND t.project=r.project WHERE r.project=? AND r.state='pr_open' AND CASE WHEN "
          "json_valid(r.result) THEN json_extract(r.result,'$.human_takeover')=1 AND "
          "coalesce(json_extract(r.result,'$.remote_merged'),0)=0 END"),
-        ("blocked", "SELECT id,title,updated FROM tasks WHERE project=? AND state='blocked'"),
+        ("blocked", "SELECT id,title,updated," + CODE_SQL + " FROM tasks WHERE project=? AND state='blocked'"),
         ("needs_reverify", "SELECT id,title,updated FROM project_knowledge WHERE project=? AND status='needs_reverify'"),
         ("pending_learning", "SELECT id,rule AS title,updated FROM learning_candidates WHERE project=? AND status='pending'"),
     ):

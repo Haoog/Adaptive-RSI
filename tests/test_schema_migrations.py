@@ -46,3 +46,36 @@ class CoreMigrationTest(unittest.TestCase):
         db.close()
         with self.assertRaisesRegex(RuntimeError, "Incomplete core algorithms"):
             Store(self.root)
+
+
+class SettlementMigrationTest(unittest.TestCase):
+    def test_upgrade_does_not_guess_legacy_settlements_and_repairs_only_the_ledger(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        with patch.object(migrations, "SCRIPTS", tuple(s for s in migrations.SCRIPTS if s[0] < 20)):
+            old = Store(root)
+            old.execute("INSERT INTO calls(id,project,run,role,state,remote_attempt,created) "
+                        "VALUES ('old','p','r','planning','reserved',1,1)")
+            old.close()
+        scripts = [(v, sql) for v, sql in migrations.scripts() if v <= 20]
+        sql = dict(scripts)[20]
+        with patch.object(migrations, "scripts", return_value=scripts[:-1] + [(20, sql + b"INVALID SQL;\n")]):
+            with self.assertRaises(sqlite3.Error):
+                Store(root)
+        with sqlite3.connect(root / "state.sqlite3") as db:
+            self.assertEqual(db.execute("SELECT max(version) FROM schema_migrations").fetchone()[0], 19)
+            self.assertFalse(db.execute("SELECT 1 FROM sqlite_master WHERE name='call_settlements'").fetchone())
+        db.close()
+        current = Store(root)
+        current.recover()
+        self.assertFalse(current.query("SELECT * FROM call_settlements"))
+        self.assertEqual(current.one("SELECT state,remote_attempt FROM calls WHERE id='old'"),
+                         {"state": "interrupted", "remote_attempt": 1})
+        current.execute("DELETE FROM schema_migrations WHERE version=20")
+        current.close()
+        with self.assertLogs(migrations.LOGGER, level="WARNING"):
+            current = Store(root)
+        self.addCleanup(current.close)
+        self.assertEqual(current.schema_migrations()[19]["checksum"], hashlib.sha256(sql).hexdigest())
+        self.assertFalse(current.query("PRAGMA foreign_key_check"))

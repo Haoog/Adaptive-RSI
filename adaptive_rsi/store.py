@@ -15,6 +15,8 @@ import uuid
 from pathlib import Path
 from zoneinfo import ZoneInfoNotFoundError
 
+from . import settlement
+
 
 # /api/state 单次请求会执行十几条查询；8 个复用连接足以覆盖线程池的并发峰值，
 # 池满时新借出的连接用完直接关闭，不阻塞调用方。
@@ -1307,7 +1309,7 @@ class Store:
     def ready_clause():
         return ("state='queued' AND available<=? AND NOT EXISTS "
                 "(SELECT 1 FROM task_dependencies d LEFT JOIN tasks p ON p.id=d.dependency "
-                "WHERE d.task=tasks.id AND (p.id IS NULL OR p.state<>'merged'))")
+                "WHERE d.task=tasks.id AND (p.id IS NULL OR p.state<>'merged')) AND " + settlement.NO_HOLD)
 
     @staticmethod
     def claim_keys(fair=False):
@@ -1402,7 +1404,7 @@ class Store:
                 keys = self.claim_keys(fair)
                 order = ", ".join(keys)
                 base = "SELECT * FROM tasks WHERE project=? AND " + self.ready_clause() + source_filter
-                single_filter = " AND id=? AND updated=? AND source='goal'" if single_goal else ""
+                single_filter = " AND id=? AND updated=? AND source NOT LIKE 'system_%'" if single_goal else ""
                 base += single_filter
                 after = None
                 rescan = False
@@ -1584,7 +1586,7 @@ class Store:
         return applied
 
     def transition(self, run, state, result=None, terminal=False, task_fields=None,
-                   clear_failure_on_stop=False, failure_monitor=None):
+                   clear_failure_on_stop=False, failure_monitor=None, admission_backoff=None):
         """Persist a transition, resolving stop requests atomically; return whether a write occurred."""
         now = time.time()
         with self.connect() as db:
@@ -1592,7 +1594,11 @@ class Store:
             row = db.execute("SELECT * FROM runs WHERE id=?", (run,)).fetchone()
             if not row or row["ended"] is not None:
                 return False
-            task = db.execute("SELECT state FROM tasks WHERE id=?", (row["task"],)).fetchone()
+            task = db.execute("SELECT state,updated,attempts FROM tasks WHERE id=?", (row["task"],)).fetchone()
+            if (admission_backoff is not None and task and task["state"] == "planning"
+                    and task["updated"] == row["started"]):
+                task_fields = {"state": "queued", "available": admission_backoff,
+                               "attempts": max(0, (task["attempts"] or 0) - 1)}
             revision_key = "revision-pending:" + run
             revision_pending = db.execute("SELECT 1 FROM settings WHERE key=?", (revision_key,)).fetchone()
             issue_revision_key = "issue-revision-pending:" + run
@@ -1615,6 +1621,12 @@ class Store:
                     reason = ("Issue changed; synchronize before fresh planning" if issue_revision_pending else
                               "Requirements changed; fresh run scheduled")
                     result = {**(result or {}), "reason": reason}
+            if terminal:
+                hold = settlement.protect_terminal(db, row, (result or {}).get("failure"), now)
+                if hold:
+                    problem = settlement.blocked_failure(hold)
+                    result = {**(result or {}), "failure": problem, "reason": problem["detail"]}
+                    state, task_fields, stop_requested = "blocked", None, False
             if terminal and revision_pending:
                 db.execute("DELETE FROM settings WHERE key=?", (revision_key,))
             if terminal and issue_revision_pending:
@@ -1685,7 +1697,10 @@ class Store:
         rows = self.query("SELECT id FROM runs WHERE ended IS NULL")
         for row in rows:
             self.transition(row["id"], "interrupted", {"reason": "Runtime restarted; artifacts retained. Retry creates a fresh isolated run."}, True)
-        self.execute("UPDATE calls SET state='interrupted' WHERE state='reserved'")
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE calls SET state='interrupted' WHERE state='reserved'")
+            settlement.recover_holds(db)
         # 提案预留实际写入 status='reserved'；'proposing' 只为兼容历史数据库保留。
         # 启动恢复必须一并中断，否则重启后残留预留会阻塞该项目一小时。
         self.execute("UPDATE candidates SET status='interrupted' "
@@ -1725,6 +1740,14 @@ class Store:
         prices = unit_prices(entry.get("prices"))
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            # Parallel roles may already be in flight in this run. A failed request,
+            # a prior run or a second attempt at the same role must never be resent.
+            hold = db.execute("SELECT s.call_id FROM call_settlements s JOIN calls c ON c.id=s.call_id "
+                              "WHERE s.task=(SELECT task FROM runs WHERE id=? AND project=?) AND " +
+                              settlement.HOLD + " AND (s.run<>? OR s.role=? OR c.state<>'reserved') LIMIT 1",
+                              (run, project, run, role)).fetchone()
+            if hold:
+                raise settlement.SettlementError("settlement_unknown", "Reconcile the model request before retrying.")
             call = uid()
             db.execute("INSERT INTO calls(id,project,run,role,model,effort,state,created,provider,unit_price,unit,"
                        "input_price,output_price,cache_read_price,cache_write_price,price_basis) "

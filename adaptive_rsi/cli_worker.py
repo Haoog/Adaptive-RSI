@@ -119,15 +119,39 @@ def run_print(store, run, role, argv, workspace, home, config, **kwargs):
     from .graph_engine import ExecutionGraph
     write = role in WRITE_ROLES
     if write:
-        ExecutionGraph(store, run).ensure_writable()
-        if not isolated_workspace(store, run, workspace):
-            raise EngineError("write_not_enabled", "Snapshot expired")
+        try:
+            ExecutionGraph(store, run).ensure_writable()
+            if not isolated_workspace(store, run, workspace):
+                raise EngineError("write_not_enabled", "Snapshot expired")
+        except Exception as exc:
+            exc.request_outcome = "not_sent"
+            raise
     return run_cli(argv, workspace, home, config, read_only=not write,
                    admission=_WRITE_ADMISSION if write else None, state=store.root, **kwargs)
 
 
 def run_cli(argv, workspace, home, config, cancel=None, protected=(), read_only=False, environment=None, state=None, timeout=0,
             *, protocol=None, input_data=None, admission=None):
+    try:
+        command, env, stdin, name = _prepare_cli(argv, workspace, home, config, protected, read_only,
+                                                environment, state, protocol, input_data, admission)
+    except Exception as exc:
+        exc.request_outcome = "not_sent"
+        raise
+    try:
+        return run_process(command, workspace, timeout=timeout, cancel=cancel,
+                           output_mb=config["limits"]["max_output_mb"], env=env, **stdin)
+    finally:
+        if name:
+            try:
+                run_process(["docker", "rm", "--force", name], timeout=15)
+            except OSError as exc:
+                # A failed cleanup process says nothing about the completed launch.
+                exc.request_outcome = "unknown"
+                raise
+
+
+def _prepare_cli(argv, workspace, home, config, protected, read_only, environment, state, protocol, input_data, admission):
     adapter = engine_for(protocol) if protocol else None
     if adapter and (not adapter.binary or adapter.restriction == "read_only" and not read_only):
         raise ValueError("Invalid CLI worker permissions")
@@ -164,8 +188,7 @@ def run_cli(argv, workspace, home, config, cancel=None, protected=(), read_only=
             argv, workspace, protected=protected, read_only=read_only,
             output_dir=output, **options)
         # CLI 数据库和缓存位于独立 HOME，源文件仍遵守只读角色限制。
-        return run_process(command, workspace, timeout=timeout, cancel=cancel,
-                           output_mb=config["limits"]["max_output_mb"], env=env, **stdin)
+        return command, env, stdin, None
     image = config["sandbox"]["worker_image"]
     if run_process(["docker", "image", "inspect", image], timeout=10)["exit_code"]:
         raise RuntimeError("CLI worker image is not cached. Build deploy/Dockerfile.worker first: " + image)
@@ -194,11 +217,7 @@ def run_cli(argv, workspace, home, config, cancel=None, protected=(), read_only=
             command += ["--env", key]
     # 容器使用镜像内 CLI，不继承宿主二进制绝对路径。
     command += [image, Path(argv[0]).name, *argv[1:]]
-    try:
-        return run_process(command, workspace, timeout=timeout, cancel=cancel,
-                           output_mb=config["limits"]["max_output_mb"], env=env, **stdin)
-    finally:
-        run_process(["docker", "rm", "--force", name], timeout=15)
+    return command, env, stdin, name
 
 
 def worker_available(config, binary=None):

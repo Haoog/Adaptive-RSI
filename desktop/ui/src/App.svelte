@@ -98,10 +98,11 @@
     } catch (e) { if (ticket === navigation) notice = errorText(t,e) }
   }
   function selectTask(task:Task) {
-    if (task.state === 'queued' || !task.run) {navigation++; taskId = task.id; return}
+    if (['queued','failed','interrupted','insufficient_evidence'].includes(task.state) || !task.run) {navigation++; taskId = task.id; return}
     void inspectTask(task.id,['awaiting_approval','pr_open','blocked'].includes(task.state),task.title)
   }
   function pick(item: Priority) {
+    if (item.settlement_code) {navigation++; taskId = item.id; return}
     const target = inboxTarget(item)
     if (target.stage === 'lineage') {
       navigation++

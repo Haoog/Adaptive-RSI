@@ -5,6 +5,7 @@ from .config import BUILTIN_PROVIDERS
 from .dashboard import TASKS
 from .knowledge import PRODUCTION_STOP
 from .store import decode_object
+from .settlement import CODE_SQL, summary as settlement_summary
 
 
 def task_queue(runtime, project, offset):
@@ -23,13 +24,13 @@ def task_queue(runtime, project, offset):
         constrained = pressure and not pressure["admitted"] and now - pressure["checked_at"] < 60
         outside_hours = runtime.next_effective_schedule(project, now) > now + 1
         rows = store.query(
-            "SELECT id,title,source,display_state AS state,available,updated,"
+            "SELECT id,title,source,display_state AS state,available,updated," + CODE_SQL + ","
             "(SELECT r.id FROM runs r WHERE r.task=tasks.id AND r.project=tasks.project "
             "ORDER BY r.started DESC,r.rowid DESC LIMIT 1) AS run,"
             "(SELECT d.dependency FROM task_dependencies d LEFT JOIN tasks p ON p.id=d.dependency "
             "WHERE d.task=tasks.id AND (p.id IS NULL OR p.state<>'merged') LIMIT 1) AS dependency "
             "FROM " + TASKS + " tasks WHERE project=? AND (display_state IN ('queued','planning','executing',"
-            "'evaluating','waiting_budget','blocked','deferred','awaiting_approval','pr_open','interrupted',"
+            "'evaluating','waiting_budget','blocked','failed','insufficient_evidence','deferred','awaiting_approval','pr_open','interrupted',"
             "'releasing','deploying','ci_failed') "
             "OR id IN (SELECT task FROM runs WHERE project=? AND ended IS NULL)) "
             "ORDER BY state IN ('planning','executing','evaluating') DESC,state='queued' DESC,"
@@ -37,6 +38,9 @@ def task_queue(runtime, project, offset):
         for row in rows[:200]:
             single = grants.get(row["id"]) == row["updated"]
             reasons = []
+            if row["settlement_code"]:
+                single = False
+                reasons.append(row["settlement_code"])
             if row["state"] in ("queued", "waiting_budget"):
                 if row["dependency"]:
                     reasons.append("dependency")
@@ -81,7 +85,7 @@ def run_evidence(store, run, config, task):
         if isinstance(fallback, dict):
             call["fallback"] = all(call[k] == fallback.get(k) for k in ("provider", "model", "effort"))
     task = {key: task[key] for key in ("source", "state")} if task else None
-    return {"calls": calls, "task_status": task,
+    return {"calls": calls, "task_status": task, "settlement": settlement_summary(store, run["task"]),
             "delivery_policy": {key: config["delivery"].get(key) for key in ("mode", "auto_merge")},
             "learning_trace": {"events": counts, "drafts": drafts, "discovered": len(independent) + len(drafts)}}
 

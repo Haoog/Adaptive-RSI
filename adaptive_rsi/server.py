@@ -20,6 +20,7 @@ from . import __version__, model_center, candidate_artifacts
 from .build import BUILD_ID
 from .dashboard import records
 from .store import StoreBusy, decode_object, decode_evidence
+from .settlement import SettlementError, summary as settlement_summary
 from .adapters import detect
 from .catalog import CatalogError, list_models
 from .credentials import CredentialError
@@ -147,6 +148,7 @@ GET /api/task-runs
 POST /api/task/revise
 POST /api/task/schedule
 POST /api/task/schedule-time
+POST /api/task/settlement/resolve
 POST /api/task/value-feedback
 GET /api/tasks/batch
 POST /api/tasks/batch
@@ -292,7 +294,9 @@ _POST_FIELD_TYPES = {
     "/api/task/schedule": {"task": str, "reason": str},
     "/api/request": {"project": str, "kind": str},
     "/api/pause": {"project": str, "paused": bool},
-    "/api/retry": {"task": str, "reason": str, "force": bool, "candidate_review": str},
+    "/api/retry": {"task": str, "reason": str, "force": bool, "candidate_review": str, "run_once": bool},
+    "/api/task/settlement/resolve": {"task": str, "call_id": str, "expected_run_id": str, "resolution": str,
+                                     "reason": str, "request_id": str, "run_once": bool},
     "/api/cancel": {"task": str, "cascade": bool, "reason": str},
     "/api/deliver": {"run": str, "reason": str, "revision": str},
     "/api/rollback": {"candidate": str},
@@ -580,7 +584,7 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def api_error(self, exc):
-        if isinstance(exc, candidate_artifacts.CandidateError):
+        if isinstance(exc, (candidate_artifacts.CandidateError, SettlementError)):
             self.respond({"error": str(exc), "error_code": exc.code}, exc.status)
             return
         if isinstance(exc, RequestError):
@@ -1169,6 +1173,8 @@ class Handler(BaseHTTPRequestHandler):
                 task["group_lineage"] = lineage(store, task["id"], task["project"])
                 from .recovery import task_recovery
                 task["recovery"] = task_recovery(store, task)
+                task["settlement"] = settlement_summary(store, task["id"])
+                task["project_paused"] = bool(runtime.project(task["project"])["paused"])
                 from .maintenance_evidence import task_observations
                 task["inspection_observations"] = task_observations(store, task["id"])
                 self.respond(task)
@@ -1883,6 +1889,8 @@ class Handler(BaseHTTPRequestHandler):
                 elif path == "/api/pause":
                     runtime.pause(body["project"], body["paused"])
                     result = {"saved": True}
+                elif path == "/api/task/settlement/resolve":
+                    result = runtime.resolve_settlement(**body)
                 elif path == "/api/retry":
                     review = {}
                     if "candidate_review" in body:
@@ -1890,6 +1898,8 @@ class Handler(BaseHTTPRequestHandler):
                         if len(revisions) != 1 or not body["candidate_review"]:
                             raise candidate_artifacts.CandidateError("candidate_revision_conflict")
                         review = {"candidate_review": body["candidate_review"], "review_revision": revisions[0]}
+                    if "run_once" in body:
+                        review["run_once"] = body["run_once"]
                     runtime.retry(body["task"], body.get("reason"), force=body.get("force", False), **review)
                     result = {"saved": True}
                 elif path == "/api/cancel":

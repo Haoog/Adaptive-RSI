@@ -512,7 +512,11 @@ window.RSIExperience = (() => {
       "insufficient_evidence", "deferred", "rejected", "cancelled", "obsolete",
     ].includes(metadata.state);
     // A metadata read started during a write may still describe the old retryable state.
-    if ((canRecheck || inBackoff) && !retryAtRead?.accepted && !body.querySelector?.(".sensitive-review")) {
+    const showRetry = !metadata.settlement && !retryAtRead?.accepted && !body.querySelector?.(".sensitive-review");
+    if (metadata.settlement) controls.append(settlementControls(metadata, current, refreshTaskDetail));
+    if (showRetry && metadata.project_paused && !task.source.startsWith("system_") && (canRecheck || metadata.state === "queued"))
+      controls.append(taskRetryButton(task, singleTaskRetryButtons, t("仅重试此任务"), {task: task.id, run_once:true}, current, refreshTaskDetail));
+    if (showRetry && (canRecheck || inBackoff)) {
       const retry = taskRetryButton(task, detailTaskRetryButtons,
         canRecheck ? t("基于当前输入重新检查") : t("立即重试"), {task: task.id}, current, async () => {
           try {
@@ -544,7 +548,7 @@ window.RSIExperience = (() => {
         "cancelled",
         "obsolete",
       ].includes(metadata.state) &&
-      !task.source.startsWith("system_")
+      !task.source.startsWith("system_") && !metadata.settlement
     ) {
       const supplement = el("details", undefined, "task-supplement-editor"),
         form = el("form"),
@@ -948,7 +952,7 @@ window.RSIExperience = (() => {
   }
   function taskOpened(task, queueDraft) {
     const key = queueKey(task);
-    detailTaskRetryButtons.clear();
+    detailTaskRetryButtons.clear();singleTaskRetryButtons.clear();
     if (queueEditor?.key !== key)
       queueEditor = {key, project: task.project, task: task.id, version: 0};
     queueEditor.draft = queueDraft;
@@ -1997,7 +2001,7 @@ window.RSIExperience = (() => {
     if (!window.RSIDesktop && "serviceWorker" in navigator && isSecureContext)
       navigator.serviceWorker.register("/sw.js").catch(() => {});
   });
-  return { queueCopy, queueDraft: readQueueDraft, taskOpened, taskClosed() { detailTaskRetryButtons.clear(); queueEditor = null; liveFailures = 0; liveNotice(); clearTimeout(liveTimer); }, enhanceOutcome, loadDiff, showDiff, refreshed, detailsSnapshot, translate() { if (usageButton) usageButton.textContent = t("流程质量与耗时");if(maintenanceButton)maintenanceButton.textContent=t("主线复盘与已确认规则");const inbox=$("attention-inbox");if(inbox)inbox.textContent=t("所有项目待办")+(inbox.textContent.match(/ · \d+$/)?.[0]||''); } };
+  return { queueCopy, queueDraft: readQueueDraft, taskOpened, taskClosed() { detailTaskRetryButtons.clear();singleTaskRetryButtons.clear(); queueEditor = null; liveFailures = 0; liveNotice(); clearTimeout(liveTimer); }, enhanceOutcome, loadDiff, showDiff, refreshed, detailsSnapshot, translate() { if (usageButton) usageButton.textContent = t("流程质量与耗时");if(maintenanceButton)maintenanceButton.textContent=t("主线复盘与已确认规则");const inbox=$("attention-inbox");if(inbox)inbox.textContent=t("所有项目待办")+(inbox.textContent.match(/ · \d+$/)?.[0]||''); } };
 })();
 
 'use strict';

@@ -17,7 +17,7 @@ SCRIPTS = ((3, "003_seal_bootstrap.sql"), (4, "004_revision_snapshots.sql"),
            (13, "013_usage_components.sql"), (14, "014_maintenance_evidence.sql"),
            (15, "015_knowledge_and_learning.sql"), (16, "016_shadow_observatory.sql"),
            (17, "017_execution_graph.sql"), (18, "018_adaptive_evolution_phase_d.sql"),
-           (19, "019_core_algorithms_v2.sql"))
+           (19, "019_core_algorithms_v2.sql"), (20, "020_call_settlement.sql"))
 
 # _bootstrap() 的建表 DDL：executescript 会隐式提交，与后续补列/数据迁移事务分离，
 # 进程可能在两者之间中断。提取为常量供 Store 复用，也让回归测试能直接构造
@@ -200,6 +200,13 @@ MIGRATION_TRACES = {
              "hypothesis_runs": "id project run task hypothesis_id branch_label root_symbols_json causal_claim "
                                 "status cost passed selected any_correct created",
          }.items())),
+    20: ("durable model call settlements and reconciliation receipts",
+         lambda db, tables, indexes:
+         "settlement_task" in indexes and
+         set("call_id project task run role request_outcome retry_may_duplicate provider_request_id "
+             "resolution resolved_by resolution_reason created resolved_at".split())
+         <= set(_columns(db, "call_settlements")) and
+         {"request_id", "signature", "receipt"} <= set(_columns(db, "settlement_receipts"))),
 }
 
 # Keep the existing ledger inspection API on the same registry.
@@ -392,6 +399,8 @@ def apply(db):
                     statement = ""
             if statement.strip():
                 raise RuntimeError("Incomplete database migration statement")
+        if version == 20 and not _effect_visible(db, version, _tables(db), _indexes(db)):
+            raise RuntimeError("Incomplete call settlement migration")
         if version == 19 and not _effect_visible(db, version, _tables(db), _indexes(db)):
             raise RuntimeError("Incomplete core algorithms migration")
         if version == 18 and not _effect_visible(db, version, _tables(db), _indexes(db)):

@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from . import settlement
 from .adapters import detect
 from .agent import CodexAgent
 from .config import BUILTIN_PROVIDERS, DEFAULTS, InvalidDeploymentHealth, compatibility, fingerprint, merge, relative_path, validate, validate_legacy_schedule, within_hours
@@ -772,6 +773,8 @@ class Runtime(Maintenance):
                 # 检查与重排同事务：取消中的 worker 仍靠任务状态接收停止信号。
                 if db.execute("SELECT 1 FROM runs WHERE task=? AND ended IS NULL", (prior["id"],)).fetchone():
                     return prior["id"]
+                if settlement.held(db, prior["id"]):
+                    return prior["id"]
                 if prior["state"] in ["queued", "planning", "executing", "evaluating", "waiting_budget"]:
                     if prior["state"] == "queued":
                         db.execute("UPDATE tasks SET priority=max(priority,?) WHERE id=?", (priority, prior["id"]))
@@ -801,9 +804,11 @@ class Runtime(Maintenance):
         self.wake.set()
         return task
 
-    def retry(self, task, reason=None, force=False, *, candidate_review=None, review_revision=None):
+    def retry(self, task, reason=None, force=False, *, candidate_review=None, review_revision=None, run_once=False):
         from .task_lifecycle import intervention_reason
         intervention_reason(reason)
+        if type(run_once) is not bool:
+            raise ValueError("run_once must be a boolean")
         if type(force) is not bool:
             raise ValueError("force must be a boolean")
         if candidate_review is not None:
@@ -814,10 +819,14 @@ class Runtime(Maintenance):
             row = db.execute("SELECT * FROM tasks WHERE id=?", (task,)).fetchone()
             if not row:
                 raise ValueError("This task cannot be retried")
-            # 归档冻结与入队写入必须同事务判定，避免归档后留下隐藏队列。
-            self.require_active_project(row["project"])
+            # An in-flight intent can still receive a definitive response.
             if db.execute("SELECT 1 FROM runs WHERE task=? AND ended IS NULL", (task,)).fetchone():
                 raise ValueError("Wait for the active run to finish stopping before retrying or supplementing this task")
+            settlement.require_clear(db, task)
+            # 归档冻结与入队写入必须同事务判定，避免归档后留下隐藏队列。
+            owner = self.require_active_project(row["project"])
+            if run_once and (not owner["paused"] or row["source"].startswith("system_")):
+                raise ValueError("Single-task authorization requires a paused project and a non-system task")
             if candidate_review is not None:
                 from .maintenance_evidence import full_sha
                 from .delivery_approval import records_for
@@ -837,19 +846,10 @@ class Runtime(Maintenance):
             if force and row["source"] != "system_evolve":
                 raise ValueError("A forced retry is only available for evolution tasks")
             # 排队中的任务无论处于正常队列还是失败/额度退避期，都允许手动提前。
-            scheduled_retry = row["state"] == "queued" and row["available"] > time.time()
+            scheduled_retry = row["state"] == "queued" and (run_once or row["available"] > time.time())
             if not scheduled_retry and row["state"] not in ["failed", "blocked", "waiting_budget", "interrupted", "cancelled", "insufficient_evidence", "deferred", "rejected", "expired", "obsolete"]:
                 raise ValueError("This task cannot be retried")
-            # 重试要求全新验证；同事务撤销旧候选与尚未领取的批准任务，保留已交付回执。
-            now = time.time()
-            db.execute("UPDATE tasks SET state='cancelled',updated=? WHERE project=? "
-                       "AND source='system_publish' AND state='queued' AND body IN "
-                       "(SELECT id FROM runs WHERE task=? AND state='awaiting_approval')",
-                       (now, row["project"], task))
-            db.execute("UPDATE runs SET state='superseded' WHERE task=? AND state='awaiting_approval'", (task,))
-            # 手动重试代表用户明确要求重新验证：清零基础设施退避计数，瞬时故障仍可自动重试。
-            db.execute("UPDATE tasks SET state='queued',available=0,infra_retries=0,cooldown_waits=0,attempts=0,budget_waits=0,updated=? WHERE id=?", (now, task))
-            db.execute("DELETE FROM settings WHERE key=?", ("dependency-review:" + task,))
+            now = self._queue_retry(db, row)
             if force:
                 # 明确的人工重试凭据：只被下一次实验读取一次，不能成为永久绕过去重的开关。
                 db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",
@@ -859,8 +859,38 @@ class Runtime(Maintenance):
                        (row["project"], encode({"task": task, "reason": reason,
                         "before": {"state": row["state"], "attempts": row["attempts"], "available": row["available"]},
                         "after": {"state": "queued", "attempts": 0, "available": 0}, "force": force,
+                        **({"run_once": True} if run_once else {}),
                         **({"candidate_review": candidate_review} if candidate_review else {})}), now))
+            db.commit()
+            if run_once:
+                self._single_goals.setdefault(row["project"], {})[task] = now
         self.wake.set()
+
+    @staticmethod
+    def _queue_retry(db, row):
+        task = row["id"]
+        # 重试要求全新验证；同事务撤销旧候选与尚未领取的批准任务，保留已交付回执。
+        now = time.time()
+        db.execute("UPDATE tasks SET state='cancelled',updated=? WHERE project=? "
+                   "AND source='system_publish' AND state='queued' AND body IN "
+                   "(SELECT id FROM runs WHERE task=? AND state='awaiting_approval')",
+                   (now, row["project"], task))
+        db.execute("UPDATE runs SET state='superseded' WHERE task=? AND state='awaiting_approval'", (task,))
+        # 手动重试代表用户明确要求重新验证：清零基础设施退避计数，瞬时故障仍可自动重试。
+        db.execute("UPDATE tasks SET state='queued',available=0,infra_retries=0,cooldown_waits=0,attempts=0,budget_waits=0,updated=? WHERE id=?", (now, task))
+        db.execute("DELETE FROM settings WHERE key=?", ("dependency-review:" + task,))
+        return now
+
+    def resolve_settlement(self, **request):
+        with self.dispatch_lock, self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            receipt, grant = settlement.resolve(self, db, request)
+            db.commit()
+            if grant:
+                project, task, version = grant
+                self._single_goals.setdefault(project, {})[task] = version
+        self.wake.set()
+        return receipt
 
     def revise_task(self, task, supplement, reason=None, request_id=None):
         from .task_lifecycle import intervention_reason
@@ -884,6 +914,8 @@ class Runtime(Maintenance):
             # 归档项目不接受需求写入，恢复后才允许明确操作。
             self.require_active_project(row["project"])
             active = db.execute("SELECT id FROM runs WHERE task=? AND ended IS NULL", (task,)).fetchone()
+            if not active:
+                settlement.require_clear(db, task)
             if active and (row["state"] not in ["planning", "executing", "evaluating"] or
                            db.execute("SELECT 1 FROM settings WHERE key=?", ("run-stop:" + active["id"],)).fetchone()):
                 raise ValueError("Wait for the active run to finish stopping before retrying or supplementing this task")
@@ -1015,7 +1047,7 @@ class Runtime(Maintenance):
                 with self.store.connect() as db:
                     db.execute("BEGIN IMMEDIATE")
                     latest = provider_retry_run(db, task["id"], owner)
-                    if latest != run:
+                    if latest != run or settlement.held(db, task["id"]):
                         continue
                     count += db.execute(
                         "UPDATE tasks SET state='queued',available=0,infra_retries=0,cooldown_waits=0,updated=? "
@@ -1820,7 +1852,7 @@ class Runtime(Maintenance):
                     rows = self.store.query(
                         "SELECT tasks.id,tasks.updated,(" + self.store.ready_clause() + ") AS ready "
                         "FROM json_each(?) grants JOIN tasks ON tasks.id=grants.value "
-                        "WHERE tasks.project=? AND source='goal' AND state='queued' AND NOT EXISTS "
+                        "WHERE tasks.project=? AND source NOT LIKE 'system_%' AND state='queued' AND NOT EXISTS "
                         "(SELECT 1 FROM settings WHERE key='project-archived:'||tasks.project) "
                         "ORDER BY tasks.created,tasks.id", (time.time(), encode(list(grants)), identifier))
                     rows = [row for row in rows if grants.get(row["id"]) == row["updated"]]
@@ -1854,7 +1886,7 @@ class Runtime(Maintenance):
                 target = project.get("_single_goal")
                 if project["paused"] and not target:
                     continue
-                selection = " AND id=? AND updated=? AND source='goal'" if target else ""
+                selection = " AND id=? AND updated=? AND source NOT LIKE 'system_%'" if target else ""
                 task = self.store.one("SELECT min(created) AS oldest FROM tasks WHERE project=? AND " +
                                       self.store.ready_clause() + source_filter + selection,
                                       (project["id"], now, *(target or ())))
@@ -1959,30 +1991,42 @@ class Runtime(Maintenance):
                         except Exception:
                             logging.getLogger(__name__).warning(
                                 "Fair ledger failure event could not be recorded", exc_info=True)
+                    # ThreadPoolExecutor can enqueue work and then fail to start a thread.
+                    # The ticket makes a delayed start and a refund mutually exclusive.
+                    ticket = concurrent.futures.Future()
+
+                    def admitted(worker_run, gate=ticket):
+                        if gate.set_running_or_notify_cancel():
+                            return self.process(worker_run)
+
                     try:
-                        future = self.pool.submit(self.process, run)
+                        future = self.pool.submit(admitted, run)
                     except Exception:
-                        # 准入失败不是任务尝试：claim 已经自增 attempts，这里必须归还，
-                        # 否则一次线程/内存耗尽就会吃掉任务仅有的自动重试额度（与
-                        # provider 故障路径的归还约定一致）。同时写入退避时间，避免
-                        # 故障持续时每个调度节拍都新建一条 interrupted run。
-                        backoff = time.time() + ADMISSION_BACKOFF_SECONDS
-                        self.store.execute("UPDATE tasks SET attempts=max(0,attempts-1) WHERE id=?",
-                                           (run["task"],))
-                        transitioned = self.store.transition(
-                            run["id"], "interrupted", {"reason": "Worker admission failed"}, True,
-                            task_fields={"state": "queued", "available": backoff})
-                        if transitioned and self.store.one(
-                                "SELECT state FROM tasks WHERE id=?", (run["task"],))["state"] == "queued":
-                            self.store.event("infrastructure_retry",
-                                             "Worker pool rejected submission; retry scheduled",
-                                             run["project"], run["id"],
-                                             {"code": "admission", "retry_at": backoff})
+                        if ticket.cancel():
+                            self._refund_admission(run)
                         raise
                     with self._futures_lock:
                         self.futures.add(future)
                         self._future_runs[future] = run["id"]
                     future.add_done_callback(lambda _: self.wake.set())
+
+    def _refund_admission(self, run):
+        backoff = time.time() + ADMISSION_BACKOFF_SECONDS
+        if not self.store.transition(run["id"], "interrupted", {"reason": "Worker admission failed"},
+                                     True, admission_backoff=backoff):
+            return
+        # Only the exact version written by this transition may inherit the grant.
+        row = self.store.one(
+            "SELECT t.updated FROM tasks t JOIN runs r ON r.task=t.id JOIN projects p ON p.id=t.project "
+            "WHERE r.id=? AND r.state='interrupted' AND t.state='queued' AND t.updated=r.ended "
+            "AND t.available=? AND p.paused=? AND NOT EXISTS "
+            "(SELECT 1 FROM settings WHERE key='project-archived:'||t.project)",
+            (run["id"], backoff, int(bool(run.get("_single_goal")))))
+        if row:
+            if run.get("_single_goal"):
+                self._single_goals.setdefault(run["project"], {})[run["task"]] = row["updated"]
+            self.store.event("infrastructure_retry", "Worker pool rejected submission; retry scheduled",
+                             run["project"], run["id"], {"code": "admission", "retry_at": backoff})
 
     def queue_postprocess(self, run):
         key = 'postprocess:' + run['id']
@@ -2948,6 +2992,12 @@ class Runtime(Maintenance):
                                  run["project"], run["id"], {"failure": problem})
                 logging.getLogger(__name__).exception("Candidate post-processing failed: %s", run["id"])
                 return
+            with self.store.connect() as db:
+                hold = settlement.held(db, run["task"])
+            if hold or problem["code"] == "settlement_unknown":
+                problem = settlement.blocked_failure(hold) if hold else problem
+                self.store.transition(run["id"], "blocked", {"reason": problem["detail"], "failure": problem}, True)
+                return
             state = "waiting_budget" if problem["code"] == "budget" else "blocked"
             task = self.store.one("SELECT * FROM tasks WHERE id=?", (run["task"],))
             task_fields = {}
@@ -3250,7 +3300,9 @@ class Runtime(Maintenance):
                                 break
                     if prior:
                         reason = "retained"
-                        if prior["state"] == "merged":
+                        if settlement.held(db, prior["id"]):
+                            reason = "manual_review_wait"
+                        elif prior["state"] == "merged":
                             reason = "reported_recurrence"
                         elif prior["state"] in REDISCOVERABLE_STATES:
                             last = db.execute("SELECT result FROM runs WHERE task=? ORDER BY started DESC,rowid DESC LIMIT 1",

@@ -1,6 +1,7 @@
 """Project-scoped read models; pagination cannot hide another project's work."""
 import json
 from .store import decode_object, decode_evidence
+from .settlement import CODE_SQL
 
 
 ACTIVE = ["queued", "planning", "executing", "evaluating", "pr_open", "releasing", "deploying"]
@@ -28,7 +29,7 @@ def list_columns(store):
     """列表列裁剪：正文与证据只在详情接口下发，避免每次轮询重复传输整页任务原文。"""
     names = [row["name"] for row in store.query("PRAGMA table_info(tasks)")]
     return ", ".join(["tasks." + name for name in names if name not in DETAIL_ONLY] +
-                     ["tasks.decision_reason", "tasks.display_state"])
+                     ["tasks.decision_reason", "tasks.display_state", CODE_SQL])
 
 
 def records(store, project=None, limit=50, offset=0, group="all", include_system=True):

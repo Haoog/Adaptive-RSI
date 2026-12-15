@@ -3,6 +3,7 @@ import json
 import os
 import time
 
+from .settlement import CallSettlement
 from .agent import SCHEMAS, validate_output
 from .cli_worker import cli_home, print_binary, run_print
 from .engine_adapters import CLAUDE_TOKEN, WRITE_ROLES, engine_for
@@ -32,11 +33,13 @@ def invoke(store, role, prompt, workspace, project, run, config, route, cancel, 
             "--disallowedTools", "Bash,Agent,mcp__*",
             "--json-schema", json.dumps(schema, separators=(",", ":"))]
     call = store.reserve_call(project, run, role, route, config)
+    settlement = CallSettlement(store, call)
     started = time.monotonic()
     try:
         store.event("model", role + ": claude_code / " + route["model"], project, run,
                     {"event_granularity": adapter.events})
         with cli_home(workspace) as home:
+            settlement.start()
             result, cancelled = capture_cancel(
                 run_print, store, run, role, argv, workspace, home, config, cancel=cancel, protected=protected,
                 environment={CLAUDE_TOKEN: token, "CLAUDE_CONFIG_DIR": str(home / ".claude"),
@@ -52,8 +55,6 @@ def invoke(store, role, prompt, workspace, project, run, config, route, cancel, 
             envelope = None
         usage = native_usage("anthropic", envelope)
         store.record_usage(call, run, usage, time.monotonic() - started)
-        if usage is not None or isinstance(envelope, dict) and envelope.get("type") == "result":
-            store.execute("UPDATE calls SET remote_attempt=1 WHERE id=?", (call,))
         if cancelled:
             raise cancelled
         problem = cli_failure("Claude Code", {**result, "stdout": ""})
@@ -63,6 +64,7 @@ def invoke(store, role, prompt, workspace, project, run, config, route, cancel, 
             raise ModelFailure("Claude Code returned invalid JSON", "tool_format")
         if envelope.get("is_error") or envelope.get("subtype", "success") != "success":
             raise ModelFailure("Claude Code did not complete the request", "execution")
+        settlement.finish(provider_id=envelope.get("request_id"))
         try:
             data = envelope["structured_output"] if "structured_output" in envelope else json.loads(envelope["result"])
             validate_output(data, schema)
@@ -72,5 +74,5 @@ def invoke(store, role, prompt, workspace, project, run, config, route, cancel, 
     except Exception as exc:
         if write:
             exc.fallback_allowed = False
-        store.execute("UPDATE calls SET state='failed',seconds=? WHERE id=?", (time.monotonic() - started, call))
+        settlement.failed(exc, time.monotonic() - started)
         raise

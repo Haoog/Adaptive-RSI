@@ -207,6 +207,8 @@ def execute(runtime, project, tasks, action, request=None, preview=True, expecte
                 current = db.execute("SELECT * FROM tasks WHERE id=? AND project=?", (rows[0]["id"], project)).fetchone()
                 if current is None:
                     raise ValueError("Batch task not found in project")
+                from .settlement import require_clear
+                require_clear(db, current["id"])
                 current = dict(current)
                 verified = split_preview(runtime.store, current, project, db=db)
                 if verified["revision"] != expected:

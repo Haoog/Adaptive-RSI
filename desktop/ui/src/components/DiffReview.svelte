@@ -1,4 +1,5 @@
 <script lang="ts">
+  import SettlementReview from './SettlementReview.svelte'
   import { onMount } from 'svelte'
   import { api, openPR, RequestError } from '../lib/api'
   import { errorText, type Words } from '../lib/i18n'
@@ -43,6 +44,7 @@
       const run = await api<Run>(runPath(id))
       if (run.id !== id || run.project !== project) throw Error('runtime_changed')
       snapshot = run
+      if (run.settlement || (!run.candidate_review?.patch_hash && ['failed','interrupted'].includes(run.state))) return
       const current = run.candidate_review
       if (!current?.revision || current.run_id !== id) throw Error('patch_changed')
       const [index, patch] = await Promise.all([
@@ -83,7 +85,7 @@
   async function write() {
     const run = snapshot
     const authorization = grant, reviewed = review
-    if (!run || busy || loading || !action || saved || (action === 'retry' && sensitive)) return
+    if (!run || busy || loading || !action || saved || run.settlement || (action.startsWith('retry') && sensitive)) return
     if ((action === 'deliver' && !authorization) || (action === 'static_review' && !reviewed)) return
     busy = true
     error = ''
@@ -103,7 +105,7 @@
         if (action === 'revise') {
           if (submitted !== note) { submitted = note; request = crypto.randomUUID() }
           await api('task/revise',{task,supplement:note,request_id:request})
-        } else if (action === 'retry') await api('retry',{task})
+        } else if (action === 'retry' || action === 'retryOnce') await api('retry',{task,...(action === 'retryOnce' ? {run_once:true} : {})})
         else if (action === 'cancel') await api('cancel',{task,cascade:false,revision:cancelRevision})
       }
       action = ''
@@ -175,7 +177,13 @@
       {/key}
     </div>
   {/if}
-  {#if snapshot && layers}
+  {#if snapshot?.settlement}
+    {#if snapshot.settlement.run === id}
+      <SettlementReview {t} task={snapshot.task} receipt={snapshot.settlement} bind:busy
+        allowOnce={paused && !!snapshot.task_status && !snapshot.task_status.source.startsWith('system_') && taskState !== 'cancelled'}
+        onSaved={() => {dialog.close(); onChange()}}/>
+    {:else}<p class="warning">{t.reviewAgain}</p>{/if}
+  {:else if snapshot && layers}
     {#if candidate?.kind === 'replay'}
       <div class="review-box">
         <small>{t.baseline}　<code>{candidate.base}</code></small>
@@ -246,6 +254,9 @@
       <div class="toolbar">
         {#if !sensitive}<button class="primary" disabled={!grant} onclick={() => prepare('deliver')}>{t.approvalPR}</button>{/if}
         <button disabled={!mutable || busy} onclick={() => prepare('revise')}>{t.revise}</button>
+        {#if paused && retryable && !sensitive && !snapshot.task_status?.source.startsWith('system_')}
+          <button disabled={busy || loading} onclick={() => prepare('retryOnce')}>{t.retryOnce}</button>
+        {/if}
         {#if !sensitive}<button disabled={!retryable || busy || loading} onclick={() => prepare('retry')}>{t.retry}</button>{/if}
         <button disabled={busy || !['queued','planning','executing','evaluating','blocked','waiting_budget','deferred','insufficient_evidence','failed','interrupted','awaiting_approval'].includes(taskState)}
           onclick={() => prepare('cancel')}>{t.cancelTask}</button>
@@ -255,7 +266,7 @@
           {#if action === 'revise'}<textarea bind:value={note} rows="3" maxlength="10000" placeholder={t.supplement} aria-label={t.supplement}></textarea>
           {:else if action === 'cancel'}<p>{t.cancelHint} · {affected}</p>
           {:else if action === 'deliver'}<p>{t.approvalHint} · {grant?.revision}</p>
-          {:else}<p>{t.retry} · {snapshot.task}</p>{/if}
+          {:else}<p>{action === 'retryOnce' ? t.retryOnce : t.retry} · {snapshot.task}</p>{/if}
           <div class="toolbar">
             <button disabled={busy} onclick={() => action = ''}>{t.cancel}</button>
             <button class="primary" disabled={busy || loading || action === 'deliver' && !grant || action === 'revise' && !note.trim()} onclick={write}>{t.confirmAction}</button>
