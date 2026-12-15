@@ -20,9 +20,10 @@ def latest_run_id(db, task):
 
 
 def task_version(task):
-    # Hash the complete stored row, including updated. Some writers can change
-    # requirements or queue fields without advancing the wall clock.
-    return fingerprint(dict(task))
+    # Hash requirement and execution state, excluding orthogonal queue-ordering
+    # edits (urgency/updated from /api/task/schedule) so saving queue settings
+    # in the same dialog does not falsely conflict with a requirement supplement.
+    return fingerprint({k: v for k, v in dict(task).items() if k not in ("urgency", "updated")})
 
 
 def check_version(db, row, expected_run_id, task_revision):
