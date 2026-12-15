@@ -726,7 +726,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
     options = hypothesis_search if hypothesis_search is not None else run.get("_hypothesis_search", {})
     trial = run.get("_solver_arm") if experiment else None
     if experiment and (trial or policy.hypothesis_limit == 2 or policy.review_mode == "cross_model_counterexample"
-                       or options or run.get("_hypothesis_search")):
+                       or policy.memory_drop_prob > 0 or options or run.get("_hypothesis_search")):
         from .evolution import FrozenCase, FrozenSolverArm
         frozen = run.get("_frozen_case")
         if (solver_policy is None or not isinstance(frozen, FrozenCase) or not isinstance(trial, FrozenSolverArm)
@@ -750,14 +750,15 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
         with bounded_calls(run["id"], budget.ceiling) if budget else contextlib.nullcontext():
             return _execute_candidate(runtime, run, project, task, source, base, directory, workspace, strategies,
                                       experiment, experiment_skills, baseline_ids, config, policy, options, dual,
-                                      cross, budget)
+                                      cross, budget, sealed_trial=trial is not None)
     except CallLimitExceeded as exc:
         return {"decision": "insufficient_evidence", "reason": str(exc),
                 "hypothesis_search": {"gate": {"decision": "stop_budget", "reason": "insufficient_budget"}}}
 
 
 def _execute_candidate(runtime, run, project, task, source, base, directory, workspace, strategies, experiment,
-                       experiment_skills, baseline_ids, config, policy, options, dual, cross, budget):
+                       experiment_skills, baseline_ids, config, policy, options, dual, cross, budget, *,
+                       sealed_trial=False):
     def cancelled():
         return runtime.is_cancelled(run) or bool(budget and budget.expires and time.monotonic() >= budget.expires)
 
@@ -928,6 +929,7 @@ def _execute_candidate(runtime, run, project, task, source, base, directory, wor
     policy_id = None
     if branch and not experiment and task["source"] in ("goal", "issue", "inspection", "rollback"):
         policy_id = memory_policy_id(runtime.store, project["id"], run["id"], policy, config)
+    active_drop = policy.memory_drop_prob if (sealed_trial if experiment else policy_id) else 0.
 
     def knowledge_context(paths, stage, target=None):
         if not branch:
@@ -935,17 +937,20 @@ def _execute_candidate(runtime, run, project, task, source, base, directory, wor
         items = knowledge.retrieve(project["id"], branch, target or workspace, paths, search_text,
                                    repository=source, base=base, persist=not (stage == "review" or experiment),
                                    **({"frozen_rows": frozen_knowledge["facts"]} if experiment else {}))
-        if experiment:
+        if experiment and not active_drop:
             return {"project_knowledge": items} if items else {}
-        # Assign once per run. Cache hits are never counted as actual interventions.
+        # Assign once per run or sealed solver trial arm. Cache hits are never
+        # counted as interventions, and trial arms never write production rows.
         for item in items:
             if item["id"] not in assignments:
                 _, rows = select_memories_with_attribution(
                     [{**item, "token_cost": (len(encode(item).encode()) + 3) // 4}],
-                    drop_prob=policy.memory_drop_prob if policy_id else 0.)
-                assignments[item["id"]] = rows[0]
-        kept = [i for i in items if assignments[i["id"]]["selected"]]
-        stage_items[stage] = [i["id"] for i in items]
+                    drop_prob=active_drop)
+                if rows:
+                    assignments[item["id"]] = rows[0]
+        kept = [i for i in items if assignments.get(i["id"], {}).get("selected")]
+        if not experiment:
+            stage_items[stage] = [i["id"] for i in items if i["id"] in assignments]
         return {"project_knowledge": kept} if kept else {}
 
     def invoke_with_knowledge(stage, data, prompt, *, target=None, **kwargs):

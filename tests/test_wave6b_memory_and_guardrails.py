@@ -352,3 +352,53 @@ class MemoryTest(LiveProject):
                 knowledge.record_memory_outcome(self.store, run, 0)
         effect = knowledge.estimate_memory_utility(self.store, self.project, item)
         self.assertEqual((effect["sample_count"], effect["dropped"], effect["utility"]), (1, 1, None))
+
+    def test_sealed_solver_trial_applies_memory_dropout_without_production_exposures(self):
+        from unittest.mock import patch
+        from tests.test_runtime import CHECKS
+        mandatory_id = self.fact()
+        optional_id = self.optional("optional-drop-note")
+        cutoff = int(git(self.repo, "show", "-s", "--format=%ct", self.sha)) - 5
+        self.store.execute("UPDATE project_knowledge SET created=?,updated=? WHERE project=?",
+                           (cutoff, cutoff, self.project))
+        self.runtime.configure({"checks": CHECKS, "limits": {"retries": 0}, "evolution": {"enabled": False}}, self.project)
+        self.runtime.pause(self.project, False)
+        config = self.runtime.config(self.project)
+        task_id = self.store.add_task(self.project, "goal", "solver-drop", "Fix addition in calculator.py")
+        self.run_row(task_id, "solver-drop-run", "planning", {}, ended=False)
+        run = self.store.one("SELECT * FROM runs WHERE id='solver-drop-run'")
+        run["config"] = encode(config)
+        # Unsealed experiment must reject non-zero memory_drop_prob.
+        unsealed_dir = self.root / "unsealed-drop"
+        unsealed_ws = snapshot(self.repo, unsealed_dir / "workspace", self.sha)
+        with self.assertRaisesRegex(ValueError, "separately frozen search assignment"):
+            self.runtime.execute_candidate(
+                self.runtime.new_trial_context(run), self.runtime.project(self.project),
+                self.store.one("SELECT * FROM tasks WHERE id=?", (task_id,)),
+                self.repo, self.sha, unsealed_dir, unsealed_ws, [], experiment=True,
+                solver_policy=SolverPolicy(memory_drop_prob=.15))
+        # Sealed run_solver_pair exercises dropout on optional knowledge in candidate arm,
+        # keeps mandatory rules, and never records production memory_exposures.
+        prompts_by_arm = {}
+        real_invoke = self.runtime.invoke
+        def capture(role, prompt, workspace, active_run, **kwargs):
+            if role == "planning":
+                arm_name = workspace.parent.name
+                prompts_by_arm[arm_name] = prompt
+            return real_invoke(role, prompt, workspace, active_run, **kwargs)
+        spec = {"task": "Fix addition in calculator.py", "base": self.sha, "source": "real",
+                "checks": CHECKS, "repository": str(self.repo), "overlay": None}
+        case = {"id": "case-drop", "family": "drop-family", "split": "validation"}
+        self.store.execute("INSERT INTO cases VALUES (?,?,?,?,?,0,1)",
+                           (case["id"], self.project, case["family"], case["split"], encode(spec)))
+        # Force rng.random() >= 0.85 so drop_prob=0.15 drops the optional item deterministically.
+        with patch.object(self.runtime, "invoke", side_effect=capture), \
+             patch("adaptive_rsi.knowledge.random.SystemRandom.random", return_value=0.95):
+            Evolution(self.runtime).run_solver_pair(
+                run, self.runtime.project(self.project), case, spec, 0, [], self.root / "solver-drop-trials",
+                "cand-drop", config, solver_policy=SolverPolicy(memory_drop_prob=.15))
+        self.assertIn(optional_id, prompts_by_arm["stable"])
+        self.assertIn(mandatory_id, prompts_by_arm["stable"])
+        self.assertNotIn(optional_id, prompts_by_arm["candidate"])
+        self.assertIn(mandatory_id, prompts_by_arm["candidate"])
+        self.assertEqual(self.store.query("SELECT * FROM memory_exposures"), [])
