@@ -680,8 +680,8 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
     decides relevance, ordering and the count/character limits.
 
     ``baseline_ids`` selects the existing skills for this arm before retrieval.
-    The host can pass a solver policy and search options directly or freeze them on
-    a claimed run as _solver_policy and _hypothesis_search. No model output or task
+    The host passes the frozen solver policy explicitly. Search options are
+    reserved for controlled experiments. No model output or task
     override grants budget. B needs h2, economics and a host-observed falsifier or
     repeated failure. memory_drop_prob opts into once-per-run attribution.
     """
@@ -692,12 +692,14 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
     if not isinstance(config, dict):
         config = {}
     from .solver_policy import SolverPolicy
-    policy = solver_policy if solver_policy is not None else run.get("_solver_policy")
-    if policy is not None and not isinstance(policy, SolverPolicy):
+    policy = solver_policy if solver_policy is not None else SolverPolicy()
+    if not isinstance(policy, SolverPolicy):
         policy = SolverPolicy.from_dict(policy)
     options = hypothesis_search if hypothesis_search is not None else run.get("_hypothesis_search", {})
-    dual = bool(policy and policy.hypothesis_limit == 2 or options.get("h2")) and task["source"] != "rollback"
-    cross = bool(policy and policy.review_mode == "cross_model_counterexample" or options.get("counterexample"))
+    if policy.memory_drop_prob and "memory_drop_prob" not in options:
+        options = {**options, "memory_drop_prob": policy.memory_drop_prob}
+    dual = bool(policy.hypothesis_limit == 2 or options.get("h2")) and task["source"] != "rollback"
+    cross = bool(policy.review_mode == "cross_model_counterexample" or options.get("counterexample"))
     if experiment and (dual or cross):
         raise ValueError("Paired experiments require a separately frozen search assignment")
     runner = None
@@ -833,8 +835,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                 for item in runtime.store.setting("prs:" + project["id"], [])[:20]
                 if isinstance(item, dict)]
     planning_config, _ = _stage_config(config, "planning")
-    if policy:
-        planning_config["solver_policy"] = policy.to_dict()
+    planning_config["solver_policy"] = policy.to_dict()
     extra = experiment_skills if experiment else None
     # Filter superseded skills before ranking so they cannot consume a slot or
     # the character budget of a skill that production would actually retrieve.
@@ -927,14 +928,14 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                   for attempt in context["previous_attempts"] for failure in attempt.get("structured_failures", ())
                   for frame in failure["frames"])
     # The implementation snapshot is depth one. Only the host reads prior history.
-    retrieval = {}
-    if policy:
-        weights = {"balanced": {}, "bm25_heavy": {"bm25": 2.}, "graph_heavy": {"graph": 2.2},
-                   "cochange_boost": {"co_change": 1.2}}
-        retrieval = {"retrieval_weights": weights[policy.retrieval_weights], "graph_hops": policy.graph_hops}
-    context["code_map"] = code_map(workspace, search_text, limit=policy.context_budget if policy else 12,
-                                   evidence=cited, **retrieval,
-                                   base_sha=base, tracebacks=traces, history_workspace=source)
+    weights = {"balanced": {}, "bm25_heavy": {"bm25": 2.}, "graph_heavy": {"graph": 2.2},
+               "cochange_boost": {"co_change": 1.2}}
+    context["code_map"] = code_map(workspace, search_text, limit=policy.context_budget,
+                                   retrieval_weights=weights[policy.retrieval_weights], graph_hops=policy.graph_hops,
+                                   evidence=cited, base_sha=base, tracebacks=traces, history_workspace=source)
+    if not experiment:
+        from .adaptive_routing import baseline_features
+        run["_difficulty_context"] = baseline_features(context["code_map"], task, checks, context["previous_attempts"])
     saved_plan = None
     if task["source"] == "rollback":
         try:
@@ -1143,10 +1144,9 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                                  **({"implementation": implementation_knowledge} if implementation_knowledge else {}),
                                  "plan": plan, "acceptance_hash": acceptance["hash"] if acceptance else None,
                                  "test_first": test_first, "checks": checks})
-    if policy or dual or cross:
-        first = options.get("h1")
-        candidate_key = fingerprint([candidate_key, plan_key, first.to_dict() if hasattr(first, "to_dict") else first,
-                                     dual, cross])
+    first = options.get("h1")
+    candidate_key = fingerprint([candidate_key, plan_key, first.to_dict() if hasattr(first, "to_dict") else first,
+                                 dual, cross])
     replay_sources = {}
 
     def record_replay_source(stage, source):
@@ -1538,20 +1538,26 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
 
         if not dual:
             return attempt(graph, workspace, baseline, candidate_key, saved_candidate, saved_implementation)
-        h1 = options.get("h1") or Hypothesis(
-            "H1", tuple(original_scope), plan["reason"], tuple(plan.get("value", {}).get("evidence", ())),
-            proposed_scope=tuple(original_scope))
-        h2 = options.get("h2")
-        if isinstance(h1, dict):
+        h1, h2 = options.get("h1"), options.get("h2")
+        if h1 is None:
+            evidence = tuple(e for e in (plan.get("value") or {}).get("evidence", ()) if e.strip())
+            if evidence and re.search(r"[^\W_]", plan["reason"]):
+                h1 = Hypothesis("H1", tuple(original_scope), plan["reason"], evidence,
+                                proposed_scope=tuple(original_scope))
+        elif isinstance(h1, dict):
             h1 = Hypothesis(**h1)
+        if not h1 or not h1.supporting_evidence:
+            gate = {"decision": "fix_first", "reason": "missing_h1_evidence"}
+            runtime.store.event("hypothesis_gate", "Using the approved plan without a supported first hypothesis",
+                                project["id"], run["id"], gate)
+            first = attempt(graph, workspace, baseline, candidate_key, saved_candidate, saved_implementation)
+            return {**first, "hypothesis_search": {"branch": "A", "gate": gate}} if first else first
         if isinstance(h2, dict):
             h2 = Hypothesis(**h2)
         controller = DualHypothesisController()
         sessions = SessionTree(runtime.store, run["id"])
         root = sessions.append("baseline", {"base": base, "plan": plan_key}, role="system")
         sessions.append("hypothesis", {"hypothesis_id": h1.hypothesis_id}, role="system")
-        if not h1.supporting_evidence:
-            raise ValueError("The first hypothesis requires baseline evidence")
         first = attempt(graph, workspace, baseline, candidate_key, saved_candidate, saved_implementation, h1)
         if not first:
             return first
@@ -1559,7 +1565,10 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                                   falsified=options.get("root_falsified") is True)
         sessions.append("verdict", {"decision": observed["status"]}, role="system")
         economics = options.get("economics")
-        gate = controller.should_branch(observed, **economics) if economics else {"decision": "stop_budget"}
+        if not h2 or not economics:
+            gate = {"decision": "stop_budget", "reason": "missing_h2" if not h2 else "missing_economics"}
+        else:
+            gate = controller.should_branch(observed, **economics)
         if gate["decision"] != "branch_second" or not h2:
             controller.record_selection(graph, task["id"], [("A", h1, observed)],
                                         "A" if first["decision"] == "pass" else None)

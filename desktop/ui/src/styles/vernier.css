@@ -326,8 +326,9 @@ textarea { font: inherit; font-size: 13px; display: block; width: 100%; color: v
 .film-grid { position: relative; margin: 14px auto }
 .film-grid path { fill: none; stroke: var(--muted); stroke-width: 1.3 }
 .film-grid path.retired { stroke: var(--muted); stroke-dasharray: 4 4; opacity: .55 }
+.film-grid path.rollback { stroke: var(--ice); stroke-dasharray: 2 3 }
 .film-grid .vertex.retired { color: var(--muted) }
-.vertex .policy-badge { padding: 3px 6px; border: 1px solid var(--edge); border-radius: 4px; white-space: nowrap }
+.vertex .policy-badge { font-family: inherit; font-size: 12px; padding: 3px 6px; border: 1px solid var(--edge); border-radius: 4px; white-space: nowrap }
 .ledgers { display: grid; grid-template-columns: repeat(auto-fit,minmax(170px,1fr)); gap: 1px; background: var(--edge); margin-top: 14px }
 .ledgers > div, .route-decision { padding: 12px; background: var(--sunken) }
 .ledgers b { display: block; margin-block: 4px; font: 18px var(--mono) }

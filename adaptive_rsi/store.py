@@ -1685,6 +1685,10 @@ class Store:
                 result["pipeline_passed"] = True
             db.execute("UPDATE runs SET state=?,result=?,ended=? WHERE id=?",
                        (state, encode(result or {}), now if terminal else None, run))
+            if terminal and state == "awaiting_approval":
+                # Passing fixed checks is an observation, never a routing vote or human adoption.
+                from .adaptive_routing import settle_difficulty
+                settle_difficulty(db, row["project"], run, "verified")
             if terminal and state in ("failed", "rejected", "merged", "reverted", "pr_closed"):
                 from .adaptive_routing import observe_terminal
                 label = {"failed": "verification_failed", "pr_closed": "rejected"}.get(state, state)

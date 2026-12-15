@@ -175,7 +175,8 @@ class FrontierTest(Project):
         a, b = policy("a", self.project), replace(policy("b", self.project, cost=.5), parent_id="a")
         c = replace(policy("c", self.project, quality=1, latency=40), kind="routing")
         self.assertEqual(select_parents([a, b, c], evaluate_frontier([a, b, c]), "a")[0], "a")
-        self.assertEqual(set(select_parents([a, b, c], evaluate_frontier([a, b, c]), "a")), {"a", "b", "c"})
+        # A routing policy cannot seed a reflection mutation, even on identical assignments.
+        self.assertEqual(set(select_parents([a, b, c], evaluate_frontier([a, b, c]), "a")), {"a", "b"})
         self.assertTrue(DEFAULTS["evolution"]["auto_promote"])
         for v in (a, b):
             self.assertEqual(archive_policy(self.store, v), "frontier")
@@ -321,8 +322,8 @@ class RoutingTest(Project):
             decision = decide_route(self.project, run, "planning", "unknown", "goal", [route("backup")])
             decision.record(self.store)
             self.store.execute("UPDATE runs SET ended=ended+1 WHERE id=?", (run,))
-            self.store.execute("INSERT INTO calls(id,project,run,state,tokens,usage_known,unit_price,model) "
-                               "VALUES (?,?,?,'completed',1000,1,1,'backup')", (run, self.project, run))
+            self.store.execute("INSERT INTO calls(id,project,run,state,tokens,usage_known,unit_price,model,role,seconds) "
+                               "VALUES (?,?,?,'completed',1000,1,1,'backup','planning',1)", (run, self.project, run))
             self.store.put_setting("routing-execution:" + decision.id, {"call_ids": [run]})
             record_outcome(self.store, self.project, decision.id, won=True, invalid_interruptions=0, reviewer="human:a")
         self.run_row(self.task(), "active", "planning", {}, ended=False)

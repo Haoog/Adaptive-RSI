@@ -1,9 +1,10 @@
 """Deterministic pre-call assignment over the project's frozen primary and fallback."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 import json
+import logging
 import math
 import random
 import re
@@ -38,14 +39,16 @@ class RoutingDecision:
     suggestion: tuple = None
     selected_index: int = None
     fallback_allowed: bool = False
+    reasoning_effort: str = "default"
+    model_version: str = None
 
     def record(self, store, *, policy_id=None, route=None, fallback_reason=None, parent_id=None):
         detail = {"policy_id": policy_id, "routes": [dict(provider=p, model=m, reason=r) for p, m, r in self.excluded],
                   "unknown_rate": self.unknown_rate, "suggestion": None}
         route = route or {}
         detail.update(assigned_route={"provider": self.selected_provider, "model": self.selected_model},
-                      model_version=route.get("model_version") or self.selected_model,
-                      reasoning_effort=route.get("effort", "default"),
+                      model_version=route.get("model_version") or self.model_version or self.selected_model,
+                      reasoning_effort=route.get("reasoning_effort") or route.get("effort") or self.reasoning_effort,
                       fallback_reason=fallback_reason, parent_decision=parent_id,
                       fallback_allowed=self.fallback_allowed, using_fallback=self.reason == "configured_fallback")
         if self.suggestion:
@@ -97,7 +100,8 @@ def fallback_assignment(store, primary, route, reason):
     fallback = replace(primary, id=uid(), selected_provider=route.get("provider", "openai"),
                        selected_model=route["model"], quality_lower_bound=None, expected_cost_usd=None,
                        unknown_rate=None, reason="configured_fallback", suggestion=None, mode="suggestion_only",
-                       selected_index=1, fallback_allowed=False)
+                       selected_index=1, fallback_allowed=False, reasoning_effort=_effort(route),
+                       model_version=route.get("model_version") or route["model"])
     fallback.record(store, route=route, fallback_reason=reason, parent_id=primary.id)
     return fallback
 
@@ -129,17 +133,32 @@ def _model_family(version):
     return re.sub(r"[-_]\d{4}[-_]?\d{2}[-_]?\d{2}$", "", version)
 
 
-def _bucket(history, role, risk, family, provider, version):
+def _effort(route):
+    return route.get("reasoning_effort") or route.get("effort") or "default"
+
+
+def _route_key(provider, version, effort):
+    return provider, version, effort or "default"
+
+
+def _sample_key(row):
+    return _route_key(row.get("provider"), row.get("model_version"), _effort(row))
+
+
+def _bucket(history, role, risk, family, provider, version, effort="default"):
     # A repeated task cannot manufacture independent votes. A known loss survives retries.
     groups = defaultdict(list)
+    key = _route_key(provider, version, effort)
     for row in history:
-        if (row.get("role"), row.get("risk"), row.get("provider")) != (role, risk, provider) or (
-                not row.get("family_id") or _model_family(row.get("model_version") or "") != _model_family(version)):
+        if (row.get("role"), row.get("risk")) != (role, risk) or not row.get("family_id"):
+            continue
+        p, revision, level = _sample_key(row)
+        if (p, level) != (provider, effort or "default") or _model_family(revision or "") != _model_family(version):
             continue
         groups[row["family_id"]].append(row)
     wins = losses = prior_wins = prior_losses = unknown = 0
     for rows in groups.values():
-        exact = [r for r in rows if r.get("task_family") == family and r["model_version"] == version]
+        exact = [r for r in rows if r.get("task_family") == family and _sample_key(r) == key]
         rows = exact or rows
         won = all(r.get("won") is True for r in rows)
         lost = any(r.get("won") is False for r in rows)
@@ -222,7 +241,7 @@ def decide_route(project, run_id, role, risk, task_family, routes, history=(), *
     for i in allowed:
         route = routes[i]
         p, m = route["provider"], route["model"]
-        n, q, unknown = _bucket(history, role, risk, task_family, p, route.get("model_version", m))
+        n, q, unknown = _bucket(history, role, risk, task_family, p, route.get("model_version") or m, _effort(route))
         cost = route.get("expected_cost_usd")
         cost = cost if _valid(cost) else None
         # A forecast may include an explicit retry probability. Live receipts stay marginal.
@@ -268,7 +287,8 @@ def decide_route(project, run_id, role, risk, task_family, routes, history=(), *
     q, cost, unknown = stats.get(selected, (None, None, None))
     return RoutingDecision(uid(), project, run_id, role, risk, task_family,
                            route.get("provider"), route.get("model"), float(selected is not None),
-                           q, cost, unknown, tuple(excluded), reason, locked_by, mode, suggestion, selected, 1 in allowed)
+                           q, cost, unknown, tuple(excluded), reason, locked_by, mode, suggestion, selected, 1 in allowed,
+                           _effort(route), route.get("model_version") or route.get("model"))
 
 
 # These events are host observations. Only a separate, independent human review
@@ -337,6 +357,8 @@ def observe_terminal(store, project, run, outcome, *, source="automatic", db=Non
     retried = {decode_object(r[1]).get("parent_decision") for r in rows}
     interrupted = rows and db.execute("SELECT 1 FROM graph_interrupts WHERE run=? AND node<>'delivery_auth' LIMIT 1",
                                       (run,)).fetchone()
+    if rows:
+        settle_difficulty(db, project, run, outcome, source=source, retried=retried)
     for row in rows:
         label = "attempt_failed" if row[0] in retried else outcome
         record_outcome(store, project, row[0], won=OUTCOMES[label], terminal_outcome=label,
@@ -347,7 +369,8 @@ def observe_terminal(store, project, run, outcome, *, source="automatic", db=Non
 def _history(store, project, role, risk):
     rows = store.query(
         "SELECT d.id,d.run_id,d.task_family,d.selected_provider AS provider,d.selected_model,d.excluded_json,"
-        "t.fingerprint AS family_id,t.id AS task,r.ended-d.created AS latency,s.value AS review,x.value AS execution "
+        "t.fingerprint AS family_id,t.id AS task,r.ended-r.started AS run_seconds,"
+        "r.ended-d.created AS remaining_run_seconds,s.value AS review,x.value AS execution "
         "FROM routing_decisions d JOIN runs r ON r.id=d.run_id AND r.project=d.project "
         "JOIN tasks t ON t.id=r.task AND t.project=r.project LEFT JOIN settings s ON s.key='routing-review:'||d.id "
         "LEFT JOIN settings x ON x.key='routing-execution:'||d.id "
@@ -359,28 +382,54 @@ def _history(store, project, role, risk):
         execution = decode_object(row.pop("execution"))
         row.update(role=role, risk=risk, won=review.get("won"), invalid=review.get("invalid_interruptions"),
                    model_version=detail.get("model_version") or row["selected_model"],
-                   reasoning_effort=detail.get("reasoning_effort"), call_ids=execution.get("call_ids", []),
+                   reasoning_effort=_effort(detail), call_ids=execution.get("call_ids", []),
                    terminal_outcome=review.get("terminal_outcome"))
+    _attach_call_metrics(store.query, project, rows)
     return rows
 
 
-def _observations(store, project, family, history, provider, model, effort=None):
-    decisions = [r for r in history if r["provider"] == provider and r["model_version"] == model
-                 and r["task_family"] == family and (effort is None or r.get("reasoning_effort") == effort)]
+def _attach_call_metrics(query, project, rows):
+    """Sum the calls of one assignment. A fallback owns a separate receipt."""
+    for row in rows:
+        keys = row.get("call_ids")
+        if not isinstance(keys, list) or not all(isinstance(key, str) and key for key in keys):
+            row["call_ids"] = []
+    owners = Counter(key for row in rows for key in row["call_ids"])
+    calls = {}
+    if owners:
+        sql = ("SELECT c.run,c.seconds," + HISTORY_CALL_COLUMNS + " FROM calls c WHERE c.project=? "
+               "AND c.id IN (SELECT value FROM json_each(?)) AND c.state IN ('completed','failed')")
+        calls = {c["call"]: dict(c) for c in query(sql, (project, encode(list(owners))))}
+    for row in rows:
+        row.update(latency=None, cost_usd=None, calls_matched=False)
+        assigned = [calls[key] for key in row["call_ids"] if key in calls and owners[key] == 1]
+        if not assigned or len(assigned) != len(row["call_ids"]):
+            continue
+        if any((c["run"], c["role"], c["provider"], c["model"], _effort(c)) !=
+               (row["run_id"], row["role"], row["provider"], row["selected_model"], row["reasoning_effort"])
+               for c in assigned):
+            continue
+        row["calls_matched"] = True
+        seconds = [c["seconds"] for c in assigned]
+        costs = [_history_cost(c)[1] for c in assigned]
+        if all(map(_valid, seconds)):
+            row["latency"] = sum(seconds)
+        if all(map(_valid, costs)):
+            row["cost_usd"] = sum(costs)
+
+
+def _observations(store, project, family, history, provider, model, effort="default"):
+    key = _route_key(provider, model, effort)
+    decisions = [r for r in history if r["task_family"] == family and _sample_key(r) == key]
     if not decisions:
         return {}
-    owners = {call: r["run_id"] for r in decisions for call in r["call_ids"]}
-    calls = store.query("SELECT c.run," + HISTORY_CALL_COLUMNS + " FROM calls c WHERE c.project=? "
-                        "AND c.id IN (SELECT value FROM json_each(?))", (project, encode(list(owners))))
-    costs = {c["call"]: _history_cost(c)[1] for c in calls if owners[c["call"]] == c["run"]}
-    assigned = [costs.get(call) for d in decisions for call in d["call_ids"]]
-    known = all(d["call_ids"] for d in decisions) and None not in assigned and len(assigned) == len(owners)
+    costs = [d["cost_usd"] for d in decisions]
     latency = [d["latency"] for d in decisions]
     invalid = [d["invalid"] for d in decisions]
     n = len(decisions)
     return {"p95": sorted(latency)[math.ceil(.95*n)-1] if all(map(_valid, latency)) else None,
             "invalid_per_100": 100 * sum(invalid) / n if all(map(_valid, invalid)) else None,
-            "marginal_cost": True, "expected_cost_usd": sum(assigned) / n if known else None}
+            "marginal_cost": True, "expected_cost_usd": sum(costs) / n if all(map(_valid, costs)) else None}
 
 
 def task_bucket(row):
@@ -437,7 +486,7 @@ def route_candidate(store, health, project, config, providers, role, route, boun
             ready = bool(credentials.get(provider))
     except CredentialError:
         ready = False
-    return dict(provider=p, model=m, authorized=bool(provider) and entry.get("enabled", True)
+    return dict(provider=p, model=m, reasoning_effort=_effort(route), authorized=bool(provider) and entry.get("enabled", True)
                 and not entry.get("missing"), credentials=ready,
                 context_tokens=caps["context_tokens"] - caps["request_output_tokens"],
                 tools=caps["tools"] and entry.get("kind") not in ("image", "audio", "embedding", "rerank"),
@@ -472,9 +521,9 @@ def before_invoke(store, health, project, run, role, prompt, config, providers, 
     runtime_cache = {}
     candidates = [route_candidate(store, health, project, config, providers, role, r, bounds,
                                   runtime_cache=runtime_cache) for r in routes]
-    for candidate, route in zip(candidates, routes):
+    for candidate in candidates:
         candidate.update(_observations(store, project, family, history, candidate["provider"],
-                                       candidate["model_version"], route.get("effort", "default")))
+                                       candidate["model_version"], candidate["reasoning_effort"]))
         if not candidate["priced"]:
             candidate["expected_cost_usd"] = None
     restrictions["context_tokens"] = (len(prompt.encode()) + 3) // 4
@@ -611,17 +660,127 @@ class LogisticDifficultyModel:
         return _sigmoid(_dot(self.weights, x) - self.z * math.sqrt(variance))
 
 
+_precall_context = ContextVar("difficulty_precall_context", default=None)
+
+
+@contextmanager
+def difficulty_context(context):
+    token = _precall_context.set(context)
+    try:
+        yield
+    finally:
+        _precall_context.reset(token)
+
+
+def baseline_features(code_map, task, checks, previous):
+    """Only the original retrieval and prior attempts can supply features for later roles."""
+    files = code_map.get("files", ())
+    meta = code_map.get("retrieval_meta", {})
+    text = (task.get("title") or "") + " " + (task.get("body") or "")
+    return {"n_files": code_map.get("total_files", len(files)),
+            "n_modules": len({f["path"].rpartition("/")[0] for f in files}),
+            "fanout": meta.get("graph_edges", 0) / max(1, meta.get("graph_nodes", 0)),
+            "retrieval_entropy": meta.get("retrieval_entropy", 0),
+            "has_concurrency": bool(re.search(r"concurren|thread|parallel|race condition|并发|线程|竞态", text, re.I)),
+            "has_migration": bool(re.search(r"migrat|迁移", text, re.I)),
+            "test_availability": int(bool(checks)),
+            "history_failure_rate": sum(r["state"] == "failed" for r in previous) / max(1, len(previous))}
+
+
+def _difficulty_model(store, project, key):
+    model = LogisticDifficultyModel()
+    if store is not None:
+        # Production assignments are observational. Only randomized evidence trains this model.
+        rows = store.query("SELECT features_json,passed FROM routing_difficulty_observations "
+                           "WHERE project=? AND is_eval_pool=1 AND model_key=? ORDER BY created DESC LIMIT 2000",
+                           (project, key))
+        model.fit((json.loads(r["features_json"]), r["passed"]) for r in rows)
+    return model
+
+
 def record_difficulty_observation(store, project, run_id, task_id, model_key, features, *,
-                                  assignment_prob, passed, marginal_cost, latency_seconds, is_eval_pool=False):
-    if (not all(map(_valid, (assignment_prob, marginal_cost, latency_seconds))) or not 0 < assignment_prob <= 1
-            or type(is_eval_pool) is not bool or is_eval_pool and assignment_prob == 1 or passed not in (0, 1)):
+                                  assignment_prob, passed, marginal_cost, latency_seconds, is_eval_pool=False,
+                                  decision_id=None, forecast=None):
+    if not _valid(assignment_prob) or not 0 < assignment_prob <= 1 or type(is_eval_pool) is not bool:
+        raise ValueError("Invalid difficulty assignment")
+    if decision_id:
+        if is_eval_pool or not forecast or any(v is not None for v in (passed, marginal_cost, latency_seconds)):
+            raise ValueError("A live forecast must precede its outcome")
+    elif (not all(map(_valid, (marginal_cost, latency_seconds))) or forecast is not None
+          or is_eval_pool and assignment_prob == 1 or passed not in (0, 1)):
         raise ValueError("Invalid assignment or difficulty outcome")
     frozen = dict(zip(PRECALL_FEATURES, _vector(features)[1:]))
     identifier = uid()
-    store.execute("INSERT INTO routing_difficulty_observations VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+    forecast = forecast or {}
+    store.execute("INSERT INTO routing_difficulty_observations(id,project,run,task,model_key,features_json,"
+                  "assignment_prob,passed,marginal_cost,latency_seconds,is_eval_pool,created,decision_id,"
+                  "predicted_probability,quality_lower_bound,cold_start) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                   (identifier, project, run_id, task_id, model_key, encode(frozen), assignment_prob,
-                   passed, marginal_cost, latency_seconds, is_eval_pool, time.time()))
+                   passed, marginal_cost, latency_seconds, is_eval_pool, time.time(), decision_id,
+                   forecast.get("probability"), forecast.get("lcb"), forecast.get("cold_start")))
     return identifier
+
+
+def observe_difficulty(store, decision):
+    """Forecast only the already selected route. Never return a route to the dispatcher."""
+    if decision is None:
+        return
+    try:
+        run = store.one("SELECT task FROM runs WHERE project=? AND id=? AND ended IS NULL",
+                        (decision.project, decision.run_id))
+        if not run:
+            return
+        key = encode([decision.role, decision.selected_provider, decision.model_version, decision.reasoning_effort])
+        features = extract_precall_features({**(_precall_context.get() or {}), "risk": decision.risk})
+        model = _difficulty_model(store, decision.project, key)
+        forecast = dict(probability=model.predict_proba(features), lcb=model.lcb(features),
+                        cold_start=model.n < model.min_samples)
+        record_difficulty_observation(store, decision.project, decision.run_id, run["task"], key, features,
+                                      assignment_prob=decision.assignment_probability, passed=None,
+                                      marginal_cost=None, latency_seconds=None, decision_id=decision.id,
+                                      forecast=forecast)
+    except Exception as exc:
+        # Observation failure must not trigger a provider retry or redirect a write.
+        logging.getLogger(__name__).warning("Difficulty forecast skipped (%s)", type(exc).__name__)
+
+
+def settle_difficulty(db, project, run, outcome, *, source="automatic", retried=None):
+    """Correct a decision in place. Retain the fixed-check verdict across later human actions."""
+    db.execute("SAVEPOINT difficulty_settlement")
+    try:
+        rows = [dict(r) for r in db.execute(
+            "SELECT d.id,d.run_id,d.role,d.selected_provider AS provider,d.selected_model,d.excluded_json,"
+            "x.value AS execution,o.passed,o.terminal_outcome,o.outcome_source FROM routing_difficulty_observations o "
+            "JOIN routing_decisions d ON d.id=o.decision_id AND d.run_id=o.run AND d.project=o.project "
+            "JOIN settings x ON x.key='routing-execution:'||d.id "
+            "WHERE o.project=? AND o.run=? AND o.is_eval_pool=0", (project, run))]
+        for row in rows:
+            detail = decode_object(row.pop("excluded_json"))
+            row.update(call_ids=decode_object(row.pop("execution")).get("call_ids", []),
+                       reasoning_effort=_effort(detail), parent=detail.get("parent_decision"))
+        if retried is None:
+            retried = {row["parent"] for row in rows}
+        _attach_call_metrics(db.execute, project, rows)
+        for row in rows:
+            if not row["calls_matched"]:
+                continue
+            label = "attempt_failed" if row["id"] in retried else outcome
+            origin = "automatic" if label == "attempt_failed" else source
+            if (row["terminal_outcome"], row["outcome_source"]) == (label, origin):
+                continue
+            passed = OUTCOMES[label]
+            if row["passed"] == 0 and passed:
+                continue
+            verified = passed if label in ("verified", "verification_failed") else None
+            db.execute("UPDATE routing_difficulty_observations SET passed=?,terminal_outcome=?,outcome_source=?,"
+                       "verification_passed=coalesce(verification_passed,?),marginal_cost=?,latency_seconds=?,settled=? "
+                       "WHERE project=? AND decision_id=? AND is_eval_pool=0",
+                       (passed, label, origin, verified, row["cost_usd"], row["latency"], time.time(), project, row["id"]))
+    except Exception as exc:
+        db.execute("ROLLBACK TO difficulty_settlement")
+        logging.getLogger(__name__).warning("Difficulty settlement skipped (%s)", type(exc).__name__)
+    finally:
+        db.execute("RELEASE difficulty_settlement")
 
 
 def route_by_difficulty(context, candidates, *, models=None, q_min=.8, escalation_cost=0.,
@@ -648,13 +807,7 @@ def route_by_difficulty(context, candidates, *, models=None, q_min=.8, escalatio
             raise ValueError("Expected a known nonnegative model cost")
         model = (models or {}).get(key)
         if model is None:
-            model = LogisticDifficultyModel()
-            if store is not None:
-                # Fitting on production choices would confound ability with task difficulty.
-                rows = store.query("SELECT features_json,passed FROM routing_difficulty_observations "
-                                   "WHERE project=? AND is_eval_pool=1 AND model_key=? ORDER BY created DESC LIMIT 2000",
-                                   (project, key))
-                model.fit((json.loads(r["features_json"]), r["passed"]) for r in rows)
+            model = _difficulty_model(store, project, key)
         p, lower = model.predict_proba(features), model.lcb(features)
         forecasts.append({"model_key": key, "probability": p, "lcb": lower,
                           "expected_total_cost": cost + (1 - p) * escalation_cost,

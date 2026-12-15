@@ -91,7 +91,7 @@ class RuntimeSafetyTest(unittest.TestCase):
                     self.assertIsNone(self.store.claim(self.project, self.runtime.config(self.project)))
                     return response
 
-                def invoke_candidate(run, project, task, source, base, directory, workspace, strategies):
+                def invoke_candidate(run, project, task, source, base, directory, workspace, strategies, *, solver_policy):
                     self.runtime.invoke("implementation", "fixture", workspace, run)
                     self.fail("Paused worker accepted the in-flight response")
 
@@ -719,7 +719,7 @@ class RuntimeSafetyTest(unittest.TestCase):
         run = self.store.claim(self.project, self.runtime.config(self.project))
         base = git(self.repo, "rev-parse", "HEAD")
 
-        def finish_old_candidate(active, project, original, *args):
+        def finish_old_candidate(active, project, original, *args, solver_policy):
             receipt = self.runtime.revise_task(task, "Also cover negative inputs")
             self.assertEqual(receipt, {"saved": True, "pending": True})
             self.assertEqual(original["body"], "Original requirements")

@@ -878,7 +878,7 @@ class RuntimeHandoffTest(unittest.TestCase):
         # 父 run 自身时钟仍超 preparation 预算，变体间取消复查不得改写它。
         project = self.runtime.project(self.project)
         base = git(project['path'], 'rev-parse', 'HEAD')
-        def timed_out(*args):
+        def timed_out(*args, solver_policy):
             parent['_timed_out_stage'] = 'evaluation'
             parent['_deadline_started'] = time.monotonic() - config['deadlines']['preparation_seconds'] - 1
             self.assertTrue(self.runtime.is_cancelled(parent))
@@ -1227,7 +1227,7 @@ class RuntimeHandoffTest(unittest.TestCase):
         _, run = self.claim()
         project, config = self.runtime.project(self.project), self.runtime.config(self.project)
         base = git(project['path'], 'rev-parse', 'HEAD')
-        def cancel(run, *args):
+        def cancel(run, *args, solver_policy):
             run['_timed_out_stage'] = 'evaluation'
             raise Cancelled('Model invocation cancelled or stage deadline exceeded')
         with patch('adaptive_rsi.delivery.baseline', return_value=(project['path'], base, 'main')), \

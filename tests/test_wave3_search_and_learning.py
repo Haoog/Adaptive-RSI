@@ -113,8 +113,9 @@ class PolicyTest(unittest.TestCase):
                            ("retrieval_weights", "graph_heavy"), ("guidance_ids", ["unverified"])]:
             with self.assertRaises(ValueError):
                 mutate_policy(policy, key, value)
-        verified = mutate_policy(policy, "guidance_ids", ("fact",), verified_guidance_ids={"fact"})
-        self.assertEqual(mutate_policy(verified, "guidance_ids", ()), policy)
+        # Verified IDs remain readable, but no production stage consumes this coordinate.
+        with self.assertRaisesRegex(ValueError, "production consumer"):
+            mutate_policy(policy, "guidance_ids", ("fact",), verified_guidance_ids={"fact"})
         with self.assertRaises(ValueError):
             SolverPolicy(guidance_ids=tuple(map(str, range(9))))
         with self.assertRaises(ValueError):
@@ -419,8 +420,7 @@ class PipelineTest(Project):
                          [{"mandatory": 1, "selected": 1, "assignment_prob": 1., "utility_outcome": 0.}])
 
     def test_process_keeps_approval_boundary_after_replay(self):
-        self.run_info.update(_solver_policy=SolverPolicy(hypothesis_limit=2),
-                             _hypothesis_search={"h1": FIRST, "h2": SECOND, "economics": ECONOMICS})
+        self.run_info["_hypothesis_search"] = {"h1": FIRST, "h2": SECOND, "economics": ECONOMICS}
         verdicts = [{"decision": "fail", "reason": "reproduced", "checks": {},
                      "failures": [{"test_id": "trace:positive", "failure_kind": "assertion"}]},
                     {"decision": "pass", "reason": "ok", "checks": {"candidate": [{"passed": True}]}}]

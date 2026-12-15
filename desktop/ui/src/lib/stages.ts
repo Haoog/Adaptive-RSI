@@ -29,7 +29,9 @@ export function hasEvidence(ledgers: Ledgers) {
   return Object.values(ledgers).some(section => Object.values(section).some(value => value > 0))
 }
 export type Vertex = {
-  frontier_status?: PolicyStatus,
+  frontier_status?: PolicyStatus, evaluation_status?: PolicyStatus,
+  production_status?: 'stable'|'retired'|'rolled_back'|'inactive',
+  parent_id?: string | null, rollback_parent?: string | null, restored_parent?: string | null,
   id: string, kind: string, state: typeof marks[number], created?: number, name?: string, title?: string,
   rule?: string, task_id?: string, run_id?: string, commit_sha?: string, evidence?: Record<string, unknown>
 }
@@ -71,8 +73,9 @@ function adjacency(edges: Edge[], reverse: boolean) {
 // A path through the selection can run along ancestors or descendants, but
 // never along a shortcut between them that bypasses the selected evidence.
 export function evidenceTrail(edges: Edge[], selected: string) {
+  const ancestry = edges.filter(edge => edge.kind !== 'policy_rollback')
   function walk(reverse: boolean) {
-    const links = adjacency(edges, reverse)
+    const links = adjacency(ancestry, reverse)
     const distance = new Map([[selected,0]])
     for (const [id,depth] of distance) {
       for (const next of links.get(id) || []) {
@@ -84,7 +87,14 @@ export function evidenceTrail(edges: Edge[], selected: string) {
   const parents = walk(true), children = walk(false)
   const nodes = new Set([...parents.keys(),...children.keys()])
   const lead = Math.min(4, Math.max(0, ...parents.values()))
+  for (const edge of edges) {
+    if (edge.kind === 'policy_rollback' && (edge.source === selected || edge.target === selected)) {
+      nodes.add(edge.source)
+      nodes.add(edge.target)
+    }
+  }
   function delay(edge: Edge) {
+    if (edge.kind === 'policy_rollback') return nodes.has(edge.source) && nodes.has(edge.target) ? lead * 110 : null
     const before = parents.get(edge.target), after = children.get(edge.source)
     if (before != null) return Math.max(0,lead - before - 1) * 110
     if (after != null) return (lead + Math.min(4,after)) * 110
@@ -104,7 +114,9 @@ export function filmLayout(graph: Graph, learning: Learning) {
     for (const row of rows) dates.set(prefix + ':' + row.id, row.created)
   }
   const columns = new Map<string, number>()
-  const parents = adjacency(graph.edges, true), children = adjacency(graph.edges, false)
+  // Restorations point backwards and cannot participate in the ancestry sort.
+  const ancestry = graph.edges.filter(edge => edge.kind !== 'policy_rollback')
+  const parents = adjacency(ancestry, true), children = adjacency(ancestry, false)
   const pending = new Map(graph.nodes.map(n => [n.id, parents.get(n.id)?.length || 0]))
   const ready = graph.nodes.filter(n => !pending.get(n.id)).map(n => n.id)
   for (const id of ready) {
@@ -127,6 +139,10 @@ export function filmLayout(graph: Graph, learning: Learning) {
   const links = graph.edges.flatMap(edge => {
     const a = points.get(edge.source), b = points.get(edge.target)
     if (!a || !b) return []
+    if (edge.kind === 'policy_rollback') {
+      const y = Math.min(a.y,b.y) - 40
+      return [{ ...edge, retired: false, path: `M${a.x},${a.y} C${a.x},${y} ${b.x},${y} ${b.x},${b.y}` }]
+    }
     const mid = (a.x + b.x) / 2
     return [{ ...edge, retired: b.retired, path: `M${a.x},${a.y} C${mid},${a.y} ${mid},${b.y} ${b.x},${b.y}` }]
   })

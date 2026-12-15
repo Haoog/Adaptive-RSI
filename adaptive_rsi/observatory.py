@@ -52,6 +52,7 @@ def _track(store, project):
     stage = evidence.get("stage")
     phases = []
     if run:
+        run["solver_policy"] = store.setting("run-solver:" + run["id"])
         phases = store.query("SELECT phase,started,ended FROM phase_times WHERE run=? ORDER BY started", (run["id"],))
         if not run["ended"]:
             active = [p["phase"] for p in phases if p["ended"] is None]
@@ -151,6 +152,19 @@ def _routing_decisions(store, project):
     return rows
 
 
+def _difficulty_observations(store, project):
+    rows = store.query("SELECT o.*,d.role,d.selected_provider,d.selected_model,d.excluded_json "
+                       "FROM routing_difficulty_observations o JOIN routing_decisions d "
+                       "ON d.id=o.decision_id AND d.project=o.project AND d.run_id=o.run "
+                       "WHERE o.project=? AND o.decision_id IS NOT NULL AND o.is_eval_pool=0 "
+                       "ORDER BY o.created DESC,o.rowid DESC LIMIT 20", (project,))
+    for row in rows:
+        detail = decode_object(row.pop("excluded_json"))
+        row.update(mode="observe_only", reasoning_effort=detail.get("reasoning_effort", "default"),
+                   model_version=detail.get("model_version"), features=decode_object(row.pop("features_json")))
+    return rows
+
+
 def _sleep_brief(store, project):
     row = store.one("SELECT last_event_seq,last_run_at,status,summary_json FROM sleep_consolidation_cursor "
                     "WHERE project=?", (project,))
@@ -178,6 +192,7 @@ def summary(runtime, project):
             "maintenance": windows[-1]["maintenance"],
             "trend": [{k: w[k] for k in ("start", "end", "maintenance")} for w in windows],
             "routing_decisions": _routing_decisions(store, identifier),
+            "difficulty_observations": _difficulty_observations(store, identifier),
             "selection_regret": store_selection_regret(store, identifier),
             "policy_evolution": {"solver_candidates": sum(statuses.values()), "by_status": statuses},
             "sleep_consolidation": _sleep_brief(store, identifier),
@@ -269,17 +284,26 @@ def lineage(store, project):
             if item in nodes and STATES.index(nodes[item]["state"]) < STATES.index(state):
                 nodes[item]["state"] = state
     counts = Counter(n["state"] for n in nodes.values() if n["kind"] in ("knowledge", "learning_candidate", "guardrail"))
-    policies = store.query("SELECT id,parent_id,kind,frontier_status,rollback_parent,created,updated,metrics_json "
+    policies = store.query("SELECT id,parent_id,kind,frontier_status,evaluation_status,rollback_parent,"
+                           "rollback_restored,created,updated,metrics_json "
                            "FROM pareto_policies WHERE project=? ORDER BY created,id", (project,))
     for row in policies:
+        status = row["frontier_status"]
+        row["production_status"] = ("rolled_back" if row["rollback_restored"] is not None else
+                                    status if status in ("stable", "retired") else "inactive")
+        row["restored_parent"] = row["rollback_parent"] if row.pop("rollback_restored") else None
         metrics = decode_object(row.pop("metrics_json"))
         row["metrics"] = {k: metrics.get(k) for k in ("quality", "cost", "latency", "quietness", "samples",
                           "price_coverage", "tokens", "latency_p50", "inconclusive_rate", "delayed_regressions")}
         node("policy:" + row["id"], "pareto_policy", "recorded", title=row["kind"] + " · " + row["id"],
-             frontier_status=row["frontier_status"], created=row["created"], evidence=row["metrics"])
+             evidence=row["metrics"], **{key: row[key] for key in (
+                 "frontier_status", "evaluation_status", "production_status", "created",
+                 "parent_id", "rollback_parent", "restored_parent")})
     for row in policies:
         if row["parent_id"]:
             link("policy:" + row["parent_id"], "policy:" + row["id"], "policy_parent")
+        if row["restored_parent"]:
+            link("policy:" + row["id"], "policy:" + row["restored_parent"], "policy_rollback")
     diagnoses = store.query("SELECT id,run_id,task_family,earliest_divergence_stage,failure_fingerprint,hypothesis,"
                             "simple_baseline_json,verification_plan,status,created FROM trace_diagnoses "
                             "WHERE project=? ORDER BY created DESC,rowid DESC LIMIT 20", (project,))

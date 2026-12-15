@@ -391,3 +391,14 @@ test('lineage pulses in causal order and excludes a bypass between two highlight
   assert.deepEqual(trail.nodes,new Set(['a','b','c','d']))
   assert.deepEqual(edges.map(trail.delay),[0,110,220,null,null,null])
 })
+
+test('a restored policy remains before its rolled-back child in the lineage film', () => {
+  const nodes = [{id:'a', frontier_status:'stable', evaluation_status:'dominated', production_status:'stable'},
+    {id:'b', frontier_status:'rejected', evaluation_status:'frontier', production_status:'rolled_back', restored_parent:'a'}]
+  const edges = [{kind:'policy_parent',source:'a',target:'b'}, {kind:'policy_rollback',source:'b',target:'a'}]
+  const film = filmLayout({nodes,edges},{learning_candidates:[],project_knowledge:[],guardrail_assets:[]})
+  assert.ok(film.nodes[0].x < film.nodes[1].x)
+  assert.equal(film.nodes[0].retired,false)
+  assert.equal(film.nodes[1].restored_parent,'a')
+  assert.notEqual(film.links[0].path,film.links[1].path)
+})

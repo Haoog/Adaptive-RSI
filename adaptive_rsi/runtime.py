@@ -2748,8 +2748,10 @@ class Runtime(Maintenance):
             key = self.store.reserve_case_exposure(run["project"], exposure["case"], exposure["experiment"],
                                                   exposure["limit"]) if exposure else None
             cancelled = lambda: self.is_cancelled(run) or bool(cancel and cancel())
-            result = self.agent.invoke(role, DATA_RULE + "\n" + text, workspace, run["project"], run["id"],
-                                       config, cancelled, protected)
+            from .adaptive_routing import difficulty_context
+            with difficulty_context(run.get("_difficulty_context")):
+                result = self.agent.invoke(role, DATA_RULE + "\n" + text, workspace, run["project"], run["id"],
+                                           config, cancelled, protected)
             if cancelled():
                 raise Cancelled('Model invocation cancelled or stage deadline exceeded')
             if key:
@@ -2819,6 +2821,10 @@ class Runtime(Maintenance):
             project = self.project(run["project"])
             task = self.store.one("SELECT * FROM tasks WHERE id=?", (run["task"],))
             config = json.loads(run["config"])
+            solver = None
+            if not task["source"].startswith("system_"):
+                from .solver_policy import active_solver_policy
+                solver = active_solver_policy(self.store, project["id"], compatibility(config), run_id=run["id"])
             directory = self.store.root / "runs" / run["id"]
             directory.mkdir(parents=True, exist_ok=True)
             self.store.execute("UPDATE runs SET path=? WHERE id=?", (str(directory), run["id"]))
@@ -2957,7 +2963,8 @@ class Runtime(Maintenance):
             if task["source"] == "issue" and not self.issue_still_open(project, task, config):
                 self.store.transition(run["id"], "obsolete", {"reason": "Issue is closed"}, True)
                 return
-            outcome = self.execute_candidate(run, project, task, source, base, directory, workspace, strategies)
+            outcome = self.execute_candidate(run, project, task, source, base, directory, workspace, strategies,
+                                             solver_policy=solver)
             if outcome is None:
                 return
             if outcome.get("decision") != "pass":

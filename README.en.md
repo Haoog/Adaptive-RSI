@@ -196,7 +196,9 @@ D₀/B stays offline in either mode. Supply a host check `kind`, `variants_unsee
 
 ### Desktop policy evidence
 
-Lineage film shows policy parents and ε-Pareto status. Dashed gray lines mark retired, dominated or rejected branches. Text preferences, paired real-task outcomes and production guardrail stops have separate ledgers. Trace diagnoses include the earliest divergence, a simple rule and a verification plan. Idle maintenance processes new events and reports new drafts, diagnoses and disputes.
+Lineage film separates same-kind ε-Pareto evaluations from production status. Select a node to see its parent, rollback target and restored version. Dashed gray lines mark retired, dominated or rejected branches. Text preferences, paired real-task outcomes and production guardrail stops have separate ledgers. Trace diagnoses include the earliest divergence, a simple rule and a verification plan. Idle maintenance processes new events and reports new drafts, diagnoses and disputes.
+
+Ordinary runs freeze the independently approved stable solver compatible with the project configuration. Without a match the baseline is `SolverPolicy()`. In `summary`, inspect the version and parameters in `track.run.solver_policy`. Difficulty forecasts observe the chosen route only. See `difficulty_observations` for predictions and outcomes.
 
 Routing gauge shows recent assignments by role, suggestions, quality lower bounds, expected route costs and route exclusions. A configured, eligible backup can handle missing primary credentials. Cost-based automatic selection requires independent human authorization. Missing prices remain unknown. Authenticated clients can read `pareto_policies`, `trace_diagnoses` and `ledgers` from `lineage`, and `routing_decisions` and `sleep_consolidation` from `summary`. See [Reliability](RELIABILITY.en.md#policy-archive-and-idle-consolidation).
 

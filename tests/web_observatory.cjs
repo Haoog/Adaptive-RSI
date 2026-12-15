@@ -603,3 +603,12 @@ test('missing Git history explains why the map has no activity without hiding ot
   await p.button('确认缺陷').click();
   assert.equal(host.querySelector('.obs-tile').dataset.heat,4);
 });
+
+test('policy evidence separates production rollback from evaluation and shows the actual restoration', async () => {
+  const fixtures = evidence();
+  fixtures.lineage.nodes.push({id:'policy:b',kind:'pareto_policy',state:'recorded',title:'strategy · b',
+    evaluation_status:'frontier',production_status:'rolled_back',parent_id:'base',restored_parent:'deployed'});
+  const p = page({route:'lineage',fixtures}); await tick();
+  await p.node('view-lineage').querySelectorAll('button').find(item => item.dataset.node === 'policy:b').click();
+  assert.match(p.dialog().textContent,/ε-Pareto 前沿.*生产状态 已回滚.*继承自 base.*已恢复版本 deployed/);
+});

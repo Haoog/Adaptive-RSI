@@ -2155,7 +2155,7 @@ class ReliabilityTest(unittest.TestCase):
         health.record(config, provider, self.project, rate_limit)
         latest = health.status(config, provider, self.project)["retry_at"]
 
-        def admit(*_):
+        def admit(*_, solver_policy):
             health.require(config, provider, self.project)
             self.fail("local admission should stop the candidate")
 
@@ -2200,7 +2200,7 @@ class ReliabilityTest(unittest.TestCase):
         health.record(config, route["provider"], self.project, rate_limit)
         cancelled = False
 
-        def invoke_then_require(active, *_):
+        def invoke_then_require(active, *_, solver_policy):
             call = self.store.reserve_call(self.project, active["id"], "planning", route, config)
             self.store.execute("UPDATE calls SET remote_attempt=1 WHERE id=?", (call,))
             if cancelled:

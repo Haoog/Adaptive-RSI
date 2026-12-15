@@ -79,3 +79,52 @@ class SettlementMigrationTest(unittest.TestCase):
         self.addCleanup(current.close)
         self.assertEqual(current.schema_migrations()[19]["checksum"], hashlib.sha256(sql).hexdigest())
         self.assertFalse(current.query("PRAGMA foreign_key_check"))
+
+
+class PolicyMigrationTest(unittest.TestCase):
+    def test_upgrade_preserves_randomized_samples_and_reconciles_real_parents_once(self):
+        from adaptive_rsi.store import encode
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        with patch.object(migrations, "SCRIPTS", tuple(s for s in migrations.SCRIPTS if s[0] <= 20)):
+            old = Store(root)
+        old.execute("INSERT INTO projects VALUES ('p','P','/fixture','{}',1,1)")
+        old.execute("INSERT INTO routing_difficulty_observations VALUES "
+                    "('sample','p','r','t','model','{}',.5,1,2,3,1,100)")
+        old.execute("INSERT INTO candidates(id,project,kind,parent,status,content) VALUES "
+                    "('legacy','p','strategy',NULL,'superseded','{}'),"
+                    "('active','p','strategy','legacy','stable','{}')")
+        for key, kind, verdict, cost in (("active", "strategy", "dominated", 2), ("cheap", "adapter", "frontier", 1)):
+            metrics = dict(quality=.9, latency=2, cost=cost, quietness=1)
+            intervals = {k: [v, v] for k, v in metrics.items()}
+            old.execute("INSERT INTO pareto_policies VALUES (?, 'p', NULL, ?, '{}', '[\"goal\"]', 'd', ?, ?, "
+                        "NULL, NULL, 1, 1)", (key, kind, encode(dict(metrics, intervals=intervals,
+                                                                  price_coverage=1, samples=10)), verdict))
+        old.close()
+        scripts = [(v, sql) for v, sql in migrations.scripts() if v <= 22]
+        with patch.object(migrations, "scripts", return_value=scripts[:-1] + [(22, scripts[-1][1] + b"INVALID SQL;\n")]):
+            with self.assertRaises(sqlite3.Error):
+                Store(root)
+        with sqlite3.connect(root / "state.sqlite3") as db:
+            self.assertEqual(db.execute("SELECT max(version) FROM schema_migrations").fetchone()[0], 20)
+            self.assertEqual(db.execute("SELECT * FROM routing_difficulty_observations").fetchone()[-1], 100)
+        db.close()
+        current = Store(root)
+        self.addCleanup(current.close)
+        self.assertEqual(current.one("SELECT parent_id,rollback_parent,evaluation_status,frontier_status "
+                                     "FROM pareto_policies WHERE id='active'"),
+                         dict(parent_id="legacy", rollback_parent="legacy", evaluation_status="frontier",
+                              frontier_status="stable"))
+        self.assertEqual(current.one("SELECT frontier_status FROM pareto_policies WHERE id='legacy'"),
+                         {"frontier_status": "retired"})
+        sample = current.one("SELECT * FROM routing_difficulty_observations WHERE id='sample'")
+        self.assertIsNone(sample["decision_id"])
+        self.assertEqual((sample["assignment_prob"], sample["is_eval_pool"], sample["passed"]), (.5, 1, 1))
+        current.execute("DELETE FROM schema_migrations WHERE version IN (21,22)")
+        current.close()
+        with self.assertLogs(migrations.LOGGER, level="WARNING"):
+            reopened = Store(root)
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened.one("SELECT * FROM routing_difficulty_observations WHERE id='sample'"), sample)
+        self.assertFalse(reopened.query("PRAGMA foreign_key_check"))

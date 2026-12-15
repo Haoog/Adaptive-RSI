@@ -124,7 +124,7 @@
             {#each layout.links as link}
               {@const delay = vertex ? trail.delay(link) : null}
               {@const lit = delay !== null}
-              <path class:retired={link.retired} class:dim={!!vertex && !lit} class:lit d={link.path}/>
+              <path class:rollback={link.kind === 'policy_rollback'} class:retired={link.retired} class:dim={!!vertex && !lit} class:lit d={link.path}/>
               {#if lit}
                 {#key selected}<path class="pulse" pathLength="1" d={link.path} style:animation-delay={delay+"ms"}/>{/key}
               {/if}
@@ -138,7 +138,10 @@
               {#if n.state === 'proven'}<strong>{t.proof}</strong>{/if}
               <b>{caption(n)}</b>
               {#if n.frontier_status}
-                <small class="policy-badge" class:verified={n.frontier_status === 'frontier'}>ε-Pareto · {t[n.frontier_status]}</small>
+                {@const production = n.production_status !== 'inactive' && n.production_status}
+                <small class="policy-badge" class:verified={n.production_status === 'stable'}>
+                  {production ? t.productionStatus : 'ε-Pareto'} · {t[production || n.frontier_status]}
+                </small>
               {:else}<small>{n.created ? new Date(n.created*1000).toISOString().slice(0,10) : n.kind}</small>{/if}
             </button>
           {/each}
@@ -154,7 +157,15 @@
     <div class="heading"><h2>{t.evidence}</h2><button class="quiet" aria-label={t.close} disabled={busy} onclick={() => select('')}>×</button></div>
     <small>{t[vertex.state]} · {vertex.kind}</small>
     <h3>{caption(vertex)}</h3>
-    {#if vertex.frontier_status}<p>{t.policyStatus} · {t[vertex.frontier_status]}</p>{/if}
+    {#if vertex.evaluation_status && vertex.production_status}
+      <p>ε-Pareto · {t[vertex.evaluation_status]}</p>
+      <p>{t.productionStatus} · {t[vertex.production_status]}</p>
+      {#if vertex.parent_id}<p>{t.policyParent} · <code>{vertex.parent_id}</code></p>{/if}
+      {#if vertex.restored_parent}<p>{t.restoredParent} · <code>{vertex.restored_parent}</code></p>
+      {:else if vertex.rollback_parent && vertex.production_status === 'stable'}
+        <p>{t.rollbackParent} · <code>{vertex.rollback_parent}</code></p>
+      {/if}
+    {:else if vertex.frontier_status}<p>{t.policyStatus} · {t[vertex.frontier_status]}</p>{/if}
     <code>{selected}</code>
     {#if vertex.commit_sha}<p>{t.source} · {vertex.commit_sha}</p>{/if}
     {#if vertex.run_id}<p>{t.run} · {vertex.run_id}</p>{/if}

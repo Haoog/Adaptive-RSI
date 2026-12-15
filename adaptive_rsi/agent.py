@@ -403,7 +403,7 @@ class CodexAgent:
         if role in ("implementation", "implementer") and hasattr(self.store, "connect"):
             from .graph_engine import ExecutionGraph
             ExecutionGraph(self.store, run, project).ensure_writable()
-        from .adaptive_routing import assigned_calls, before_invoke, fallback_assignment
+        from .adaptive_routing import assigned_calls, before_invoke, fallback_assignment, observe_difficulty
         decision = None
         if hasattr(self.store, "catalog_entry"):
             routes, decision = before_invoke(self.store, health, project, run, role, prompt, config, providers,
@@ -417,6 +417,7 @@ class CodexAgent:
             try:
                 attempt = health.require(config, provider_id, project, route["model"])
                 effective = {**config, "models": {**config["models"], role: {**route, "fallback": None}}}
+                observe_difficulty(self.store, decision)
                 with assigned_calls(decision):
                     result = self._invoke(role, prompt, workspace, project, run, effective, cancel, protected)
             except Exception as exc:
