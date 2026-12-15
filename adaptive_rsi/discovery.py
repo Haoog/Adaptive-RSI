@@ -663,8 +663,10 @@ def sync(runtime, project, config, checked, cancel=None, run_id=None):
                     # A changed Issue invalidates the candidate before the updated
                     # requirements are queued, in the same transaction.
                     revoke_candidate(existing, db)
-                db.execute("UPDATE tasks SET title=?,body=?,evidence=?,state='queued',available=0,updated=? WHERE id=?",
-                    (issue["title"][:300], body, encode(evidence), time.time(), existing["id"]))
+                from .settlement import held as settlement_hold
+                target = "blocked" if settlement_hold(db, existing["id"]) else "queued"
+                db.execute("UPDATE tasks SET title=?,body=?,evidence=?,state=?,available=0,updated=? WHERE id=?",
+                    (issue["title"][:300], body, encode(evidence), target, time.time(), existing["id"]))
                 db.execute("DELETE FROM settings WHERE key=?", ("task-schedule:" + existing["id"],))
                 return True
             if (not active and not revised and existing["state"] in

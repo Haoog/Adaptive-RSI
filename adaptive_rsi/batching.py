@@ -166,18 +166,16 @@ def execute(runtime, project, tasks, action, request=None, preview=True, expecte
                     return saved
             report.update(split_preview(runtime.store, rows[0], project))
         if action == "approve":
+            from .candidate_artifacts import snapshot
             candidates = []
             for row in rows:
-                run = runtime.store.one("SELECT id,result FROM runs WHERE task=? AND project=? AND state='awaiting_approval' ORDER BY started DESC,rowid DESC LIMIT 1", (row["id"], project))
-                try:
-                    result = json.loads(run["result"]) if run else {}
-                    if not isinstance(result, dict):
-                        result = {}
-                except (TypeError, ValueError):
-                    result = {}
+                run = runtime.store.one("SELECT id FROM runs WHERE task=? AND project=? AND state='awaiting_approval' ORDER BY started DESC,rowid DESC LIMIT 1", (row["id"], project))
+                review = snapshot(runtime, run["id"]) if run else None
+                result = review.project_result() if review else {}
                 files = result.get("files", [])
                 files = [path for path in files if isinstance(path, str)] if isinstance(files, list) else []
                 candidates.append({"task": row["id"], "run": run["id"] if run else None,
+                                   "revision": review.revision if review else None,
                                    "risk": result.get("risk"), "files": files[:20],
                                    "files_truncated": len(files) > 20, "patch_hash": result.get("patch_hash")})
             report["candidates"] = candidates
@@ -209,6 +207,8 @@ def execute(runtime, project, tasks, action, request=None, preview=True, expecte
                 current = db.execute("SELECT * FROM tasks WHERE id=? AND project=?", (rows[0]["id"], project)).fetchone()
                 if current is None:
                     raise ValueError("Batch task not found in project")
+                from .settlement import require_clear
+                require_clear(db, current["id"])
                 current = dict(current)
                 verified = split_preview(runtime.store, current, project, db=db)
                 if verified["revision"] != expected:
@@ -348,7 +348,7 @@ def execute(runtime, project, tasks, action, request=None, preview=True, expecte
                             candidate = next((item for item in report["candidates"] if item["task"] == row["id"]), None)
                             if not candidate or not candidate["run"]:
                                 raise ValueError("No verified candidate awaiting approval")
-                            runtime.deliver(candidate["run"])
+                            runtime.deliver(candidate["run"], revision=candidate.get("revision"), console=True)
                         receipt = {"id": row["id"], "state": "accepted"}
                     except ValueError:
                         receipt = {"id": row["id"], "state": "rejected", "error_code": "batch_item_ineligible"}

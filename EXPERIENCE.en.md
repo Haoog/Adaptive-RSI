@@ -62,13 +62,38 @@ If synchronization finds an update while an Issue candidate is awaiting delivery
 
 Deferral decisions persist independently of runs, including reason, input fingerprint, baseline and wake conditions. Identical inputs do not requeue repeatedly. Only an explicitly complete dependency-path record can suppress unrelated changes. Implementation scope or an issue location alone is insufficient; uncertain relationships trigger conservative reassessment. Supplement requirements on the same task to retain revisions and invalidate stages based on older inputs. Deferred and rejected decisions from batch triage are written to the same decision store when the finding lands; the reason shows in the task list and detail, and rejected work is reconsidered manually via retry or requirement supplements.
 
-Ordinary code tasks schedule up to three retries with jittered backoff for timeouts, rate limits and transient network failures, separately from code repair attempts. Every retry creates a fresh isolated run. Background inspections and strategy experiments retain their existing schedules and manual retry path; they are outside this automatic backoff and connection-resume scope. Authentication, protocol, checks and review failures do not receive transient recovery. Resuming a connection in Model Center only resumes matching temporary failures for that project and connection revision. Cancellation, pause, old connections and uncertain remote deliveries cannot be bypassed.
+Ordinary code tasks schedule up to three retries with jittered backoff for rate limits and transient network failures known to be safe to retry, separately from code repair attempts. Every retry creates a fresh isolated run. Background inspections and strategy experiments retain their existing schedules and manual retry path; they are outside this automatic backoff and connection-resume scope. Authentication, protocol, checks and review failures do not receive transient recovery. Resuming a connection in Model Center only resumes matching temporary failures for that project and connection revision. Cancellation, pause, old connections and uncertain remote deliveries cannot be bypassed.
 
 Retry feedback retains specific review locations, consequences and suggestions, plus bounded failed regression summaries. Protected independent acceptance sources remain excluded. When protected samples exist, a feedback field rewritten by URL or credential redaction is hidden in full to avoid exposing sample remnants; other fields still provide bounded specific feedback. Rejected candidates still require implementation, checks and review again. Plans can declare behavior, performance, refactor, documentation, configuration or UI changes. Defect fixes still need behavioral evidence and cannot evade gates through reclassification.
 
 Performance tasks freeze a metric, unit, target, tolerance and direction before implementation. Independent checks report measurements for each version. The host verifies the target and an improvement exceeding tolerance; missing thresholds or matching measurements yield insufficient evidence. Preservation contracts require an explicitly behavior-preserving request. Other types demonstrate the requested before/after change and still require fixed regressions and independent review.
 
 With automatic promotion off, verified candidates remain in a ready state and can be enabled manually after confirmation. Only ready candidates are accepted; enabling replaces the stable strategy of the same project and kind, starts limited monitoring, preserves the paired evidence and rolls back step by step through the immediately preceding verified strategy. The page shows used/limit exposure per split and separates independent-case counts from total paired runs. Exhausted exposure explains how to import new cases or raise `evolution.max_holdout_uses` instead of only reporting insufficient samples. Rollbacks, imports and promotions refresh candidates and statistics immediately; other polling keeps its cache interval.
+
+### Reconciliation and single-task authorization
+
+Open the affected task from task details or the desktop inbox. Check the provider’s billing and execution records against the provider, model, time, call ID and provider request ID when available. Choose a resolution, enter supporting evidence and submit one request at a time.
+
+| Resolution | Effect |
+| --- | --- |
+| Confirmed not executed (`confirmed_not_executed`) | Clears this request. Work can resume once all requests are cleared. |
+| Confirmed executed (`confirmed_executed`) | Requires manual takeover. The task stays blocked even if every other resolution allows retry. |
+| Retry authorized (`retry_authorized`) | Accepts the risk of a duplicate charge. The task returns to the queue once every other resolution permits it. |
+
+In a paused project, select **Retry only this task** on the last eligible resolution. You can also grant one attempt from the details of an interrupted, failed or queued non-system task. The grant applies to that task version and respects working hours, dependencies and resource limits. Other queued tasks and inspections stay paused. If the pool rejects submission before work starts, the same process restores the grant with backoff. Editing, cancelling, pausing again or restarting invalidates it. A normal retry only requeues work. A fresh run checks stage inputs and evidence before reusing valid checkpoints.
+
+**API.** The `settlement` field of `GET /api/task?project=P&id=T` identifies the request and remaining count. Reconciliation requires an authenticated session, a matching Origin and a CSRF token. Replace the IDs and evidence in this example for a non-system task in a paused project.
+
+```http
+POST /api/task/settlement/resolve
+Content-Type: application/json
+
+{"task":"T","call_id":"C","expected_run_id":"R","resolution":"confirmed_not_executed","reason":"Checked provider execution log","request_id":"c9f70007-8f73-4ec3-a505-de35977739ce","run_once":true}
+```
+
+Supply a nonblank `reason` of at most 2,000 characters. Use a new UUID for each decision. Replaying the same request returns the original receipt without issuing a second grant, even after restart. Reusing a UUID for different content, a stale run or a mismatched call returns HTTP 409. The receipt’s `pending`, `queued` and `run_once` describe the original transaction. For a separate grant send `{"task":"T","run_once":true}` to `POST /api/retry`. Pending settlements reject normal, single-task and forced retries with HTTP 409 and `settlement_unknown`.
+
+**Storage.** Migration 020 adds `call_settlements` and `settlement_receipts` and retains `calls.remote_attempt`. Historical calls receive no inferred outcome. Native HTTP and all four CLI adapters commit an intent before dispatch and record `not_sent`, `rejected`, `confirmed` or `unknown`. The CLI boundary is one command invocation. Unfinished intents stay `unknown` with `retry_may_duplicate=1` and `pending`, blocking fallback, automatic retries, claims after restart and scheduled wake-ups. Reconciliation retains the original request outcome and separately records the resolution, operator, evidence and time.
 
 ### Module inspection triggers
 
@@ -80,7 +105,7 @@ For a multi-module repository, set `inspection.module_paths` in the project's ad
 
 Nested modules keep their own directory in scope. For `cwd` set to `.`, `paths` defines the root module's explicit scope. Paths match at file or directory boundaries. Modules without a rule keep their detected scope. First scans, unavailable commit diffs, and independent signals such as CI can still trigger inspection. Inspection prioritizes shared code paths. Text matches serve as related-work hints. Distinct source quotes retain separate tasks.
 
-**Run source and stage recovery** in task details shows the latest run source, saved checkpoints from the latest two runs, confirmed stage reuse and its source, invalidation reasons, and the first execution point. A task waiting for its next run is marked for fresh verification. Historical runs with no source evidence are marked accordingly. Provider admission cooldown has a separate limit on deferrals. A run that already dispatched a provider call uses infrastructure backoff. The queue persists wait times and honors cancellation.
+**Run source and stage recovery** in task details shows the latest run source, saved checkpoints from the latest two runs, confirmed stage reuse and its source, invalidation reasons, and the first execution point. A task waiting for its next run is marked for fresh verification. Historical runs with no source evidence are marked accordingly. Provider admission cooldown has a separate limit on deferrals. Eligible remote failures with known settlement use infrastructure backoff. The queue persists wait times and honors cancellation.
 
 ## Results and attention
 
@@ -102,7 +127,9 @@ Confirm a rule by recording the practice, reason, actual changed paths, and test
 
 **Inspection observations** in task details shows the latest 50 observations, including the run, time, revision, path, source quote, and waiting or reopening reason. Matching uses the title, problem description, acceptance criteria, and code anchor. Distinct descriptions keep separate tasks.
 
-A candidate touching a sensitive path is blocked before host-run candidate checks. Open the latest blocked run, read the diff, enter a review reason, and select **Confirm review and verify again**. An ordinary retry faces the same gate. Approval is tied to the current state directory, exact patch, baseline, and task inputs. Existing validation and delivery gates still apply. Patches over 2 MiB and sensitive experiment candidates remain blocked.
+A candidate touching a sensitive path is blocked before host-run candidate checks. Open the latest blocked run, read the diff, enter a review reason, and select **Confirm review and verify again**. An ordinary retry faces the same gate. Approval is tied to the current state directory, exact patch, baseline, and task inputs. Existing validation and delivery gates still apply. Patches over 2 MiB and sensitive experiment candidates remain blocked. This review grants no PR publication rights.
+
+Read `candidate_review.revision` from `GET /api/run?id=R`. Use the same `id` and `revision` for `/api/patch`, `/api/diff-files`, and every download chunk with an `offset`. Replay diffs compare the new base to the sealed commit. On 409 or 428, reload the run and review the version and evidence. A 404 indicates an unavailable artifact. A 413 indicates that the preview limit was exceeded. Submit the reviewed revision with `run` to `/api/deliver` when approving publication.
 
 ## Backups and retention
 
@@ -129,6 +156,8 @@ Candidate files expire under project retention settings and cannot be approved a
 Selecting **Cancel task** in task details first displays downstream impact. Only the current task is cancelled by default; **Also cancel eligible downstream tasks** explicitly expands the scope. Finished or delivered tasks retain their state. If tasks or dependencies change before confirmation, the entire operation is rejected and requires another preview. Large dependency chains preview at most 999 downstream tasks and disclose truncation. The current task can still be stopped, but an incompletely previewed cascade is forbidden. Cancellations and per-item audit events commit together.
 
 For requirement revisions through the API, `POST /api/task/revise` accepts an optional nonblank `request_id` of up to 100 characters. If the response is lost, retry with the same ID, task, supplement, and reason to recover the original receipt. Reuse with a different task or content is rejected. Use a fresh ID for each new revision. Omitting the field submits an ordinary revision.
+
+When the runtime advertises `task-revisions`, send `expected_run_id` and `task_revision` from the displayed `GET /api/task` or `GET /api/run` response unchanged to `POST /api/task/revise` or `POST /api/retry`. The run ID is an empty string before the first attempt and identifies the displayed attempt in a historical view. The revision fingerprints the task row. If either supplied value is stale, the server returns HTTP 409 with `task_revision_conflict`. Refresh and review the current task before submitting again. Omitting both fields preserves legacy behavior. Retry also accepts a `request_id`. Both endpoints check successful receipts first, so replaying the same request returns the original result without reissuing a single-task grant.
 
 **Requirement revisions** loads each diff and complete before/after text when expanded, with more history available through pagination. New revisions atomically retain the resulting snapshot, input hashes and candidate invalidation effects; later runs require fresh verification. Older entries without resulting snapshots retain their original supplements and state the missing evidence explicitly. They do not infer the final requirements. Above 2,000 lines, complete before/after text replaces expensive diff computation. History remains subject to retention policies.
 

@@ -29,15 +29,23 @@ test('approval forwards the displayed revision and shows observation evidence',a
  const observation=app.indexOf('function observationPanel(');
  const context={el:node,t:text=>text,stamp:seconds=>`time ${seconds}`,window:{},
   uiConfirm:async(_message,content)=>{
-   assert.match(content.children[0].children[0].textContent,/批准已记录/);
+   assert.match(content.children[0].children[0].textContent,/待批准/);
    assert.match(content.children[0].children[1].textContent,/exact-patch/);
-   content.children[1].children[0].value='verified';
+   assert.equal(content.children[1].textContent,'verified diff');
+   content.children[2].children[0].value='verified';
    return true;
   }};
  vm.runInNewContext(app.slice(approval,app.indexOf('let navigationHomeProject',approval))+
   app.slice(observation,app.indexOf('function taskOutcome(',observation)),context);
- const record={state:'approved',revision:'exact-revision',candidate:{patch:'exact-patch',verification:'digest'}};
- const grant=await context.confirmCandidateApproval({delivery_record:record});
+ const record={state:'awaiting_approval',can_approve:true,revision:'exact-revision',candidate:{patch:'exact-patch',verification:'digest'}};
+ const candidate={kind:'original',run_id:'r',revision:'exact-revision',patch_hash:'exact-patch'};
+ const data={id:'r',state:'awaiting_approval',delivery_record:record,candidate_review:candidate};
+ context.window.RSIExperience={loadDiff:async(id,review)=>{
+  assert.equal(id,data.id);assert.equal(review,candidate);return {patch:'verified diff'};
+ }};
+ for(const state of ['reconciliation','approved','invalidated','recorded'])
+  assert.equal(await context.confirmCandidateApproval({...data,delivery_record:{...record,state}}),null);
+ const grant=await context.confirmCandidateApproval(data);
  assert.equal(grant.revision,'exact-revision');
  assert.equal(grant.reason,'verified');
  const panel=context.observationPanel({state:'pending_attribution',metric:'fixed_check_verdict',pass_ratio:0,

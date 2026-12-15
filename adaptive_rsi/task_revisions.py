@@ -1,7 +1,38 @@
 """Exact requirement revisions and the verification invalidations they caused."""
 import difflib
 
+from .config import fingerprint
 from .store import decode_object
+
+
+class TaskRevisionConflict(ValueError):
+    code = "task_revision_conflict"
+    status = 409
+
+    def __init__(self):
+        super().__init__("Task or latest run changed. Refresh before submitting again.")
+
+
+def latest_run_id(db, task):
+    row = db.execute("SELECT id FROM runs WHERE task=? ORDER BY started DESC,rowid DESC LIMIT 1",
+                     (task,)).fetchone()
+    return row["id"] if row else ""
+
+
+def task_version(task):
+    # Hash requirement and execution state, excluding orthogonal queue-ordering
+    # edits (urgency/updated from /api/task/schedule) so saving queue settings
+    # in the same dialog does not falsely conflict with a requirement supplement.
+    return fingerprint({k: v for k, v in dict(task).items() if k not in ("urgency", "updated")})
+
+
+def check_version(db, row, expected_run_id, task_revision):
+    """Called after receipt lookup, before any mutation in BEGIN IMMEDIATE."""
+    if expected_run_id is None and task_revision is None:
+        return
+    if (not row or (task_revision is not None and task_version(row) != task_revision)
+            or (expected_run_id is not None and latest_run_id(db, row["id"]) != expected_run_id)):
+        raise TaskRevisionConflict()
 
 
 def revision_page(store, task, project, before=2**63 - 1):

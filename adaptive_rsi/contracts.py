@@ -3,6 +3,15 @@
 API_VERSION = 2
 
 CAPABILITIES = {
+    "guardrail-lifecycle": "compile, replay, promote and retire project guardrails",
+    "memory-utility": "randomized memory evidence and staged outcomes",
+    "desktop-queue": "paged desktop task queue and readiness",
+    "single-goal": "explicit single-task execution on paused projects",
+    "candidate-review-version": "version-bound patch review and approval",
+    "settlement-reconcile": "reconcile uncertain model requests before retry",
+    "task-revisions": "conditional task revision and retry with replayable receipts",
+    "project-preview": "preview a repository path on the runtime",
+    "event-cursor": "compare the state snapshot with the project event stream",
     "operation-history": "list recent backup and restore-check receipts",
     "operations": "background operation receipts, progress and safe cancellation",
     "desktop-update-drain": "serialized application replacement after runtime work drains",
@@ -16,7 +25,29 @@ CAPABILITIES = {
     "shutdown-progress": "readable graceful shutdown phase and remaining work",
 }
 
+def _guardrail_body(required, **fields):
+    return {"type": "object", "additionalProperties": False, "required": ["project", "id", "source", *required],
+            "properties": {"project": {"type": "string"}, "id": {"type": "string"},
+                           "source": {"const": "human:console"}, **fields}}
+
+
+_CASES = {"type": "array", "minItems": 1, "items": {"type": "object"}}
+GUARDRAIL_REQUESTS = {
+    "guardrails/compile": _guardrail_body(
+        ["name", "kind"], name={"type": "string", "maxLength": 200},
+        kind={"enum": ["conclusive_arms", "activation_parity", "human_takeover"]},
+        tier={"enum": ["observe", "advise", "enforce"], "description": "Requested only. Starts in observe."}),
+    "guardrails/replay": _guardrail_body(["mistakes", "correct", "exceptions"],
+                                         mistakes=_CASES, correct=_CASES, exceptions=_CASES),
+    "guardrails/promote": _guardrail_body(
+        ["tier"], tier={"enum": ["advise", "enforce"]},
+        replay_digest={"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Required for enforce"},
+        approval_receipt={"type": "string", "maxLength": 4096, "description": "For the host identity verifier"}),
+    "guardrails/retire": _guardrail_body(["reason"], reason={"type": "string", "minLength": 1, "maxLength": 2000}),
+}
+
 ERRORS = {
+    "task_revision_conflict": "Task or latest run changed. Refresh before submitting again.",
     "invalid_configuration": "A configuration field name, type or value is invalid",
     "invalid_request": "The request body or parameters are invalid",
     "config_revision_conflict": "Settings changed in another window",

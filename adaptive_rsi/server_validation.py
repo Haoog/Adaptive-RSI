@@ -33,6 +33,13 @@ No current knowledge to revoke
 A revocation reason is required
 Invalid reason
 No active guardrail
+Repeated independent lessons required
+Confirmed knowledge required
+Choose a named host check and proposer
+Replay requires mistakes, correct implementations and legitimate exceptions
+Historical mistakes require a full commit SHA
+Guardrail changed during replay
+Replay changes require a new review
 Guardrail promotion must advance one tier
 Clean, complete historical replay required
 Invalid historical replay

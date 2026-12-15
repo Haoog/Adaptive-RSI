@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from . import settlement
 from .adapters import detect
 from .agent import CodexAgent
 from .config import BUILTIN_PROVIDERS, DEFAULTS, InvalidDeploymentHealth, compatibility, fingerprint, merge, relative_path, validate, validate_legacy_schedule, within_hours
@@ -20,6 +21,7 @@ from .evaluator import Evaluator, check_identity
 from .gitops import changes, git, origin_repository, repository, snapshot
 from .process import Cancelled, checked
 from .store import decode_object, encode, issue_snapshot_pending, record_issue_sync_corrupt, uid
+from .task_revisions import check_version
 from .knowledge import Knowledge
 from .maintenance import Maintenance
 from .pipeline import AcceptanceBaselineUnavailable
@@ -200,7 +202,7 @@ def attempt_diagnosis(result):
 
 class Runtime(Maintenance):
     @classmethod
-    def open(cls, root, agent=None):
+    def open(cls, root, agent=None, *, verify_guardrail_human=None):
         """Claim service ownership before any schema or operation initialization."""
         from .store import Store
         root = Path(root).expanduser().resolve()
@@ -210,7 +212,7 @@ class Runtime(Maintenance):
         try:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             store = Store(root)
-            runtime = cls(store, agent=agent)
+            runtime = cls(store, agent=agent, verify_guardrail_human=verify_guardrail_human)
             runtime.lockfile = lock
             return runtime
         except BaseException as error:
@@ -221,9 +223,11 @@ class Runtime(Maintenance):
                 raise RuntimeError("Another runtime already owns this state directory") from None
             raise
 
-    def __init__(self, store, agent=None):
+    def __init__(self, store, agent=None, *, verify_guardrail_human=None):
+        from .learning import Guardrails
         self.store = store
         self.knowledge = Knowledge(store)
+        self.guardrails = Guardrails(store, verify_guardrail_human)
         self.agent = agent or CodexAgent(store)
         self.evaluator = Evaluator(store)
         self._shutdown = {"phase": "running", "started": None, "ended": None,
@@ -772,6 +776,8 @@ class Runtime(Maintenance):
                 # 检查与重排同事务：取消中的 worker 仍靠任务状态接收停止信号。
                 if db.execute("SELECT 1 FROM runs WHERE task=? AND ended IS NULL", (prior["id"],)).fetchone():
                     return prior["id"]
+                if settlement.held(db, prior["id"]):
+                    return prior["id"]
                 if prior["state"] in ["queued", "planning", "executing", "evaluating", "waiting_budget"]:
                     if prior["state"] == "queued":
                         db.execute("UPDATE tasks SET priority=max(priority,?) WHERE id=?", (priority, prior["id"]))
@@ -801,24 +807,55 @@ class Runtime(Maintenance):
         self.wake.set()
         return task
 
-    def retry(self, task, reason=None, force=False, *, candidate_review=None):
+    def retry(self, task, reason=None, force=False, *, candidate_review=None, review_revision=None, run_once=False,
+              expected_run_id=None, task_revision=None, request_id=None):
         from .task_lifecycle import intervention_reason
         intervention_reason(reason)
+        if type(run_once) is not bool:
+            raise ValueError("run_once must be a boolean")
         if type(force) is not bool:
             raise ValueError("force must be a boolean")
+        if request_id is not None:
+            if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 100:
+                raise ValueError("request_id must contain 1..100 characters")
+            signature = fingerprint({"retry": task, "reason": reason, "force": force, "run_once": run_once,
+                                     "candidate_review": candidate_review, "review_revision": review_revision})
+        review_error = None
+        if candidate_review is not None:
+            from .candidate_artifacts import CandidateError, read_patch
+            # File/Git verification stays outside the write transaction. A
+            # committed retry can itself make the old candidate unreadable.
+            try:
+                reviewed, _ = read_patch(self, candidate_review, review_revision, reviewing=True)
+            except CandidateError as exc:
+                review_error = exc
         with self.dispatch_lock, self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM tasks WHERE id=?", (task,)).fetchone()
+            if request_id is not None and row:
+                prior = db.execute("SELECT task,signature FROM submissions WHERE project=? AND request=?",
+                                   (row["project"], request_id)).fetchone()
+                if prior:
+                    if prior["task"] != task or prior["signature"] != signature:
+                        raise ValueError("Submission ID was already used with different content")
+                    return
+            check_version(db, row, expected_run_id, task_revision)
+            if review_error:
+                raise review_error
             if not row:
                 raise ValueError("This task cannot be retried")
-            # 归档冻结与入队写入必须同事务判定，避免归档后留下隐藏队列。
-            self.require_active_project(row["project"])
+            # An in-flight intent can still receive a definitive response.
             if db.execute("SELECT 1 FROM runs WHERE task=? AND ended IS NULL", (task,)).fetchone():
                 raise ValueError("Wait for the active run to finish stopping before retrying or supplementing this task")
+            settlement.require_clear(db, task)
+            # 归档冻结与入队写入必须同事务判定，避免归档后留下隐藏队列。
+            owner = self.require_active_project(row["project"])
+            if run_once and (not owner["paused"] or row["source"].startswith("system_")):
+                raise ValueError("Single-task authorization requires a paused project and a non-system task")
             if candidate_review is not None:
                 from .maintenance_evidence import full_sha
-                from .storage_tools import read_patch_preview, run_artifact_path
-                latest = db.execute("SELECT id,path,state,result FROM runs WHERE task=? "
+                from .delivery_approval import records_for
+                latest = db.execute("SELECT * FROM runs WHERE task=? "
                                     "ORDER BY started DESC,rowid DESC LIMIT 1", (task,)).fetchone()
                 outcome = decode_object(latest["result"]) if latest else {}
                 risk = outcome.get("candidate_static_review") or {}
@@ -826,34 +863,18 @@ class Runtime(Maintenance):
                         row["state"] != "blocked" or not reason or not reason.strip() or
                         not isinstance(risk, dict) or not full_sha(risk.get("approval"))):
                     raise ValueError("Review the latest blocked candidate and enter a review reason")
-                try:
-                    path = run_artifact_path(self.store, latest, "candidate.patch")
-                    if path != self.store.root / "runs" / latest["id"] / "candidate.patch":
-                        raise ValueError("Unexpected candidate path")
-                    payload = read_patch_preview(path)
-                    patch = payload.decode("utf-8").removesuffix("\n") if payload is not None else None
-                except (ValueError, OSError, RuntimeError):
-                    raise ValueError("The candidate patch is unavailable") from None
-                if patch is None or fingerprint(patch) != risk.get("patch_hash"):
-                    raise ValueError("The reviewed patch changed or exceeds the preview limit")
+                if (reviewed.run != dict(latest) or reviewed.task != dict(row) or
+                        reviewed.records != records_for(db.execute, latest["id"])):
+                    raise CandidateError("candidate_revision_conflict")
                 db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",
                            ("candidate-risk-approved:" + task, encode({"token": risk["approval"], "state": str(self.store.root)})))
             if force and row["source"] != "system_evolve":
                 raise ValueError("A forced retry is only available for evolution tasks")
             # 排队中的任务无论处于正常队列还是失败/额度退避期，都允许手动提前。
-            scheduled_retry = row["state"] == "queued" and row["available"] > time.time()
+            scheduled_retry = row["state"] == "queued" and (run_once or row["available"] > time.time())
             if not scheduled_retry and row["state"] not in ["failed", "blocked", "waiting_budget", "interrupted", "cancelled", "insufficient_evidence", "deferred", "rejected", "expired", "obsolete"]:
                 raise ValueError("This task cannot be retried")
-            # 重试要求全新验证；同事务撤销旧候选与尚未领取的批准任务，保留已交付回执。
-            now = time.time()
-            db.execute("UPDATE tasks SET state='cancelled',updated=? WHERE project=? "
-                       "AND source='system_publish' AND state='queued' AND body IN "
-                       "(SELECT id FROM runs WHERE task=? AND state='awaiting_approval')",
-                       (now, row["project"], task))
-            db.execute("UPDATE runs SET state='superseded' WHERE task=? AND state='awaiting_approval'", (task,))
-            # 手动重试代表用户明确要求重新验证：清零基础设施退避计数，瞬时故障仍可自动重试。
-            db.execute("UPDATE tasks SET state='queued',available=0,infra_retries=0,cooldown_waits=0,attempts=0,budget_waits=0,updated=? WHERE id=?", (now, task))
-            db.execute("DELETE FROM settings WHERE key=?", ("dependency-review:" + task,))
+            now = self._queue_retry(db, row)
             if force:
                 # 明确的人工重试凭据：只被下一次实验读取一次，不能成为永久绕过去重的开关。
                 db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",
@@ -863,10 +884,43 @@ class Runtime(Maintenance):
                        (row["project"], encode({"task": task, "reason": reason,
                         "before": {"state": row["state"], "attempts": row["attempts"], "available": row["available"]},
                         "after": {"state": "queued", "attempts": 0, "available": 0}, "force": force,
+                        **({"run_once": True} if run_once else {}),
                         **({"candidate_review": candidate_review} if candidate_review else {})}), now))
+            if request_id is not None:
+                db.execute("INSERT INTO submissions(project,request,signature,task) VALUES (?,?,?,?)",
+                           (row["project"], request_id, signature, task))
+            db.commit()
+            if run_once:
+                self._single_goals.setdefault(row["project"], {})[task] = now
         self.wake.set()
 
-    def revise_task(self, task, supplement, reason=None, request_id=None):
+    @staticmethod
+    def _queue_retry(db, row):
+        task = row["id"]
+        # 重试要求全新验证；同事务撤销旧候选与尚未领取的批准任务，保留已交付回执。
+        now = time.time()
+        db.execute("UPDATE tasks SET state='cancelled',updated=? WHERE project=? "
+                   "AND source='system_publish' AND state='queued' AND body IN "
+                   "(SELECT id FROM runs WHERE task=? AND state='awaiting_approval')",
+                   (now, row["project"], task))
+        db.execute("UPDATE runs SET state='superseded' WHERE task=? AND state='awaiting_approval'", (task,))
+        # 手动重试代表用户明确要求重新验证：清零基础设施退避计数，瞬时故障仍可自动重试。
+        db.execute("UPDATE tasks SET state='queued',available=0,infra_retries=0,cooldown_waits=0,attempts=0,budget_waits=0,updated=? WHERE id=?", (now, task))
+        db.execute("DELETE FROM settings WHERE key=?", ("dependency-review:" + task,))
+        return now
+
+    def resolve_settlement(self, **request):
+        with self.dispatch_lock, self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            receipt, grant = settlement.resolve(self, db, request)
+            db.commit()
+            if grant:
+                project, task, version = grant
+                self._single_goals.setdefault(project, {})[task] = version
+        self.wake.set()
+        return receipt
+
+    def revise_task(self, task, supplement, reason=None, request_id=None, *, expected_run_id=None, task_revision=None):
         from .task_lifecycle import intervention_reason
         intervention_reason(reason)
         if not isinstance(supplement, str) or not supplement.strip() or len(supplement) > 10000:
@@ -883,11 +937,14 @@ class Runtime(Maintenance):
                         raise ValueError("Revision request ID was already used with different content")
                     return json.loads(prior["response"])
             row = db.execute("SELECT * FROM tasks WHERE id=?", (task,)).fetchone()
+            check_version(db, row, expected_run_id, task_revision)
             if not row:
                 raise ValueError("Pause or finish active work before supplementing this task")
             # 归档项目不接受需求写入，恢复后才允许明确操作。
             self.require_active_project(row["project"])
             active = db.execute("SELECT id FROM runs WHERE task=? AND ended IS NULL", (task,)).fetchone()
+            if not active:
+                settlement.require_clear(db, task)
             if active and (row["state"] not in ["planning", "executing", "evaluating"] or
                            db.execute("SELECT 1 FROM settings WHERE key=?", ("run-stop:" + active["id"],)).fetchone()):
                 raise ValueError("Wait for the active run to finish stopping before retrying or supplementing this task")
@@ -1019,7 +1076,7 @@ class Runtime(Maintenance):
                 with self.store.connect() as db:
                     db.execute("BEGIN IMMEDIATE")
                     latest = provider_retry_run(db, task["id"], owner)
-                    if latest != run:
+                    if latest != run or settlement.held(db, task["id"]):
                         continue
                     count += db.execute(
                         "UPDATE tasks SET state='queued',available=0,infra_retries=0,cooldown_waits=0,updated=? "
@@ -1032,9 +1089,16 @@ class Runtime(Maintenance):
         return cancel(self, task, cascade, expected, reason)
 
     def deliver(self, run_id, automatic=False, reason=None, revision=None, console=False):
+        verified = None
+        if console or revision is not None:
+            # Do not let callers substitute metadata for a successful content verification.
+            from .candidate_artifacts import read_patch
+            verified, _ = read_patch(self, run_id, revision, approving=True)
         with self.dispatch_lock:
+            if console:
+                self.updates.require_ready()
             try:
-                return self._deliver(run_id, automatic, reason, revision, console)
+                return self._deliver(run_id, automatic, reason, revision, console, verified)
             except IssueSyncCorruptPending as exc:
                 # _deliver 的拒绝随事务一起回滚；损坏进度事件必须在回滚之后用
                 # 独立连接补写，否则阻断没有持久诊断。阻断语义不变：原异常照抛，
@@ -1046,8 +1110,8 @@ class Runtime(Maintenance):
                         "Failed to record corrupt issue sync progress for %s", exc.project)
                 raise
 
-    def _deliver(self, run_id, automatic=False, reason=None, revision=None, console=False):
-        from .delivery_approval import APPROVAL_PREFIX, approval_version, setting
+    def _deliver(self, run_id, automatic=False, reason=None, revision=None, console=False, verified=None):
+        from .delivery_approval import APPROVAL_PREFIX, approval_version, can_approve, records_for, setting
         from .task_lifecycle import intervention_reason
         intervention_reason(reason)
         now = time.time()
@@ -1089,8 +1153,17 @@ class Runtime(Maintenance):
             bound = approval_version(original, source, generation, target, self.config(original['project']))
             if bound:
                 evidence[0]["version_bound"] = True
-            if revision is not None and (not bound or revision != fingerprint(bound)):
-                raise ValueError("Candidate version changed; reopen the task before approving")
+            from .candidate_artifacts import CandidateError
+            if db.execute("SELECT 1 FROM settings WHERE key IN (?,?,?)",
+                          tuple(prefix + run_id for prefix in
+                                ("delivery:", "delivery-push:", "delivery-generation-pr:"))).fetchone():
+                raise CandidateError("candidate_revision_conflict")
+            if console or revision is not None:
+                records = records_for(db.execute, run_id)
+                if (not verified or verified.run_id != run_id or verified.revision != revision
+                        or not can_approve(bound, records, prior, original) or revision != fingerprint(bound)
+                        or records != verified.records or result.get("pr")):
+                    raise CandidateError("candidate_revision_conflict")
             if prior and (prior["state"] in ("planning", "executing", "evaluating") or
                           (automatic and (prior["state"] == "queued" or generation))):
                 return prior["id"]
@@ -1808,7 +1881,7 @@ class Runtime(Maintenance):
                     rows = self.store.query(
                         "SELECT tasks.id,tasks.updated,(" + self.store.ready_clause() + ") AS ready "
                         "FROM json_each(?) grants JOIN tasks ON tasks.id=grants.value "
-                        "WHERE tasks.project=? AND source='goal' AND state='queued' AND NOT EXISTS "
+                        "WHERE tasks.project=? AND source NOT LIKE 'system_%' AND state='queued' AND NOT EXISTS "
                         "(SELECT 1 FROM settings WHERE key='project-archived:'||tasks.project) "
                         "ORDER BY tasks.created,tasks.id", (time.time(), encode(list(grants)), identifier))
                     rows = [row for row in rows if grants.get(row["id"]) == row["updated"]]
@@ -1842,7 +1915,7 @@ class Runtime(Maintenance):
                 target = project.get("_single_goal")
                 if project["paused"] and not target:
                     continue
-                selection = " AND id=? AND updated=? AND source='goal'" if target else ""
+                selection = " AND id=? AND updated=? AND source NOT LIKE 'system_%'" if target else ""
                 task = self.store.one("SELECT min(created) AS oldest FROM tasks WHERE project=? AND " +
                                       self.store.ready_clause() + source_filter + selection,
                                       (project["id"], now, *(target or ())))
@@ -1947,30 +2020,42 @@ class Runtime(Maintenance):
                         except Exception:
                             logging.getLogger(__name__).warning(
                                 "Fair ledger failure event could not be recorded", exc_info=True)
+                    # ThreadPoolExecutor can enqueue work and then fail to start a thread.
+                    # The ticket makes a delayed start and a refund mutually exclusive.
+                    ticket = concurrent.futures.Future()
+
+                    def admitted(worker_run, gate=ticket):
+                        if gate.set_running_or_notify_cancel():
+                            return self.process(worker_run)
+
                     try:
-                        future = self.pool.submit(self.process, run)
+                        future = self.pool.submit(admitted, run)
                     except Exception:
-                        # 准入失败不是任务尝试：claim 已经自增 attempts，这里必须归还，
-                        # 否则一次线程/内存耗尽就会吃掉任务仅有的自动重试额度（与
-                        # provider 故障路径的归还约定一致）。同时写入退避时间，避免
-                        # 故障持续时每个调度节拍都新建一条 interrupted run。
-                        backoff = time.time() + ADMISSION_BACKOFF_SECONDS
-                        self.store.execute("UPDATE tasks SET attempts=max(0,attempts-1) WHERE id=?",
-                                           (run["task"],))
-                        transitioned = self.store.transition(
-                            run["id"], "interrupted", {"reason": "Worker admission failed"}, True,
-                            task_fields={"state": "queued", "available": backoff})
-                        if transitioned and self.store.one(
-                                "SELECT state FROM tasks WHERE id=?", (run["task"],))["state"] == "queued":
-                            self.store.event("infrastructure_retry",
-                                             "Worker pool rejected submission; retry scheduled",
-                                             run["project"], run["id"],
-                                             {"code": "admission", "retry_at": backoff})
+                        if ticket.cancel():
+                            self._refund_admission(run)
                         raise
                     with self._futures_lock:
                         self.futures.add(future)
                         self._future_runs[future] = run["id"]
                     future.add_done_callback(lambda _: self.wake.set())
+
+    def _refund_admission(self, run):
+        backoff = time.time() + ADMISSION_BACKOFF_SECONDS
+        if not self.store.transition(run["id"], "interrupted", {"reason": "Worker admission failed"},
+                                     True, admission_backoff=backoff):
+            return
+        # Only the exact version written by this transition may inherit the grant.
+        row = self.store.one(
+            "SELECT t.updated FROM tasks t JOIN runs r ON r.task=t.id JOIN projects p ON p.id=t.project "
+            "WHERE r.id=? AND r.state='interrupted' AND t.state='queued' AND t.updated=r.ended "
+            "AND t.available=? AND p.paused=? AND NOT EXISTS "
+            "(SELECT 1 FROM settings WHERE key='project-archived:'||t.project)",
+            (run["id"], backoff, int(bool(run.get("_single_goal")))))
+        if row:
+            if run.get("_single_goal"):
+                self._single_goals.setdefault(run["project"], {})[run["task"]] = row["updated"]
+            self.store.event("infrastructure_retry", "Worker pool rejected submission; retry scheduled",
+                             run["project"], run["id"], {"code": "admission", "retry_at": backoff})
 
     def queue_postprocess(self, run):
         key = 'postprocess:' + run['id']
@@ -2665,8 +2750,10 @@ class Runtime(Maintenance):
             key = self.store.reserve_case_exposure(run["project"], exposure["case"], exposure["experiment"],
                                                   exposure["limit"]) if exposure else None
             cancelled = lambda: self.is_cancelled(run) or bool(cancel and cancel())
-            result = self.agent.invoke(role, DATA_RULE + "\n" + text, workspace, run["project"], run["id"],
-                                       config, cancelled, protected)
+            from .adaptive_routing import difficulty_context
+            with difficulty_context(run.get("_difficulty_context")):
+                result = self.agent.invoke(role, DATA_RULE + "\n" + text, workspace, run["project"], run["id"],
+                                           config, cancelled, protected)
             if cancelled():
                 raise Cancelled('Model invocation cancelled or stage deadline exceeded')
             if key:
@@ -2736,6 +2823,10 @@ class Runtime(Maintenance):
             project = self.project(run["project"])
             task = self.store.one("SELECT * FROM tasks WHERE id=?", (run["task"],))
             config = json.loads(run["config"])
+            solver = None
+            if not task["source"].startswith("system_"):
+                from .solver_policy import active_solver_policy
+                solver = active_solver_policy(self.store, project["id"], compatibility(config), run_id=run["id"])
             directory = self.store.root / "runs" / run["id"]
             directory.mkdir(parents=True, exist_ok=True)
             self.store.execute("UPDATE runs SET path=? WHERE id=?", (str(directory), run["id"]))
@@ -2874,7 +2965,8 @@ class Runtime(Maintenance):
             if task["source"] == "issue" and not self.issue_still_open(project, task, config):
                 self.store.transition(run["id"], "obsolete", {"reason": "Issue is closed"}, True)
                 return
-            outcome = self.execute_candidate(run, project, task, source, base, directory, workspace, strategies)
+            outcome = self.execute_candidate(run, project, task, source, base, directory, workspace, strategies,
+                                             solver_policy=solver)
             if outcome is None:
                 return
             if outcome.get("decision") != "pass":
@@ -2935,6 +3027,12 @@ class Runtime(Maintenance):
                 self.store.event("postprocess_failed", "Completed candidate post-processing failed",
                                  run["project"], run["id"], {"failure": problem})
                 logging.getLogger(__name__).exception("Candidate post-processing failed: %s", run["id"])
+                return
+            with self.store.connect() as db:
+                hold = settlement.held(db, run["task"])
+            if hold or problem["code"] == "settlement_unknown":
+                problem = settlement.blocked_failure(hold) if hold else problem
+                self.store.transition(run["id"], "blocked", {"reason": problem["detail"], "failure": problem}, True)
                 return
             state = "waiting_budget" if problem["code"] == "budget" else "blocked"
             task = self.store.one("SELECT * FROM tasks WHERE id=?", (run["task"],))
@@ -3238,7 +3336,9 @@ class Runtime(Maintenance):
                                 break
                     if prior:
                         reason = "retained"
-                        if prior["state"] == "merged":
+                        if settlement.held(db, prior["id"]):
+                            reason = "manual_review_wait"
+                        elif prior["state"] == "merged":
                             reason = "reported_recurrence"
                         elif prior["state"] in REDISCOVERABLE_STATES:
                             last = db.execute("SELECT result FROM runs WHERE task=? ORDER BY started DESC,rowid DESC LIMIT 1",

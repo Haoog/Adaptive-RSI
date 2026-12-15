@@ -15,6 +15,28 @@ import uuid
 from pathlib import Path
 from zoneinfo import ZoneInfoNotFoundError
 
+from . import settlement
+
+
+class CallLimitExceeded(RuntimeError):
+    """An explicitly bounded host operation exhausted its provider requests."""
+
+
+_CALL_CEILING = contextvars.ContextVar("rsi_call_ceiling", default=None)
+
+
+@contextlib.contextmanager
+def bounded_calls(run, ceiling):
+    """Scope an absolute reservation ceiling to this operation, including native tool turns."""
+    prior = _CALL_CEILING.get()
+    if prior and prior[0] == run:
+        ceiling = min(ceiling, prior[1])
+    token = _CALL_CEILING.set((run, ceiling))
+    try:
+        yield
+    finally:
+        _CALL_CEILING.reset(token)
+
 
 # /api/state 单次请求会执行十几条查询；8 个复用连接足以覆盖线程池的并发峰值，
 # 池满时新借出的连接用完直接关闭，不阻塞调用方。
@@ -290,6 +312,8 @@ def _install_notifications(db):
     db.create_function("rsi_notice", 4, lambda *args: encode(_notice(*args)))
     project = "(SELECT project FROM runs WHERE id=NEW.run)"
     specs = (
+        ("tasks", "task", "NEW.project", "NULL", "NULL,NEW.state,NULL,NULL",
+         "state,available,priority,urgency,created,updated,title,body"),
         ("runs", "run", "NEW.project", "NEW.id", "NEW.state,NEW.state,NULL,NULL", "state,ended"),
         ("stages", "stage", project, "NEW.run", "NEW.stage,'completed',NULL,NULL", "stage"),
         ("phase_times", "phase", project, "NEW.run",
@@ -302,10 +326,15 @@ def _install_notifications(db):
     for table, kind, scope, run, fields, columns in specs:
         if table not in tables:
             continue
+        if table == "tasks":
+            present = {row[1] for row in db.execute("PRAGMA main.table_info(tasks)")}
+            if "projects" not in tables or not {"project", "state"} <= present:
+                continue
+            columns = ",".join(key for key in columns.split(",") if key in present)
         operations = ["INSERT"]
         if columns:
             operations.append("UPDATE" if columns == "*" else "UPDATE OF " + columns)
-        if columns == "*":
+        if columns == "*" or table == "tasks":
             operations.append("DELETE")
         for operation in operations:
             name = "rsi_" + table + "_" + operation.split()[0]
@@ -313,6 +342,9 @@ def _install_notifications(db):
             args = "NULL,'removed',NULL,NULL" if operation == "DELETE" else fields
             # Never turn a damaged evidence link into a second orphan event.
             valid = f"EXISTS(SELECT 1 FROM projects WHERE id={target})"
+            if table == "tasks" and operation.startswith("UPDATE"):
+                changed = " OR ".join(f"NEW.{key} IS NOT OLD.{key}" for key in columns.split(","))
+                valid = f"({changed}) AND {valid}"
             if run != "NULL":
                 valid += f" AND ({run} IS NULL OR EXISTS(SELECT 1 FROM runs WHERE id={run} AND project={target}))"
             if table == "project_knowledge" and operation == "UPDATE":
@@ -320,7 +352,7 @@ def _install_notifications(db):
                 valid += " AND NEW.consolidated IS OLD.consolidated"
             if table == "calls":
                 valid = f"({valid}) OR (NEW.project='model-center' AND NEW.run LIKE 'model-test-%')"
-            db.execute(f"""CREATE TEMP TRIGGER {name} AFTER {operation} ON main.{table} WHEN {valid}
+            db.execute(f"""CREATE TEMP TRIGGER IF NOT EXISTS {name} AFTER {operation} ON main.{table} WHEN {valid}
                          BEGIN
                            INSERT INTO events(project,run,kind,message,data,created)
                            VALUES ({target},{run},'{kind}','{kind}',rsi_notice({args}),
@@ -335,7 +367,8 @@ def stream_event(row):
     except RecursionError:
         raw = {}
     kind = row["kind"]
-    if kind not in ("stage", "phase", "run", "call", "knowledge", "learning", "native_tool", "config", "project"):
+    if kind not in ("stage", "phase", "run", "task", "call", "knowledge", "learning", "native_tool",
+                    "config", "models", "project"):
         kind = "change"
     data = _notice(raw.get("stage", raw.get("role")), raw.get("status", raw.get("state")),
                    raw.get("seconds"), raw.get("counts"))
@@ -680,8 +713,9 @@ class Store:
     @contextlib.contextmanager
     def snapshot(self):
         """Serve related reads from one SQLite transaction on this thread."""
-        if getattr(self._read_snapshot, "connection", None) is not None:
-            yield
+        active = getattr(self._read_snapshot, "connection", None)
+        if active is not None:
+            yield active
             return
         with self.connect() as db:
             db.execute("BEGIN")
@@ -690,7 +724,7 @@ class Store:
             with self._metrics_lock:
                 self._active_snapshots[token] = time.monotonic()
             try:
-                yield
+                yield db
             finally:
                 with self._metrics_lock:
                     self._active_snapshots.pop(token, None)
@@ -864,10 +898,13 @@ class Store:
             raise ValueError("Relationship audit limit must be 1..1000")
         result = {}
         truncated = {}
-        for name, sql in checks.items():
-            rows = self.query(sql + " LIMIT ?", (limit + 1,))
-            result[name] = [row[next(iter(row))] for row in rows[:limit]]
-            truncated[name] = len(rows) > limit
+        from .storage_tools import evidence_ownership_checks
+        with self.snapshot() as db:
+            checks.update(evidence_ownership_checks(db))
+            for name, sql in checks.items():
+                rows = self.query(sql + " LIMIT ?", (limit + 1,))
+                result[name] = [row[next(iter(row))] for row in rows[:limit]]
+                truncated[name] = len(rows) > limit
         result["_truncated"] = truncated
         result["_limit"] = limit
         return result
@@ -1153,9 +1190,22 @@ class Store:
         return self.one("SELECT (SELECT min(seq) FROM events) AS oldest, "
                         "coalesce((SELECT seq FROM sqlite_sequence WHERE name='events'),0) AS latest")
 
+    def event_cursor(self, project):
+        """Read alongside /state or alone for a cheap periodic consistency check."""
+        with self.snapshot():
+            latest = self.event_bounds()["latest"]
+            # Separate indexed seeks avoid scanning a busy unrelated project.
+            relevant = max(self.one("SELECT coalesce(max(seq),0) AS seq FROM events WHERE project IS ?",
+                                    (scope,))["seq"] for scope in (project, None, "", "global"))
+            return {"runtime_epoch": self.runtime_epoch, "latest_seq": latest, "project_seq": relevant,
+                    "config_revision": self.config_revision(project),
+                    "global_config_revision": self.config_revision()}
+
     def events_since(self, since, project=None, limit=128):
         sql = ("SELECT seq,run,kind,created,substr(data,1,8192) AS data FROM events WHERE seq>? "
-               + ("AND project=? " if project else "") + "ORDER BY seq ASC LIMIT ?")
+               + ("AND (project=? OR project IS NULL OR project='' OR "
+                  "(project='global' AND kind IN ('config','models'))) " if project else "")
+               + "ORDER BY seq ASC LIMIT ?")
         args = (since, project, limit) if project else (since, limit)
         return [stream_event(row) for row in self.query(sql, args)]
 
@@ -1307,7 +1357,7 @@ class Store:
     def ready_clause():
         return ("state='queued' AND available<=? AND NOT EXISTS "
                 "(SELECT 1 FROM task_dependencies d LEFT JOIN tasks p ON p.id=d.dependency "
-                "WHERE d.task=tasks.id AND (p.id IS NULL OR p.state<>'merged'))")
+                "WHERE d.task=tasks.id AND (p.id IS NULL OR p.state<>'merged')) AND " + settlement.NO_HOLD)
 
     @staticmethod
     def claim_keys(fair=False):
@@ -1402,7 +1452,7 @@ class Store:
                 keys = self.claim_keys(fair)
                 order = ", ".join(keys)
                 base = "SELECT * FROM tasks WHERE project=? AND " + self.ready_clause() + source_filter
-                single_filter = " AND id=? AND updated=? AND source='goal'" if single_goal else ""
+                single_filter = " AND id=? AND updated=? AND source NOT LIKE 'system_%'" if single_goal else ""
                 base += single_filter
                 after = None
                 rescan = False
@@ -1584,7 +1634,7 @@ class Store:
         return applied
 
     def transition(self, run, state, result=None, terminal=False, task_fields=None,
-                   clear_failure_on_stop=False, failure_monitor=None):
+                   clear_failure_on_stop=False, failure_monitor=None, admission_backoff=None):
         """Persist a transition, resolving stop requests atomically; return whether a write occurred."""
         now = time.time()
         with self.connect() as db:
@@ -1592,7 +1642,11 @@ class Store:
             row = db.execute("SELECT * FROM runs WHERE id=?", (run,)).fetchone()
             if not row or row["ended"] is not None:
                 return False
-            task = db.execute("SELECT state FROM tasks WHERE id=?", (row["task"],)).fetchone()
+            task = db.execute("SELECT state,updated,attempts FROM tasks WHERE id=?", (row["task"],)).fetchone()
+            if (admission_backoff is not None and task and task["state"] == "planning"
+                    and task["updated"] == row["started"]):
+                task_fields = {"state": "queued", "available": admission_backoff,
+                               "attempts": max(0, (task["attempts"] or 0) - 1)}
             revision_key = "revision-pending:" + run
             revision_pending = db.execute("SELECT 1 FROM settings WHERE key=?", (revision_key,)).fetchone()
             issue_revision_key = "issue-revision-pending:" + run
@@ -1615,6 +1669,12 @@ class Store:
                     reason = ("Issue changed; synchronize before fresh planning" if issue_revision_pending else
                               "Requirements changed; fresh run scheduled")
                     result = {**(result or {}), "reason": reason}
+            if terminal:
+                hold = settlement.protect_terminal(db, row, (result or {}).get("failure"), now)
+                if hold:
+                    problem = settlement.blocked_failure(hold)
+                    result = {**(result or {}), "failure": problem, "reason": problem["detail"]}
+                    state, task_fields, stop_requested = "blocked", None, False
             if terminal and revision_pending:
                 db.execute("DELETE FROM settings WHERE key=?", (revision_key,))
             if terminal and issue_revision_pending:
@@ -1648,6 +1708,10 @@ class Store:
                 result["pipeline_passed"] = True
             db.execute("UPDATE runs SET state=?,result=?,ended=? WHERE id=?",
                        (state, encode(result or {}), now if terminal else None, run))
+            if terminal and state == "awaiting_approval":
+                # Passing fixed checks is an observation, never a routing vote or human adoption.
+                from .adaptive_routing import settle_difficulty
+                settle_difficulty(db, row["project"], run, "verified")
             if terminal and state in ("failed", "rejected", "merged", "reverted", "pr_closed"):
                 from .adaptive_routing import observe_terminal
                 label = {"failed": "verification_failed", "pr_closed": "rejected"}.get(state, state)
@@ -1685,7 +1749,10 @@ class Store:
         rows = self.query("SELECT id FROM runs WHERE ended IS NULL")
         for row in rows:
             self.transition(row["id"], "interrupted", {"reason": "Runtime restarted; artifacts retained. Retry creates a fresh isolated run."}, True)
-        self.execute("UPDATE calls SET state='interrupted' WHERE state='reserved'")
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE calls SET state='interrupted' WHERE state='reserved'")
+            settlement.recover_holds(db)
         # 提案预留实际写入 status='reserved'；'proposing' 只为兼容历史数据库保留。
         # 启动恢复必须一并中断，否则重启后残留预留会阻塞该项目一小时。
         self.execute("UPDATE candidates SET status='interrupted' "
@@ -1725,6 +1792,19 @@ class Store:
         prices = unit_prices(entry.get("prices"))
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            # Parallel roles may already be in flight in this run. A failed request,
+            # a prior run or a second attempt at the same role must never be resent.
+            hold = db.execute("SELECT s.call_id FROM call_settlements s JOIN calls c ON c.id=s.call_id "
+                              "WHERE s.task=(SELECT task FROM runs WHERE id=? AND project=?) AND " +
+                              settlement.HOLD + " AND (s.run<>? OR s.role=? OR c.state<>'reserved') LIMIT 1",
+                              (run, project, run, role)).fetchone()
+            if hold:
+                raise settlement.SettlementError("settlement_unknown", "Reconcile the model request before retrying.")
+            ceiling = _CALL_CEILING.get()
+            if ceiling and ceiling[0] == run:
+                used = db.execute("SELECT calls FROM runs WHERE id=?", (run,)).fetchone()
+                if not used or used[0] >= ceiling[1]:
+                    raise CallLimitExceeded("Host search call budget exhausted")
             call = uid()
             db.execute("INSERT INTO calls(id,project,run,role,model,effort,state,created,provider,unit_price,unit,"
                        "input_price,output_price,cache_read_price,cache_write_price,price_basis) "

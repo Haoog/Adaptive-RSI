@@ -1,5 +1,6 @@
 """Shared, isolated candidate pipeline used by tasks and strategy experiments."""
 import concurrent.futures
+import contextlib
 import json
 import re
 import threading
@@ -609,29 +610,53 @@ def shadow_compare(runtime, project, task_id, role, transport, *, family, patch=
     return run_shadow(store, project, task, context, role, transport)
 
 
-def _search_result(outcome, hypothesis, previous, *, falsified=False):
+def _search_result(outcome, hypothesis, previous, *, falsified=False, fixed_tests=()):
     """Use only host checks for oracle labels. A reviewer may still reject a green patch."""
     outcome = outcome or {}
     evaluation = outcome.get("evaluation", {})
-    failures = evaluation.get("failures") or []
+    failures = list(evaluation.get("failures") or [])
+    counterexample = outcome.get("counterexample", {})
+    veto = counterexample.get("veto", False)
+    if veto:
+        failures.append({"failure_kind": "assertion", "check_id": "verified_counterexample",
+                         "fingerprint": counterexample["fingerprint"]})
     prior = {f.get("fingerprint") for attempt in previous for f in attempt.get("structured_failures", ())}
     repeated = any(f.get("fingerprint") and f["fingerprint"] in prior for f in failures)
-    disproved = any(f.get(key) in hypothesis.falsifiers for f in failures
-                    for key in ("check_id", "test_id", "fingerprint"))
+
+    def falsifier(failure):
+        return any(failure.get(key) in hypothesis.falsifiers for key in ("check_id", "test_id", "fingerprint"))
+
+    def fixed(failure):
+        return any(frame["path"] in fixed_tests for frame in failure.get("frames", ()))
+
     failure = failures[0] if failures else {}
     paths = [frame["path"] for frame in failure.get("changed_frames", [])]
     diagnostics = evaluation.get("edit_diagnostics") or {}
-    veto = outcome.get("counterexample", {}).get("veto", False)
+    # A regression in an unchanged, host-owned test can disprove the plan.
+    # A newly authored test alone cannot grant a second implementation.
+    fixed_failure = (diagnostics.get("ok") is not False and
+                     any(f.get("failure_kind") == "assertion" and f.get("fingerprint") and fixed(f) for f in failures))
+    inconclusive = (evaluation.get("decision") not in ("fail", "pass")
+                    or outcome.get("decision") not in ("fail", "pass")
+                    or any(f.get("failure_kind") in ("environment", "timeout", "cancelled")
+                           or f.get("candidate_status") in ("error", "timeout") for f in failures))
+    logs = []
+    for item in failures[:8]:
+        log = {k: item.get(k) for k in ("failure_kind", "fingerprint", "check_id", "test_id",
+                                       "exception_type", "baseline_status", "summary")}
+        log["independent"] = fixed(item) or falsifier(item) or item.get("check_id") == "verified_counterexample"
+        logs.append(log)
     return {"status": outcome.get("decision", "incomplete"), "passed": evaluation.get("decision") == "pass" and not veto,
-            "environment_error": evaluation.get("decision") not in ("fail", "pass"),
+            "environment_error": inconclusive,
             "failure_kind": failure.get("failure_kind"), "level": "L1" if diagnostics.get("ok") is False else None,
             "single_point": len(failures) == 1, "repeated_failure": repeated,
             "in_scope": any(_within_scope(p, scope) for scope in hypothesis.proposed_scope for p in paths),
-            "root_falsified": falsified or disproved or veto, "failures": [
-                {k: f.get(k) for k in ("failure_kind", "fingerprint", "check_id")} for f in failures[:8]]}
+            "root_falsified": bool(failures) and (falsified or any(map(falsifier, failures)) or veto or fixed_failure),
+            "failures": logs}
 
 
-def _counterexample_review(runtime, run, config, runner, task, patch, evaluation, source, base, directory, seeds):
+def _counterexample_review(runtime, run, config, runner, task, patch, evaluation, source, base, directory, seeds,
+                           cancelled):
     """A reviewer can propose one Python assertion. It never runs in the controller process."""
     from .delegation import Delegation
     from .environment import restore
@@ -639,8 +664,9 @@ def _counterexample_review(runtime, run, config, runner, task, patch, evaluation
     from .process import Sandbox
 
     model = config["models"]["review"]["model"]
-    implementation = runtime.store.one("SELECT model FROM calls WHERE run=? AND role='implementation' "
-                                        "ORDER BY created DESC LIMIT 1", (run["id"],))
+    before = run["_solver_arm"].before if run.get("_solver_arm") else 0
+    implementation = runtime.store.one("SELECT model FROM calls WHERE run=? AND role='implementation' AND rowid>? "
+                                        "ORDER BY rowid DESC LIMIT 1", (run["id"], before))
     if model == (implementation or config["models"]["implementation"])["model"]:
         return {"veto": False, "reason": "same_model"}
     packet = {"requirements": {"title": task["title"], "body": task["body"],
@@ -659,14 +685,18 @@ def _counterexample_review(runtime, run, config, runner, task, patch, evaluation
         restore(seeds, target, config)
         result = Sandbox(runtime.store.root, config).check(
             {"name": name, "argv": ["python3", "-B", "-c", code]}, target,
-            lambda: runtime.is_cancelled(run), hidden=hidden)
+            cancelled, hidden=hidden)
         failed_assertion = result["exit_code"] == 1 and re.search(
             r"^AssertionError(?:$|:)", result.get("stderr", "").strip().split("\n")[-1])
-        return {"passed": result["exit_code"] == 0,
+        return {"passed": result["exit_code"] == 0, "error_kind": result.get("error_kind"),
+                "error": result.get("error"),
                 "environment_error": bool(result.get("error") or result["exit_code"] and not failed_assertion)}
 
-    return verify_counterexample(response["conclusion"], lambda code: execute(code, True),
-                                 run_on_baseline=lambda code: execute(code, False))
+    verdict = verify_counterexample(response["conclusion"], lambda code: execute(code, True),
+                                    run_on_baseline=lambda code: execute(code, False))
+    if verdict["veto"]:
+        verdict["fingerprint"] = fingerprint(response["conclusion"])
+    return verdict
 
 
 def execute_candidate(runtime, run, project, task, source, base, directory, workspace, strategies, experiment=False,
@@ -680,10 +710,8 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
     decides relevance, ordering and the count/character limits.
 
     ``baseline_ids`` selects the existing skills for this arm before retrieval.
-    The host can pass a solver policy and search options directly or freeze them on
-    a claimed run as _solver_policy and _hypothesis_search. No model output or task
-    override grants budget. B needs h2, economics and a host-observed falsifier or
-    repeated failure. memory_drop_prob opts into once-per-run attribution.
+    Solver trials bind the policy to a sealed arm. Host search inputs cannot
+    enter trials via the parent run or be supplied by a model.
     """
     try:
         config = json.loads(run["config"] or "{}")
@@ -692,14 +720,52 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
     if not isinstance(config, dict):
         config = {}
     from .solver_policy import SolverPolicy
-    policy = solver_policy if solver_policy is not None else run.get("_solver_policy")
-    if policy is not None and not isinstance(policy, SolverPolicy):
+    policy = solver_policy if solver_policy is not None else SolverPolicy()
+    if not isinstance(policy, SolverPolicy):
         policy = SolverPolicy.from_dict(policy)
     options = hypothesis_search if hypothesis_search is not None else run.get("_hypothesis_search", {})
-    dual = bool(policy and policy.hypothesis_limit == 2 or options.get("h2")) and task["source"] != "rollback"
-    cross = bool(policy and policy.review_mode == "cross_model_counterexample" or options.get("counterexample"))
-    if experiment and (dual or cross):
-        raise ValueError("Paired experiments require a separately frozen search assignment")
+    trial = run.get("_solver_arm") if experiment else None
+    if experiment and (trial or policy.hypothesis_limit == 2 or policy.review_mode == "cross_model_counterexample"
+                       or policy.memory_drop_prob > 0 or options or run.get("_hypothesis_search")):
+        from .evolution import FrozenCase, FrozenSolverArm
+        frozen = run.get("_frozen_case")
+        if (solver_policy is None or not isinstance(frozen, FrozenCase) or not isinstance(trial, FrozenSolverArm)
+                or options or run.get("_hypothesis_search") or experiment_skills or baseline_ids is not None
+                or frozen.base_sha != base or frozen.requirement_hash != fingerprint(task["body"])
+                or project["id"] != run["project"] or task["id"] != run["task"]
+                or not run.get("_case_exposure") or task["source"] != "evaluation"
+                or task["title"] != task["body"].splitlines()[0] or task["evidence"] != "[]" or task["acceptance"] != "[]"
+                or Path(workspace) != Path(directory) / "workspace" or str(source) != str(project["path"])
+                or trial.seal != trial.binding(frozen, run, directory, source, policy, config, strategies,
+                                               trial.ceiling, trial.before, trial.history_json)):
+            raise ValueError("Paired experiments require a separately frozen search assignment")
+    dual = bool(policy.hypothesis_limit == 2 or options.get("h2")) and task["source"] != "rollback"
+    cross = bool(policy.review_mode == "cross_model_counterexample" or options.get("counterexample"))
+    from .hypothesis_search import SearchBudget
+    from .store import CallLimitExceeded, bounded_calls
+    budget = SearchBudget(runtime.store, run, config, cross, trial=trial) if dual or cross or trial else None
+    try:
+        if budget and (not budget.remaining_calls() or not budget.remaining_seconds()):
+            raise CallLimitExceeded("Host search budget exhausted before dispatch")
+        with bounded_calls(run["id"], budget.ceiling) if budget else contextlib.nullcontext():
+            return _execute_candidate(runtime, run, project, task, source, base, directory, workspace, strategies,
+                                      experiment, experiment_skills, baseline_ids, config, policy, options, dual,
+                                      cross, budget, sealed_trial=trial is not None)
+    except CallLimitExceeded as exc:
+        return {"decision": "insufficient_evidence", "reason": str(exc),
+                "hypothesis_search": {"gate": {"decision": "stop_budget", "reason": "insufficient_budget"}}}
+
+
+def _execute_candidate(runtime, run, project, task, source, base, directory, workspace, strategies, experiment,
+                       experiment_skills, baseline_ids, config, policy, options, dual, cross, budget, *,
+                       sealed_trial=False):
+    def cancelled():
+        return runtime.is_cancelled(run) or bool(budget and budget.expires and time.monotonic() >= budget.expires)
+
+    def check_active():
+        if cancelled():
+            raise Cancelled("Search cancelled or expired")
+
     runner = None
     from .graph_engine import ExecutionGraph
     graph = ExecutionGraph(runtime.store, run["id"], project["id"], experiment=experiment,
@@ -768,7 +834,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
     from .process import ProcessError, Sandbox
     def prepare_workspace(workspace):
         for setup in config["environment"]["setup"]:
-            prepared = Sandbox(runtime.store.root, config).check(setup, workspace, lambda: runtime.is_cancelled(run),
+            prepared = Sandbox(runtime.store.root, config).check(setup, workspace, cancelled,
                          hidden=[p["path"] for p in runtime.store.query("SELECT path FROM projects")])
             if prepared["exit_code"] or prepared["error"]:
                 raise ProcessError(prepared, "Dependency preparation failed before planning: " +
@@ -810,7 +876,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
         from .discovery import issue_comment_context
         try:
             issue_comments = issue_comment_context(runtime, project, task, config,
-                                                   cancel=lambda: runtime.is_cancelled(run))
+                                                   cancel=cancelled)
         except Cancelled:
             raise
         except Exception:
@@ -833,8 +899,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                 for item in runtime.store.setting("prs:" + project["id"], [])[:20]
                 if isinstance(item, dict)]
     planning_config, _ = _stage_config(config, "planning")
-    if policy:
-        planning_config["solver_policy"] = policy.to_dict()
+    planning_config["solver_policy"] = policy.to_dict()
     extra = experiment_skills if experiment else None
     # Filter superseded skills before ranking so they cannot consume a slot or
     # the character budget of a skill that production would actually retrieve.
@@ -854,13 +919,17 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
     search_text = "\n".join((task["title"], task["body"]))
 
     from .maintenance_evidence import applicable_rules
-    from .knowledge import Knowledge
+    from .knowledge import Knowledge, memory_policy_id, record_memory_exposure, select_memories_with_attribution
     knowledge = getattr(runtime, "knowledge", None) or Knowledge(runtime.store)
     branch = knowledge.branch(project["id"], source, base, run.get("_knowledge_branch"))
     if branch and not experiment:
         knowledge.refresh(project["id"], branch, workspace, source, base)
 
     assignments, stage_items, recorded = {}, {}, set()
+    policy_id = None
+    if branch and not experiment and task["source"] in ("goal", "issue", "inspection", "rollback"):
+        policy_id = memory_policy_id(runtime.store, project["id"], run["id"], policy, config)
+    active_drop = policy.memory_drop_prob if (sealed_trial if experiment else policy_id) else 0.
 
     def knowledge_context(paths, stage, target=None):
         if not branch:
@@ -868,27 +937,30 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
         items = knowledge.retrieve(project["id"], branch, target or workspace, paths, search_text,
                                    repository=source, base=base, persist=not (stage == "review" or experiment),
                                    **({"frozen_rows": frozen_knowledge["facts"]} if experiment else {}))
-        if experiment or "memory_drop_prob" not in options:
+        if experiment and not active_drop:
             return {"project_knowledge": items} if items else {}
-        from .knowledge import select_memories_with_attribution
-        # Assign once per run. Cache hits are never counted as actual interventions.
+        # Assign once per run or sealed solver trial arm. Cache hits are never
+        # counted as interventions, and trial arms never write production rows.
         for item in items:
             if item["id"] not in assignments:
-                protected = item["kind"] == "maintenance_rule" or item.get("risk_level") in ("high", "critical")
                 _, rows = select_memories_with_attribution(
-                    [{**item, "mandatory": protected, "token_cost": (len(encode(item).encode()) + 3) // 4}],
-                    drop_prob=options["memory_drop_prob"])
-                assignments[item["id"]] = rows[0]
-        kept = [i for i in items if assignments[i["id"]]["selected"]]
-        stage_items[stage] = [i["id"] for i in items]
+                    [{**item, "token_cost": (len(encode(item).encode()) + 3) // 4}],
+                    drop_prob=active_drop)
+                if rows:
+                    assignments[item["id"]] = rows[0]
+        kept = [i for i in items if assignments.get(i["id"], {}).get("selected")]
+        if not experiment:
+            stage_items[stage] = [i["id"] for i in items if i["id"] in assignments]
         return {"project_knowledge": kept} if kept else {}
 
     def invoke_with_knowledge(stage, data, prompt, *, target=None, **kwargs):
         for key in stage_items.get("review" if stage == "risk_review" else stage, ()):
             if key not in recorded:
-                from .knowledge import record_memory_exposure
                 record_memory_exposure(runtime.store, project["id"], run["id"], task["id"], **assignments[key])
                 recorded.add(key)
+        if budget and budget.expires is not None:
+            other = kwargs.get("cancel")
+            kwargs["cancel"] = lambda: time.monotonic() >= budget.expires or bool(other and other())
         response = runtime.invoke("review" if stage == "risk_review" else stage, prompt, target or workspace, run, **kwargs)
         if not experiment:
             knowledge.injected(project["id"], data.get("project_knowledge", []), stage, run, base)
@@ -927,14 +999,14 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                   for attempt in context["previous_attempts"] for failure in attempt.get("structured_failures", ())
                   for frame in failure["frames"])
     # The implementation snapshot is depth one. Only the host reads prior history.
-    retrieval = {}
-    if policy:
-        weights = {"balanced": {}, "bm25_heavy": {"bm25": 2.}, "graph_heavy": {"graph": 2.2},
-                   "cochange_boost": {"co_change": 1.2}}
-        retrieval = {"retrieval_weights": weights[policy.retrieval_weights], "graph_hops": policy.graph_hops}
-    context["code_map"] = code_map(workspace, search_text, limit=policy.context_budget if policy else 12,
-                                   evidence=cited, **retrieval,
-                                   base_sha=base, tracebacks=traces, history_workspace=source)
+    weights = {"balanced": {}, "bm25_heavy": {"bm25": 2.}, "graph_heavy": {"graph": 2.2},
+               "cochange_boost": {"co_change": 1.2}}
+    context["code_map"] = code_map(workspace, search_text, limit=policy.context_budget,
+                                   retrieval_weights=weights[policy.retrieval_weights], graph_hops=policy.graph_hops,
+                                   evidence=cited, base_sha=base, tracebacks=traces, history_workspace=source)
+    if not experiment:
+        from .adaptive_routing import baseline_features
+        run["_difficulty_context"] = baseline_features(context["code_map"], task, checks, context["previous_attempts"])
     saved_plan = None
     if task["source"] == "rollback":
         try:
@@ -1071,7 +1143,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
     (directory / "plan.json").write_text(encode(plan), encoding="utf-8")
     if not experiment:
         save(runtime, run, "planning", plan, plan_key)
-        if saved_plan is None and plan.get("value"):
+        if saved_plan is None and plan.get("value") and not run.get("_single_goal"):
             higher = runtime.store.one("SELECT id FROM tasks WHERE project=? AND id<>? "
                                        "AND source NOT LIKE 'system_%' AND " + runtime.store.ready_clause() +
                                        " AND (urgency>? OR (urgency=? AND priority>?)) LIMIT 1",
@@ -1143,10 +1215,9 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                                  **({"implementation": implementation_knowledge} if implementation_knowledge else {}),
                                  "plan": plan, "acceptance_hash": acceptance["hash"] if acceptance else None,
                                  "test_first": test_first, "checks": checks})
-    if policy or dual or cross:
-        first = options.get("h1")
-        candidate_key = fingerprint([candidate_key, plan_key, first.to_dict() if hasattr(first, "to_dict") else first,
-                                     dual, cross])
+    first = options.get("h1")
+    candidate_key = fingerprint([candidate_key, plan_key, first.to_dict() if hasattr(first, "to_dict") else first,
+                                 dual, cross])
     replay_sources = {}
 
     def record_replay_source(stage, source):
@@ -1176,7 +1247,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
             acceptance_future = acceptance_executor.submit(
                 runtime.evaluator.evaluate_acceptance_baseline, baseline, acceptance,
                 directory / "evaluation", config,
-                lambda: runtime.is_cancelled(run) or acceptance_cancel.is_set(),
+                lambda: cancelled() or acceptance_cancel.is_set(),
                 seeds, project["id"], base, environment["sha256"])
             transition("executing")
         except BaseException:
@@ -1209,8 +1280,16 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
             if isinstance(acceptance_baseline, dict) and acceptance_baseline.get("decision") == "insufficient_evidence":
                 raise AcceptanceBaselineUnavailable(_acceptance_baseline_outcome(acceptance_future)) from None
 
+    staged_evidence = {}
+
     def attempt(graph, workspace, baseline, candidate_key, saved_candidate, saved_implementation,
-                hypothesis=None, diagnosis=None):
+                hypothesis=None, diagnosis=None, *, directory=directory, staged=False):
+        def checkpoint_stage(stage, data, key):
+            if staged:
+                staged_evidence.setdefault(directory, []).append((stage, data, key))
+            else:
+                save(runtime, run, stage, data, key)
+
         graph.ensure_writable()
         graph.observe("implement", candidate_key, None, "running")
         if saved_candidate is not None or saved_implementation is not None:
@@ -1250,6 +1329,9 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                 implementation_context = {**implementation_context, "hypothesis": hypothesis.to_dict(),
                                           "untrusted_diagnosis": diagnosis}
                 test_instruction += "Test the supplied causal claim within the approved scope. "
+                if diagnosis and diagnosis.get("action") == "fix_first":
+                    test_instruction += ("Repair the applied patch once using the diagnostic evidence. "
+                                         "Preserve the original requirements and regression coverage. ")
             try:
                 record_stage("stage_started", "implementation")
                 result = invoke_with_knowledge("implementation", implementation_knowledge, "Implement this verified plan. " + test_instruction +
@@ -1270,7 +1352,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
         if not files:
             graph.observe("implement", candidate_key, patch, "obsolete")
             settle_acceptance()
-            if not experiment:
+            if not experiment and not staged:
                 transition("obsolete", {"reason": "No code changes produced", "summary": result["summary"]}, True)
                 return None
             # 空补丁没有改动任何文件，baseline 与 candidate 是同一棵树；refactor /
@@ -1278,7 +1360,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
             # pass，把模型空转计成实验成功。实验路径必须显式报告没有改动，不能
             # 进入评估，否则四配置消融会把差异归因给实际未被执行的因素。
             return {"decision": "insufficient_evidence", "no_change": True,
-                    "reason": "Experiment produced no code changes", "files": [],
+                    "reason": "Experiment produced no code changes" if experiment else "No code changes produced", "files": [],
                     "summary": result["summary"]}
         # git collapses a rename into its destination, so ``files`` omits the
         # deleted source path.  Judge the gates on every touched path, otherwise
@@ -1295,6 +1377,8 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
             # of trying to infer comment-only source changes.
             reason = ("Documentation change modified non-documentation files; source changes cannot use the "
                       "documentation path to weaken acceptance")
+            if staged:
+                return {"decision": "insufficient_evidence", "reason": reason}
             transition("insufficient_evidence", {"reason": reason, "files": files,
                        "failure": {"code": "improvement", "action": "inspect_evidence"}}, True)
             return {"decision": "insufficient_evidence", "reason": reason} if experiment else None
@@ -1319,13 +1403,16 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                 settle_acceptance()
                 graph.observe("implement", candidate_key, patch, "scope_expansion")
                 raise RuntimeError("Change escaped planned scope: " + path)
+            if staged and diagnosis.get("action") != "fix_first" and not any(
+                    _within_scope(path, scope) for scope in hypothesis.proposed_scope):
+                raise RuntimeError("Change escaped second hypothesis scope: " + path)
         (directory / "candidate.patch").write_text(patch + "\n", encoding="utf-8")
         from .diagnostics import diagnose_workspace_diff
         edit_diagnostics = diagnose_workspace_diff(workspace, base_sha=base, changed_files=touched)
         if not experiment:
             # Store the patch itself, not only its hash: an evaluation-window
             # failure must be recoverable by replaying this exact change.
-            save(runtime, run, "implementation", {"files": files, "patch": patch,
+            checkpoint_stage("implementation", {"files": files, "patch": patch,
                                                   "diagnostics": edit_diagnostics,
                                                   "patch_hash": fingerprint(patch),
                                                   "summary": result["summary"]}, candidate_key)
@@ -1344,6 +1431,8 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                 risk = {"paths": sensitive_paths, "patch_hash": patch_hash, "base": base, "approval": approval}
                 failure = {"code": "candidate_static_review", "action": "review_candidate_patch"}
                 graph.observe("implement", candidate_key, patch, "privilege_escalation")
+                if staged:
+                    return {"decision": "blocked", "reason": reason, "failure": failure}
                 transition("blocked", {"reason": reason, "files": files, "candidate_static_review": risk,
                                        "failure": failure}, True)
                 return {"decision": "blocked", "reason": reason, "failure": failure} if experiment else None
@@ -1357,7 +1446,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
         graph.observe("acceptance_baseline", [base, acceptance, environment["sha256"]], acceptance_baseline,
                       "completed" if acceptance_future else "not_required" if not acceptance else "deferred")
         transition("evaluating")
-        if experiment:
+        if experiment and not staged:
             # 实验路径不写 runs.state，必须在评估工作开始前显式起算评估相位。
             # 实现与并发的验收基线都按 preparation 计时（与生产路径一致），
             # 不能提前切到 evaluation，否则实现越慢，留给评估的预算越少。
@@ -1382,7 +1471,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
             record_stage("stage_started", "evaluation")
             evaluation = {**runtime.evaluator.evaluate(
                 baseline, workspace, checks, directory / "evaluation", config,
-                lambda: runtime.is_cancelled(run), seeds=seeds, acceptance=acceptance,
+                cancelled, seeds=seeds, acceptance=acceptance,
                 acceptance_baseline=acceptance_baseline, cache_scope=project["id"], cache_base=base,
                 environment_digest=environment["sha256"], test_first=test_first,
                 test_first_kind=change_type, changed_files=files,
@@ -1408,10 +1497,9 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                 else:
                     evaluation = {**evaluation, "execution_environment": identity}
             if branch and evaluation["decision"] == "pass":
-                from .learning import Guardrails
-                evaluation = Guardrails(runtime.store).verify_candidate(
+                evaluation = runtime.guardrails.verify_candidate(
                     project["id"], branch, run["id"], task["id"], base, fingerprint(patch), evaluation, strategies, skills)
-            save(runtime, run, "evaluation", evaluation, candidate_key)
+            checkpoint_stage("evaluation", evaluation, candidate_key)
         if acceptance and not acceptance_future:
             graph.observe("acceptance_baseline", [base, acceptance, environment["sha256"]],
                           evaluation.get("acceptance"), "reused" if saved_evaluation else "completed")
@@ -1422,11 +1510,11 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
             # runs that never reached a verdict keep the implementation checkpoint.
             runtime.store.execute("DELETE FROM stages WHERE signature=? AND stage IN ('validated_candidate','implementation') AND run IN (SELECT id FROM runs WHERE task=?)", (candidate_key, task["id"]))
             return {**evaluation, "evaluation": evaluation}
-        if not experiment and evaluation["decision"] == "pass":
+        if not experiment and not staged and evaluation["decision"] == "pass":
             runtime.store.put_setting("verified-checks:" + project["id"], {"base": base, "checks": checks,
                                    "compatibility": check_compatibility(config), "at": time.time()})
         if not experiment:
-            save(runtime, run, "validated_candidate", {"patch": patch, "patch_hash": fingerprint(patch), "summary": result["summary"]}, candidate_key)
+            checkpoint_stage("validated_candidate", {"patch": patch, "patch_hash": fingerprint(patch), "summary": result["summary"]}, candidate_key)
         transition("evaluating", {"stage": "review"})
         # 试验判定在评估失败时直接取评估结论（见 outcome["decision"]），评审 verdict 必然
         # 被丢弃；此时仍为 review/risk_review 各付一次模型调用纯属浪费，两个付费调用一并
@@ -1442,7 +1530,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
         # 复用历史评审记录时逐项隔离：归一化后仍无法通过评审门禁的记录只作废该项，
         # 随后重新评审；其余阶段照常复用，不再中断整个恢复。
         graph.observe("review", review_key, None, "running")
-        saved_review = None if experiment else cached(
+        saved_review = None if experiment or staged else cached(
             runtime, run, "review", review_key, accept=_approved_review,
             normalize=lambda value: enforce_cached_review(value, config))
         review = saved_review
@@ -1458,7 +1546,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
             def _invoke_review():
                 return enforce_review(
                     invoke_with_knowledge("review", review_rule_context, REVIEW_PROMPT + encode(review_context), target=workspace), config)
-            review = sealed(
+            review = _invoke_review() if staged else sealed(
                 "review",
                 {"review_key": review_key, "patch_hash": fingerprint(patch)},
                 _invoke_review,
@@ -1472,7 +1560,7 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
         if risk_review_required({**plan, "risk": "high"} if sensitive_paths else plan, review, touched, patch) and not skip_paid_review:
             # 复用的高风险评审记录同样逐项隔离；fresh 输出仍走正常 enforce_review 门禁。
             graph.observe("risk_review", [review_key, fingerprint(patch)], None, "running")
-            risk_review = None if experiment else cached(
+            risk_review = None if experiment or staged else cached(
                 runtime, run, "risk_review", review_key, accept=_approved_review,
                 normalize=lambda value: enforce_cached_review(value, config))
             if risk_review is None:
@@ -1490,28 +1578,34 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
                         "For each evidence gap, name the affected path or boundary, the missing check or observation, "
                         "and the expected result in that area's assessment reason. "
                         "Do not rely on another reviewer's assessment.\n" + encode(risk_context), target=workspace), config)
-                risk_review = sealed(
+                risk_review = _invoke_risk_review() if staged else sealed(
                     "risk_review",
                     {"review_key": review_key, "patch_hash": fingerprint(patch)},
                     _invoke_risk_review,
                     accept=_approved_review)
             (directory / "risk-review.json").write_text(encode(risk_review), encoding="utf-8")
             if not experiment:
-                save(runtime, run, "risk_review", risk_review, review_key)
+                checkpoint_stage("risk_review", risk_review, review_key)
             if risk_review["decision"] != "pass":
                 review = risk_review
         counterexample = None
         if cross and review["decision"] == "pass" and evaluation["decision"] == "pass":
             counterexample = _counterexample_review(runtime, run, config, delegation_runner(), context["task"],
-                                                    patch, evaluation, source, base, directory, seeds)
+                                                    patch, evaluation, source, base, directory, seeds, cancelled)
             if counterexample["veto"]:
                 review = {**review, "decision": "fail", "reason": "Verified counterexample on the sealed patch"}
                 graph.observe("review", review_key, counterexample, "fail")
+            elif counterexample["reason"] == "cancelled":
+                raise Cancelled("Counterexample verification cancelled")
+            elif counterexample["reason"] != "non_discriminating":
+                review = {**review, "decision": "insufficient_evidence",
+                          "reason": "Counterexample verification incomplete: " + counterexample["reason"]}
+                graph.observe("review", review_key, counterexample, review["decision"])
         graph.observe("risk_review", [review_key, fingerprint(patch)], risk_review,
                       risk_review["decision"] if risk_review else "not_required")
         (directory / "review.json").write_text(encode(review), encoding="utf-8")
         if not experiment:
-            save(runtime, run, "review", review, review_key)
+            checkpoint_stage("review", review, review_key)
             if review["decision"] != "pass":
                 # A rejected patch must be implemented again, not replayed unchanged.
                 runtime.store.execute("DELETE FROM stages WHERE signature=? AND stage IN ('validated_candidate','implementation') AND run IN (SELECT id FROM runs WHERE task=?)", (candidate_key, task["id"]))
@@ -1529,78 +1623,198 @@ def execute_candidate(runtime, run, project, task, source, base, directory, work
         if runner is None:
             runner = runtime.agent.delegation_runner(
                 project["id"], run["id"], config, int(dual) + int(cross) * (2 if dual else 1),
-                cancel=lambda: runtime.is_cancelled(run))
+                cancel=cancelled)
         return runner
 
+    def promote_staged(staging, replay, outcome, branches, selected):
+        """No delivery input moves until the staged candidate has passed every gate."""
+        from .hypothesis_search import DualHypothesisController
+        check_active()
+        graph.ensure_writable()
+        replay.ensure_writable()
+        evidence = replay.state()
+        if (outcome["decision"] != "pass" or outcome["evaluation"]["decision"] != "pass"
+                or outcome["review"]["decision"] != "pass"
+                or any(evidence[node].status != "pass" for node in ("verify", "review"))
+                or evidence["risk_review"].status not in ("pass", "not_required")
+                or fingerprint((staging / "candidate.patch").read_bytes().decode().removesuffix("\n")) != outcome["patch_hash"]):
+            raise RuntimeError("Unverified search candidate")
+        archive = directory / "hypothesis-A"
+        archive.mkdir()
+        moved = []
+        try:
+            for name in ("candidate", "evaluation", "review.json", "risk-review.json",
+                         "counterexample-candidate", "counterexample-baseline", "candidate.patch"):
+                for origin, target in ((directory, archive), (staging, directory)):
+                    if (origin / name).exists():
+                        (origin / name).rename(target / name)
+                        moved.append((origin / name, target / name))
+            check_active()
+            with runtime.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if not graph.can_write(db) or not replay.can_write(db):
+                    raise Cancelled("Search selection interrupted")
+                DualHypothesisController.record_selection(graph, task["id"], branches, selected, db=db)
+                for node in ("implement", "verify", "review", "risk_review"):
+                    checkpoint = evidence[node]
+                    graph.observe(node, [replay.branch, checkpoint.seq], checkpoint.output_ref,
+                                  checkpoint.status, db=db)
+                db.executemany("INSERT OR REPLACE INTO stages(run,stage,signature,data,created) VALUES (?,?,?,?,?)",
+                               [(run["id"], stage, key, encode(data), time.time())
+                                for stage, data, key in staged_evidence.get(staging, ())])
+                if not experiment:
+                    db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", ("verified-checks:" + project["id"],
+                               encode({"base": base, "checks": checks,
+                                       "compatibility": check_compatibility(config), "at": time.time()})))
+        except BaseException:
+            for origin, target in reversed(moved):
+                target.rename(origin)
+            raise
+
+    def staged_attempt(staging, fresh, replay, hypothesis, diagnosis, *, repair=False):
+        check_active()
+        graph.ensure_writable()
+        restore(seeds, fresh, config)
+        if prepare_workspace(fresh):
+            raise RuntimeError("Dependency setup modified the search baseline")
+        paths = tool_scope if repair else _tool_scope(hypothesis.proposed_scope, regression_test_scope)
+        (staging / "tool-scope.json").write_text(encode({"paths": paths,
+            "directories": [p for p in tool_directories if p in paths]}), encoding="utf-8")
+        if repair:
+            git(fresh, "apply", "--index", str(directory / "candidate.patch"))
+        key = fingerprint([candidate_key, hypothesis.to_dict(), diagnosis])
+        clean = snapshot(source, staging / "baseline", base)
+        check_active()
+        outcome = attempt(replay, fresh, clean, key, None, None, hypothesis, diagnosis,
+                          directory=staging, staged=True)
+        check_active()
+        if outcome["decision"] != "pass":
+            staged_evidence.pop(staging, None)
+        return outcome
+
     def search():
-        from .hypothesis_search import DualHypothesisController, Hypothesis
+        from .hypothesis_search import DualHypothesisController, Hypothesis, derive_h2
         from .session_tree import SessionTree
 
         if not dual:
             return attempt(graph, workspace, baseline, candidate_key, saved_candidate, saved_implementation)
-        h1 = options.get("h1") or Hypothesis(
-            "H1", tuple(original_scope), plan["reason"], tuple(plan.get("value", {}).get("evidence", ())),
-            proposed_scope=tuple(original_scope))
-        h2 = options.get("h2")
-        if isinstance(h1, dict):
+        h1, h2 = options.get("h1"), options.get("h2")
+        if h1 is None:
+            evidence = tuple(e for e in (plan.get("value") or {}).get("evidence", ()) if e.strip())
+            if evidence and re.search(r"[^\W_]", plan["reason"]):
+                h1 = Hypothesis("H1", tuple(original_scope), plan["reason"], evidence,
+                                proposed_scope=tuple(original_scope))
+        elif isinstance(h1, dict):
             h1 = Hypothesis(**h1)
-        if isinstance(h2, dict):
-            h2 = Hypothesis(**h2)
+        if not h1 or not h1.supporting_evidence:
+            gate = budget.gate({"status": "incomplete", "environment_error": True})
+            gate.update(decision="stop", reason="missing_h1_evidence")
+            runtime.store.event("hypothesis_gate", "Using the approved plan without a supported first hypothesis",
+                                project["id"], run["id"], gate)
+            first = attempt(graph, workspace, baseline, candidate_key, saved_candidate, saved_implementation)
+            return {**first, "hypothesis_search": {"branch": "A", "gate": gate}} if first else first
         controller = DualHypothesisController()
-        sessions = SessionTree(runtime.store, run["id"])
+        sessions = SessionTree(None if experiment else runtime.store, run["id"], branch=graph.branch)
         root = sessions.append("baseline", {"base": base, "plan": plan_key}, role="system")
         sessions.append("hypothesis", {"hypothesis_id": h1.hypothesis_id}, role="system")
-        if not h1.supporting_evidence:
-            raise ValueError("The first hypothesis requires baseline evidence")
         first = attempt(graph, workspace, baseline, candidate_key, saved_candidate, saved_implementation, h1)
         if not first:
             return first
-        observed = _search_result(first, h1, context["previous_attempts"],
-                                  falsified=options.get("root_falsified") is True)
+        check_active()
+        fixed = set()
+        if first["decision"] == "fail":
+            fixed = {path for path in git(baseline, "ls-files", "-z").split("\0") if path and test_path(path)}
+        previous = context["previous_attempts"]
+        observed = _search_result(first, h1, previous, falsified=options.get("root_falsified") is True,
+                                  fixed_tests=fixed)
         sessions.append("verdict", {"decision": observed["status"]}, role="system")
-        economics = options.get("economics")
-        gate = controller.should_branch(observed, **economics) if economics else {"decision": "stop_budget"}
-        if gate["decision"] != "branch_second" or not h2:
-            controller.record_selection(graph, task["id"], [("A", h1, observed)],
-                                        "A" if first["decision"] == "pass" else None)
-            return {**first, "hypothesis_search": {"branch": "A", "gate": gate}}
+        gate = budget.gate(observed, options.get("economics"))
+        details = {"branch": "A", "gate": gate}
+
+        def finish_first():
+            check_active()
+            selected = "A" if first["decision"] == "pass" and observed["passed"] else None
+            branches = [("A", h1, observed)]
+            if selected and details.get("repair"):
+                promote_staged(staging, replay, first, branches, selected)
+            else:
+                controller.record_selection(graph, task["id"], branches, selected)
+            details["selected"] = selected
+            return {**first, "hypothesis_search": details}
+
+        if gate["decision"] == "fix_first":
+            diagnostics = first["evaluation"].get("edit_diagnostics") or {}
+            diagnosis = {"action": "fix_first", "failures": observed["failures"],
+                         "diagnostics": {"l0": [r for r in diagnostics.get("l0", []) if not r["ok"]][:8],
+                                         "l1": diagnostics.get("l1", {}).get("issues", [])[:8]}}
+            replay = graph.replay_from_node("implement", experiment=True)
+            staging = directory / "workspace-B" / "repair"
+            fresh = snapshot(source, staging / "workspace", base)
+            first = staged_attempt(staging, fresh, replay, h1, diagnosis, repair=True)
+            details["repair"] = {"decision": first["decision"], "replay": replay.branch}
+            observed = _search_result(first, h1, [*previous, {"structured_failures": observed["failures"]}],
+                                      fixed_tests=fixed)
+            sessions.append("verdict", {"decision": observed["status"], "repair": True}, role="system")
+            if first["decision"] == "pass":
+                return finish_first()
+            details["repair"]["gate"] = gate
+            details["gate"] = gate = budget.gate(observed, options.get("economics"))
+            if gate["decision"] == "fix_first":
+                gate.update(decision="stop", reason="repair_exhausted")
+        if gate["decision"] != "branch_second":
+            return finish_first()
+
+        check_active()
+        deadline = time.monotonic() + min(config["deadlines"]["model_seconds"], budget.remaining_seconds())
+        diagnosis = None
+        gate["h2_source"] = "delegation" if h2 is None else "explicit"
+        if not callable(getattr(runtime.agent, "delegation_runner", None)):
+            gate.update(decision="stop", reason="diagnosis_unavailable")
+            return finish_first()
+        try:
+            if h2 is None:
+                h2, diagnosis = derive_h2(delegation_runner(), h1, observed["failures"], original_scope, deadline)
+            elif isinstance(h2, dict):
+                h2 = Hypothesis(**h2)
+            if not isinstance(h2, Hypothesis):
+                raise ValueError("Expected a structured alternative")
+            controller.validate_divergent_hypothesis(h1, h2)
+            try:
+                proposed = _planned_scope(h2.proposed_scope)
+            except RuntimeError as exc:
+                raise ValueError("Invalid H2 scope") from exc
+            if (not set(h2.supporting_evidence).difference(h1.supporting_evidence)
+                    or not h2.proposed_scope or h2.estimated_cost > gate["economics"]["branch_cost"]
+                    or tuple(proposed) != h2.proposed_scope
+                    or not all(any(_within_scope(path, allowed) for allowed in original_scope) for path in proposed)):
+                raise ValueError("Invalid H2 evidence, scope or cost")
+        except (ValueError, TypeError, RecursionError, OverflowError):
+            gate.update(decision="stop", reason="invalid_h2")
+            return finish_first()
+        check_active()
+        needed = budget.required - int(diagnosis is not None)
+        if (budget.remaining_calls() < needed
+                or budget.remaining_seconds() < needed * max(1., gate["history"]["mean_seconds"] or 1.)):
+            gate.update(decision="stop_budget", reason="insufficient_budget")
+            return finish_first()
+        gate["h2"] = {"hypothesis_id": h2.hypothesis_id, "evidence_refs": list(h2.supporting_evidence)}
+
+        staging = directory / "workspace-B" / "second"
 
         def build_candidate(fresh, replay, diagnosis):
-            restore(seeds, fresh, config)
-            if prepare_workspace(fresh):
-                raise RuntimeError("Dependency setup modified the second baseline")
-            # Preserve A's evidence. Delivery reads only the canonical files reconstructed for B.
-            archive = directory / "hypothesis-A"
-            archive.mkdir()
-            for name in ("candidate", "candidate.patch", "evaluation", "review.json", "risk-review.json",
-                         "counterexample-candidate", "counterexample-baseline"):
-                path = directory / name
-                if path.exists():
-                    path.rename(archive / name)
-            key = fingerprint([candidate_key, h2.to_dict(), diagnosis])
-            graph.ensure_writable()
-            second = attempt(replay, fresh, snapshot(source, directory / "baseline-B", base), key,
-                             None, None, h2, diagnosis)
+            second = staged_attempt(staging, fresh, replay, h2, diagnosis)
             return {**_search_result(second, h2, ()), "outcome": second}
+
+        def publish(replay, outcome, branches, selected):
+            promote_staged(staging, replay, outcome, branches, selected)
 
         result = controller.execute_second_branch(
             h1, h2, observed, graph=graph, sessions=sessions, fork_point=root.id, runner=delegation_runner(),
-            task_id=task["id"], source=source, base=base, destination=directory / "workspace-B",
-            build_candidate=build_candidate, deadline=time.monotonic() + config["deadlines"]["model_seconds"],
-            economics=economics)
-        if result["outcome"] is None:
-            return None
-        if result["status"] == "pass":
-            # Point the production journal at the selected replay. Authorization
-            # and delivery remain exclusive to the main graph.
-            graph.ensure_writable()
-            selected = ExecutionGraph(runtime.store, run["id"], project["id"], branch=result["replay"])
-            evidence = selected.state()
-            for node in ("implement", "verify", "review", "risk_review"):
-                checkpoint = evidence[node]
-                graph.observe(node, [selected.branch, checkpoint.seq], checkpoint.output_ref, checkpoint.status)
+            task_id=task["id"], source=source, base=base, destination=staging / "workspace",
+            build_candidate=build_candidate, deadline=deadline, economics=gate["economics"], diagnosis=diagnosis,
+            publish=publish)
         return {**result["outcome"], "hypothesis_search": {
-            "branch": "B", "replay": result["replay"], "gate": gate}}
+            **details, "branch": "B", "replay": result["replay"], "selected": result["selected"]}}
 
     try:
         outcome = search()

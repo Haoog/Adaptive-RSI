@@ -110,6 +110,16 @@ window.RSIObservatory = (() => {
       graph.nodes.find(n => n.id === confirmation?.target)?.evidence?.confirmed_by;
     body.append(field(t('类型'), viz.kindName(node.kind)), field(t('证据状态'), viz.stateName(node.state)),
       el('h3', viz.nodeTitle(node)));
+    if (node.kind === 'pareto_policy' && node.evaluation_status) {
+      const labels = {frontier:'前沿', pending_evidence:'待证', dominated:'被支配', rejected:'已否决',
+        stable:'稳定版', retired:'退役', rolled_back:'已回滚', inactive:'未启用'};
+      body.append(field('ε-Pareto', t(labels[node.evaluation_status])),
+        field(t('生产状态'), t(labels[node.production_status])));
+      if (node.parent_id) body.append(field(t('继承自'), node.parent_id));
+      if (node.restored_parent) body.append(field(t('已恢复版本'), node.restored_parent));
+      else if (node.rollback_parent && node.production_status === 'stable')
+        body.append(field(t('回滚目标'), node.rollback_parent));
+    }
     if (node.status) {
       const statuses = {pending:'待确认学习草稿',ignored:'已忽略学习草稿',confirmed:'已确认',needs_reverify:'待复核',
         superseded:'已被替代',revoked:'已撤销',compressed:'已压缩',active:'已启用',retired:'已停用'};

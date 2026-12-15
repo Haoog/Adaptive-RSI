@@ -327,7 +327,8 @@ class PublicationRefusalTest(PublicationFixture):
         self.assertEqual(json.loads(self.remote.api.read_text())['creates'], 0)
         intent = self.store.setting('delivery-push:' + self.run['id'])
         self.store.execute("UPDATE tasks SET state='blocked' WHERE id=?", (self.approval,))
-        self.runtime.deliver(self.run['id'], automatic=False)
+        with self.assertRaisesRegex(ValueError, 'Candidate version changed'):
+            self.runtime.deliver(self.run['id'], automatic=False)
         self.assertIsNotNone(self.record())
         self.assertEqual(self.store.setting('delivery-push:' + self.run['id']), intent)
 

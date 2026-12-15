@@ -1562,7 +1562,7 @@ def _last_poll(store, run, outcome):
                record.get("checked_at", 0) or 0)
 
 
-def _persist_result(store, run, outcome, ci_attention=False):
+def _persist_result(store, run, outcome, ci_attention=False, *, merge_regressed=False):
     """仅在编码结果真正变化时写 runs.result；无新证据的 tick 不得整行重写。"""
     encoded = encode(outcome)
     previous = run.get("result") or "{}"
@@ -1580,6 +1580,11 @@ def _persist_result(store, run, outcome, ci_attention=False):
                         "CI checks need manual review for %s: %s" % (observation["head"],
                                                                       ", ".join(observation["reasons"])),
                         encode(observation), time.time()))
+    elif merge_regressed:
+        from .knowledge import record_memory_feedback
+        with store.connect() as db:
+            db.execute("UPDATE runs SET result=? WHERE id=?", (encoded, run["id"]))
+            record_memory_feedback(db, run["project"], run["id"], "regressed")
     else:
         store.execute("UPDATE runs SET result=? WHERE id=?", (encoded, run["id"]))
     run["result"] = encoded  # 同一 tick 后续调用不再重复写入相同内容。
@@ -3255,9 +3260,9 @@ def feedback(runtime, project, run, outcome, config, now, cancel=None, shared=No
         outcome["feedback"]["merge"] = merge_record
     if result["decision"] == "fail" and (previous.get("state") != "regressed" or previous.get("head") != head):
         outcome["feedback"]["investigation_pending"] = True
-    _persist_result(runtime.store, run, outcome)
     # A later mainline failure cannot be attributed to the delivered SHA.
     merge_state = merge_record.get("state") if merge_record else state if head == merged_sha else None
+    _persist_result(runtime.store, run, outcome, merge_regressed=merge_state == "regressed")
     if merge_state in ("verified", "regressed"):
         observe_terminal(runtime.store, project["id"], run["id"],
                          "verified" if merge_state == "verified" else "verification_failed")

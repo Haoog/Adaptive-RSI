@@ -14,6 +14,8 @@ from adaptive_rsi.evaluator import Evaluator
 from adaptive_rsi.experience import retry_feedback
 from adaptive_rsi.gitops import git, snapshot
 from adaptive_rsi.native import WorkspaceTools
+from adaptive_rsi.process import Sandbox
+from adaptive_rsi.store import Store
 from tests.test_observatory_and_shadow import Project
 from tests.test_runtime import CHECKS
 
@@ -320,8 +322,48 @@ class DiagnosticsTest(Repository):
         diag.delta_debug_hunks(hunks, lambda _: self.fail("budget exceeded"), max_steps=0)
 
 
+class EvaluationOrderTest(Repository):
+    def test_dependent_checks_keep_order_across_evaluations(self):
+        base = self.history({"calculator.py": "VALUE = 'baseline'\n"})
+        candidate = snapshot(self.repo, self.root / "candidate", base)
+        (candidate / "calculator.py").write_text("VALUE = 'candidate'\n")
+        # Only the consumer matches calculator.py. Running it first leaves it without its input.
+        checks = [
+            {"name": "prepare", "argv": ["python3", "-c",
+                "from pathlib import Path; Path('input.txt').write_text('ready')"]},
+            {"name": "verify", "argv": ["python3", "-c",
+                "from pathlib import Path; from calculator import VALUE; "
+                "assert Path('input.txt').read_text() == 'ready'; print(VALUE)"]},
+        ]
+        config = merge(DEFAULTS, {"checks": checks})
+        store = Store(self.root / "state")
+        self.addCleanup(store.close)
+        evaluator = Evaluator(store)
+        # Only Docker pins an image for cross-run baseline reuse. Seatbelt reruns the baseline.
+        cacheable = Sandbox(store.root, config).backend() == "docker"
+        for run in ("first", "second"):
+            with self.subTest(run=run):
+                directory = self.root / run
+                result = evaluator.evaluate(self.repo, candidate, checks, directory, config,
+                                            cache_scope="order", cache_base=base)
+                cached = run == "second" and cacheable
+                self.assertEqual((directory / "baseline").exists(), not cached)
+                for stage in ("baseline", "candidate", "candidate_full"):
+                    rows = result["checks"][stage]
+                    self.assertEqual([row["name"] for row in rows], ["prepare", "verify"])
+                    self.assertTrue(all(row["passed"] for row in rows), rows)
+                    self.assertEqual([row.get("cached", False) for row in rows],
+                                     [cached and stage == "baseline"] * 2)
+                if not cached:
+                    self.assertEqual(result["checks"]["baseline"][1]["stdout"].strip(), "baseline")
+                self.assertEqual(result["checks"]["candidate"][1]["stdout"].strip(), "candidate")
+                self.assertEqual(result["check_priority_order"]["candidate"], ["prepare", "verify"])
+                self.assertTrue(result["candidate_full_reused"])
+                self.assertEqual(result["decision"], "pass")
+
+
 class IntegrationTest(Project):
-    def test_evaluator_sorts_execution_only_and_retains_frozen_surface(self):
+    def test_evaluator_preserves_default_order_and_frozen_surface(self):
         checks = [{"name": "slow", "argv": ["slow"], "timeout": 60},
                   {"name": "fast", "argv": ["python3", "tests/test_calculator.py"], "timeout": 1}]
         calls = []
@@ -340,11 +382,12 @@ class IntegrationTest(Project):
         with patch("adaptive_rsi.evaluator.Sandbox.check", autospec=True, side_effect=execute):
             result = Evaluator(self.store).evaluate(self.repo, self.repo, checks, self.root / "evaluation",
                                                    config, changed_files=["calculator.py"], acceptance=acceptance)
-        self.assertEqual([name for stage, name in calls if stage == "candidate"], ["fast", "slow"])
+        # Keep the configured order for comparable baseline/candidate runs and dependent checks.
+        self.assertEqual([name for stage, name in calls if stage == "candidate"], ["slow", "fast"])
         self.assertEqual([name for stage, name in calls if stage == "baseline"], ["slow", "fast"])
         self.assertIn(("acceptance_candidate", "sealed"), calls)
         self.assertEqual(result["decision"], "fail")
-        self.assertEqual(result["check_priority_order"]["candidate"], ["fast", "slow"])
+        self.assertEqual(result["check_priority_order"]["candidate"], ["slow", "fast"])
         self.assertEqual([r["name"] for r in result["checks"]["candidate_full"]], ["slow", "fast"])
         failure, = result["failures"]
         self.assertEqual(failure["baseline_status"], "passed")

@@ -167,6 +167,19 @@ def main():
                 # 任务详情专项：多运行历史懒加载、待交付取消、等待额度/过时任务详情内重试。
                 now = time.time()
                 detail_config = json.dumps({"models": {}, "checks": CHECKS})
+                from adaptive_rsi.settlement import CallSettlement
+                for name, status in (("请求核对任务", "blocked"), ("中断授权任务", "interrupted")):
+                    task = runtime.store.add_task(project, "goal", "detail-" + status, name)
+                    run = "detail-" + status
+                    runtime.store.execute("INSERT INTO runs(id,task,project,state,config,started) VALUES (?,?,?,?,?,?)",
+                                          (run, task, project, "planning", detail_config, now - 20))
+                    if status == "blocked":
+                        config = runtime.config(project)
+                        call = runtime.store.reserve_call(project, run, "planning", config["models"]["planning"], config)
+                        intent = CallSettlement(runtime.store, call)
+                        intent.start()
+                        intent.failed(TimeoutError(), 1)
+                    runtime.store.transition(run, status, {}, True)
                 detail_task = runtime.store.add_task(project, "goal", "detail-history", "详情历史任务")
                 runtime.store.execute("UPDATE tasks SET state='failed' WHERE id=?", (detail_task,))
                 for run_id, state, started, result in [

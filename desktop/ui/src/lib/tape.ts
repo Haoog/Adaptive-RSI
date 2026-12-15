@@ -5,7 +5,13 @@ export type Failure = {summary?:string,failure_kind?:string,detail?:string,code?
 type Checks = Record<string,{name?:string,passed?:boolean,error?:string,exit_code?:number,argv?:string[],stderr?:string}[]>
 export type Checkpoint = {run:string,seq:number,branch:string,node:string,created:number,status:string,
   input_digest:string,output_ref:string,parent_ids:number[],attempt:number}
+export type Settlement = {
+  code:'settlement_unknown'|'settlement_executed', pending:number, manual_takeover:number, created:number,
+  provider:string, model:string, role:string, call_id:string, run:string, provider_request_id?:string
+}
 export type Run = {
+  expected_run_id?:string, task_revision?:string,
+  settlement?:Settlement,
   id: string, task:string, project:string, state: string, started: number, ended: number | null, observed_at: number,
   task_status?: {state:string, source:string},
   phases: {phase: string, started: number, ended: number | null, duration?: number | null}[],
@@ -14,9 +20,12 @@ export type Run = {
   calls?: {role:string,provider:string,model:string,protocol?:string,fallback?:boolean,state:string,created:number,effort:string,seconds:number}[],
   graph_checkpoints?:Checkpoint[], graph_truncated?:boolean,
   learning_trace?:{discovered:number,events:Record<string,number>,drafts:{id:string,status:string,knowledge_id?:string}[]},
-  delivery_record?:{revision?:string, state?:string, receipt?:{pr?:string, remote_merged?:boolean}},
+  candidate_review?:{run_id:string,revision:string,kind:'original'|'replay'|'static_review',generation?:string,
+    commit?:string,base?:string,patch_hash?:string,paths:string[],can_review:boolean,evaluation?:{checks?:Checks}},
+  delivery_record?:{revision?:string, state?:string, can_approve?:boolean, receipt?:{pr?:string, remote_merged?:boolean},
+    candidate?:{patch?:string,generation?:string,commit?:string}, approval?:{version?:{candidate?:{generation?:string}}}},
   delivery_policy?:{auto_merge?:boolean,mode:string},
-  result: { evaluation?: {checks?:Checks,failures?:Failure[]}, checks?:Checks, failures?:Failure[], files?:string[], patch_hash?:string, pr?:string, human_takeover?:boolean,
+  result: { candidate_static_review?:{paths:string[],patch_hash:string}, evaluation?: {checks?:Checks,failures?:Failure[]}, checks?:Checks, failures?:Failure[], files?:string[], patch_hash?:string, pr?:string, human_takeover?:boolean,
     merged_sha?:string, remote_merged?:boolean, summary?:string, changed_files?:string[],
     review?:{findings?:{severity:string,path:string,line:number,title:string,reason:string,suggestion?:string}[]},
     reason?: string, failure?: Failure, stage?: string }

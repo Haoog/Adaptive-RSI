@@ -16,17 +16,19 @@ from pathlib import Path
 from socketserver import TCPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import __version__, model_center
+from . import __version__, model_center, candidate_artifacts
 from .build import BUILD_ID
 from .dashboard import records
 from .store import StoreBusy, decode_object, decode_evidence
+from .settlement import SettlementError, summary as settlement_summary
+from .task_revisions import TaskRevisionConflict, latest_run_id, task_version
 from .adapters import detect
 from .catalog import CatalogError, list_models
 from .credentials import CredentialError
 from .model_center import CenterError
 from .telemetry import quality_summary
 from .config import BUILTIN_PROVIDERS
-from .contracts import API_VERSION, descriptor
+from .contracts import API_VERSION, GUARDRAIL_REQUESTS, descriptor
 from .evolution import Evolution
 from .maintenance import MAINTENANCE_INTERVAL
 from .operations import OperationNotFound
@@ -39,8 +41,6 @@ from .server_validation import (SAFE_ERROR_CODES, SAFE_VALIDATION_MESSAGES, Requ
 
 
 STREAM_HEARTBEAT = 15
-PATCH_PREVIEW_TOO_LARGE = ("Candidate patch exceeds the 2 MiB UI size limit; "
-                           "download it from the run directory instead")
 
 # Every literal /api route dispatched by Handler._do_GET and Handler._do_POST.
 # The OpenAPI document is generated from this catalog; tests.test_server_hardening
@@ -104,7 +104,10 @@ GET /api/observatory/repo-map
 GET /api/observatory/learning
 POST /api/observatory/learning/decide
 POST /api/observatory/knowledge/revoke
+POST /api/observatory/guardrails/compile
+POST /api/observatory/guardrails/replay
 POST /api/observatory/guardrails/promote
+POST /api/observatory/guardrails/retire
 GET /api/operation
 GET /api/operations
 POST /api/operations
@@ -149,6 +152,7 @@ GET /api/task-runs
 POST /api/task/revise
 POST /api/task/schedule
 POST /api/task/schedule-time
+POST /api/task/settlement/resolve
 POST /api/task/value-feedback
 GET /api/tasks/batch
 POST /api/tasks/batch
@@ -191,6 +195,10 @@ def openapi_paths():
     for entry in OPENAPI_ROUTES.strip().splitlines():
         method, path = entry.split()
         operation = {"responses": {"200": {"description": "JSON response"}, **denied}}
+        if path in ("/api/task/revise", "/api/retry"):
+            operation["description"] = ("Optional expected_run_id (empty before the first run) and task_revision "
+                                        "from the displayed task or run. Replay the same intent with request_id.")
+            operation["responses"]["409"] = {"description": "Task or latest run changed", **_openapi_json(error)}
         if path == "/api/events/stream":
             operation["description"] = ("Same-origin SSE. Optional project, since and runtime_epoch query parameters. "
                                         "Last-Event-ID takes precedence over since. Refresh state on resync.")
@@ -203,7 +211,7 @@ def openapi_paths():
             operation["requestBody"] = {
                 "required": True,
                 "description": "JSON object with Content-Type application/json and a non-empty body",
-                **_openapi_json({"type": "object"})}
+                **_openapi_json(GUARDRAIL_REQUESTS.get(path.removeprefix("/api/observatory/"), {"type": "object"}))}
         paths.setdefault(path, {})[method.lower()] = operation
     return paths
 
@@ -287,14 +295,18 @@ _POST_FIELD_TYPES = {
     "/api/release-authorize": {"project": str, "kind": str, "workflow": str},
     "/api/maintenance-review": {"project": str, "start": str, "token": str, "rules": list, "schedule": bool},
     "/api/goal": {"project": str, "text": str, "request_id": str, "run_once": bool},
-    "/api/task/revise": {"task": str, "supplement": str, "reason": str, "request_id": str},
+    "/api/task/revise": {"task": str, "supplement": str, "reason": str, "request_id": str,
+                         "expected_run_id": str, "task_revision": str},
     "/api/task/value-feedback": {"project": str, "task": str, "run": str, "rating": str, "note": str},
     "/api/tasks/batch": {"project": str, "tasks": list, "action": str, "request_id": str},
     "/api/task/schedule-time": {"task": str},
     "/api/task/schedule": {"task": str, "reason": str},
     "/api/request": {"project": str, "kind": str},
     "/api/pause": {"project": str, "paused": bool},
-    "/api/retry": {"task": str, "reason": str, "force": bool, "candidate_review": str},
+    "/api/retry": {"task": str, "reason": str, "force": bool, "candidate_review": str, "run_once": bool,
+                   "expected_run_id": str, "task_revision": str, "request_id": str},
+    "/api/task/settlement/resolve": {"task": str, "call_id": str, "expected_run_id": str, "resolution": str,
+                                     "reason": str, "request_id": str, "run_once": bool},
     "/api/cancel": {"task": str, "cascade": bool, "reason": str},
     "/api/deliver": {"run": str, "reason": str, "revision": str},
     "/api/rollback": {"candidate": str},
@@ -582,6 +594,9 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def api_error(self, exc):
+        if isinstance(exc, (candidate_artifacts.CandidateError, SettlementError, TaskRevisionConflict)):
+            self.respond({"error": str(exc), "error_code": exc.code}, exc.status)
+            return
         if isinstance(exc, RequestError):
             payload = {"error": str(exc)}
             code = getattr(exc, "code", None)
@@ -964,7 +979,7 @@ class Handler(BaseHTTPRequestHandler):
                                  "/api/observatory/repo-map", "/api/observatory/learning"):
                 from .observatory import read
                 # The lineage and decision ledgers share one authenticated project snapshot.
-                params = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True, max_num_fields=1)
+                params = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True, max_num_fields=4)
                 self.respond(read(runtime, parsed.path.rsplit("/", 1)[1], params))
             elif parsed.path == "/api/usage":
                 from .usage_report import report
@@ -975,6 +990,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._request_log_skipped = True
                 self.respond(model_center.discover(store, runtime.config(), force=params.get("force") == ["1"]))
             elif parsed.path == "/api/events":
+                if params.get("cursor") == ["1"]:
+                    self._request_log_skipped = True
+                    self.respond(store.event_cursor(params.get("project", [""])[0]))
+                    return
                 try:
                     before = int(params.get("before", [str(2**63 - 1)])[0])
                     limit = int(params.get("limit", ["100"])[0])
@@ -984,7 +1003,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not 0 < before <= 2**63 - 1 or not 1 <= limit <= 200:
                     raise RequestError("Invalid event pagination")
                 rows = store.query("SELECT * FROM events WHERE seq<?" +
-                                   (" AND (project=? OR project IS NULL)" if project else "") +
+                                   (" AND (project=? OR project IS NULL OR project='' OR "
+                                    "(project='global' AND kind IN ('config','models')))" if project else "") +
                                    " ORDER BY seq DESC LIMIT ?", (before, project, limit + 1) if project else (before, limit + 1))
                 from .config_history import public_events
                 self.respond({"events": public_events(rows[:limit]), "has_more": len(rows) > limit,
@@ -1151,25 +1171,29 @@ class Handler(BaseHTTPRequestHandler):
                 from .blocking import explain
                 self.respond(explain(runtime, params.get('project', [''])[0], params.get('id', [''])[0]))
             elif parsed.path == "/api/task":
-                task = store.one("SELECT * FROM tasks WHERE id=? AND project=?", (params.get("id", [""])[0], params.get("project", [""])[0]))
-                if not task:
-                    raise RequestError("Task not found")
-                from .task_revisions import revision_page
-                revisions = revision_page(store, task["id"], task["project"])
-                task.update(revisions=revisions["revisions"], revisions_has_more=revisions["has_more"],
-                            revisions_next_before=revisions["next_before"])
-                task["revision_pending"] = bool(store.one(
-                    "SELECT 1 FROM runs r JOIN settings s ON s.key='revision-pending:' || r.id "
-                    "WHERE r.task=? AND r.ended IS NULL", (task["id"],)))
-                task["decision"] = store.one("SELECT data,created FROM task_decisions WHERE task=?", (task["id"],))
-                task["dependencies"] = store.query("SELECT dependency FROM task_dependencies WHERE task=? ORDER BY dependency", (task["id"],))
-                task["dependency"] = task["dependencies"][0] if task["dependencies"] else None
-                from .task_groups import lineage
-                task["group_lineage"] = lineage(store, task["id"], task["project"])
-                from .recovery import task_recovery
-                task["recovery"] = task_recovery(store, task)
-                from .maintenance_evidence import task_observations
-                task["inspection_observations"] = task_observations(store, task["id"])
+                with store.snapshot() as db:
+                    task = store.one("SELECT * FROM tasks WHERE id=? AND project=?", (params.get("id", [""])[0], params.get("project", [""])[0]))
+                    if not task:
+                        raise RequestError("Task not found")
+                    task.update(task_revision=task_version(task), expected_run_id=latest_run_id(db, task["id"]))
+                    from .task_revisions import revision_page
+                    revisions = revision_page(store, task["id"], task["project"])
+                    task.update(revisions=revisions["revisions"], revisions_has_more=revisions["has_more"],
+                                revisions_next_before=revisions["next_before"])
+                    task["revision_pending"] = bool(store.one(
+                        "SELECT 1 FROM runs r JOIN settings s ON s.key='revision-pending:' || r.id "
+                        "WHERE r.task=? AND r.ended IS NULL", (task["id"],)))
+                    task["decision"] = store.one("SELECT data,created FROM task_decisions WHERE task=?", (task["id"],))
+                    task["dependencies"] = store.query("SELECT dependency FROM task_dependencies WHERE task=? ORDER BY dependency", (task["id"],))
+                    task["dependency"] = task["dependencies"][0] if task["dependencies"] else None
+                    from .task_groups import lineage
+                    task["group_lineage"] = lineage(store, task["id"], task["project"])
+                    from .recovery import task_recovery
+                    task["recovery"] = task_recovery(store, task)
+                    task["settlement"] = settlement_summary(store, task["id"])
+                    task["project_paused"] = bool(runtime.project(task["project"])["paused"])
+                    from .maintenance_evidence import task_observations
+                    task["inspection_observations"] = task_observations(store, task["id"])
                 self.respond(task)
             elif parsed.path == "/api/maintenance-review":
                 from .maintenance_evidence import maintenance_summary, retrospective_preview
@@ -1328,6 +1352,8 @@ class Handler(BaseHTTPRequestHandler):
                             "global_config_revision": store.config_revision(),
                             "update": update, "schedules": schedules,
                             "resource_admission": pressure}
+                    if params.get("desktop") == ["1"]:
+                        data["event_cursor"] = store.event_cursor(selected)
                     include_candidates = legacy or "candidates" in requested
                     include_analytics = legacy or "analytics" in requested
                     if include_candidates:
@@ -1363,12 +1389,21 @@ class Handler(BaseHTTPRequestHandler):
             elif parsed.path in ("/api/desktop/queue", "/api/observatory/inbox"):
                 from .desktop_workflows import task_queue
                 from .observatory import _priorities
-                project = params.get("project", [""])[0]
+                params = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
+                allowed = {"project", "offset"}
+                if parsed.path == "/api/desktop/queue":
+                    allowed.update(("cursor", "head"))
+                if set(params) - allowed or not params.get("project") or any(len(v) != 1 for v in params.values()):
+                    raise RequestError("Invalid pagination")
+                project = params["project"][0]
                 raw_offset = params.get("offset", ["0"])[0]
                 if not re.fullmatch("[0-9]{1,9}", raw_offset):
                     raise RequestError("Invalid offset")
                 if parsed.path == "/api/desktop/queue":
-                    self.respond(task_queue(runtime, project, int(raw_offset)))
+                    if "head" in params and params["head"] != ["1"]:
+                        raise RequestError("Invalid queue head")
+                    self.respond(task_queue(runtime, project, int(raw_offset), params.get("cursor", [None])[0],
+                                            head_only="head" in params))
                 else:
                     with store.snapshot():
                         runtime.project(project)
@@ -1465,76 +1500,56 @@ class Handler(BaseHTTPRequestHandler):
                 }
                 self.respond(snapshot)
             elif parsed.path == "/api/run":
-                run = store.one("SELECT * FROM runs WHERE id=?", (params.get("id", [""])[0],))
-                if not run:
-                    raise RequestError("Run not found")
-                from .delivery_approval import details as delivery_details
-                from .observation import delivery_window
-                from .review import risk_review_evidence_requests
-                project_exists = store.one('SELECT 1 FROM projects WHERE id=?', (run['project'],))
-                config = runtime.config(run['project'] if project_exists else None)
-                from .graph_engine import summary as graph_summary
-                run.update(graph_summary(store, run["id"]))
-                run["delivery_record"] = delivery_details(store, run, config)
-                run["result"] = decode_evidence(run["result"])
-                run["delivery_observation"] = delivery_window(run["result"], config, time.time(),
-                    store.setting("feedback-polled:" + run["id"]) if run["result"].get("merged_sha") else None)
-                run["risk_review_evidence_requests"] = risk_review_evidence_requests(run["result"].get("risk_review"))
-                run["config"] = decode_object(run["config"])
-                if params.get("tools") == ["1"]:
-                    run.update(store.tool_history(run["id"]), observed_at=time.time())
-                run["stages"] = store.query("SELECT stage,created,data FROM stages WHERE run=? ORDER BY created", (run["id"],))
-                phase_fields = "phase,started,ended,duration" if params.get("tools") == ["1"] else "phase,started,ended"
-                run["phases"] = store.query("SELECT " + phase_fields + " FROM phase_times WHERE run=? ORDER BY id", (run["id"],))
-                from .task_feedback import summary as task_evidence_summary
-                run["evidence_summary"] = task_evidence_summary(store, run["id"])
-                if params.get("desktop") == ["1"]:
-                    from .desktop_workflows import run_evidence, stage_summary
-                    run.update(run_evidence(store, run, config))
-                    for stage in run["stages"]:
-                        stage_summary(stage)
-                else:
-                    for stage in run["stages"]:
-                        stage["decision"] = decode_object(stage.pop("data")).get("decision")
+                with store.snapshot():
+                    candidate = candidate_artifacts.snapshot(runtime, params.get("id", [""])[0])
+                    run = dict(candidate.run)
+                    from .desktop_workflows import run_task_context
+                    run.update(run_task_context(store, run, candidate.task))
+                    from .observation import delivery_window
+                    from .review import risk_review_evidence_requests
+                    from .graph_engine import summary as graph_summary
+                    project_exists = store.one('SELECT 1 FROM projects WHERE id=?', (run['project'],))
+                    config = runtime.config(run['project'] if project_exists else None)
+                    run.update(graph_summary(store, run["id"]))
+                    run["delivery_record"] = candidate.delivery_record
+                    run["candidate_review"] = candidate.review()
+                    run["result"] = candidate.project_result()
+                    run["delivery_observation"] = delivery_window(run["result"], config, time.time(),
+                        store.setting("feedback-polled:" + run["id"]) if run["result"].get("merged_sha") else None)
+                    run["risk_review_evidence_requests"] = risk_review_evidence_requests(run["result"].get("risk_review"))
+                    run["config"] = decode_object(run["config"])
+                    if params.get("tools") == ["1"]:
+                        run.update(store.tool_history(run["id"]), observed_at=time.time())
+                    run["stages"] = store.query("SELECT stage,created,data FROM stages WHERE run=? ORDER BY created", (run["id"],))
+                    phase_fields = "phase,started,ended,duration" if params.get("tools") == ["1"] else "phase,started,ended"
+                    run["phases"] = store.query("SELECT " + phase_fields + " FROM phase_times WHERE run=? ORDER BY id", (run["id"],))
+                    from .task_feedback import summary as task_evidence_summary
+                    run["evidence_summary"] = task_evidence_summary(store, run["id"], result=run["result"])
+                    if params.get("desktop") == ["1"]:
+                        from .desktop_workflows import run_evidence, stage_summary
+                        run.update(run_evidence(store, run, config))
+                        for stage in run["stages"]:
+                            stage_summary(stage)
+                    else:
+                        for stage in run["stages"]:
+                            stage["decision"] = decode_object(stage.pop("data")).get("decision")
                 self.respond(run)
-            elif parsed.path == "/api/patch":
-                from .storage_tools import read_patch_preview, run_artifact_path
-                run = store.one("SELECT id,path FROM runs WHERE id=?", (params.get("id", [""])[0],))
-                if not run:
-                    raise RequestError("Run has no artifacts")
-                try:
-                    raw = Path(run["path"] or store.root / "runs" / run["id"]) / "candidate.patch"
-                    if raw.is_symlink():
-                        raise ValueError("Missing patch")
-                    path = run_artifact_path(store, run, "candidate.patch")
-                    if not path.is_file() or path.is_symlink():
-                        raise ValueError("Missing patch")
-                    if "offset" in params:
-                        from .storage_tools import patch_chunk
-                        self.respond(patch_chunk(path, params["offset"][0]))
-                        return
-                    payload = read_patch_preview(path)
-                except (ValueError, OSError, RuntimeError):
-                    raise RequestError("Run has no artifacts in this state directory") from None
-                if payload is None:
-                    raise RequestError(PATCH_PREVIEW_TOO_LARGE, code="patch_too_large")
-                self.respond(payload, content_type="text/plain; charset=utf-8")
-            elif parsed.path == "/api/diff-files":
-                from .storage_tools import read_patch_preview, run_artifact_path
-                run = store.one("SELECT id,path FROM runs WHERE id=?", (params.get("id", [""])[0],))
-                if not run:
-                    raise RequestError("Run not found")
-                raw = Path(run["path"] or store.root / "runs" / run["id"]) / "candidate.patch"
-                if raw.is_symlink():
-                    raise RequestError("Run has no artifacts in this state directory")
-                path = run_artifact_path(store, run, "candidate.patch")
-                if not path.is_file() or path.is_symlink():
-                    raise RequestError("Run has no artifacts in this state directory")
-                files, current, hunk = [], None, False
+            elif parsed.path in ("/api/patch", "/api/diff-files"):
+                from .storage_tools import patch_chunk
                 from .gitops import diff_path
-                payload = read_patch_preview(path)
-                if payload is None:
-                    raise RequestError(PATCH_PREVIEW_TOO_LARGE, code="patch_too_large")
+                chunks = parsed.path == "/api/patch" and "offset" in params
+                revisions = params.get("revision", [None])
+                if len(revisions) != 1:
+                    raise candidate_artifacts.CandidateError("candidate_revision_conflict")
+                candidate, payload = candidate_artifacts.read_patch(
+                    runtime, params.get("id", [""])[0], revisions[0], download=chunks)
+                if chunks:
+                    self.respond(patch_chunk(payload, params["offset"][0], candidate.revision))
+                    return
+                if parsed.path == "/api/patch":
+                    self.respond(payload, content_type="text/plain; charset=utf-8")
+                    return
+                files, current, hunk = [], None, False
                 for number, line in enumerate(payload.decode("utf-8", errors="replace").splitlines(), 1):
                     if line.startswith("diff --git "):
                         current = {"path": None, "line": number, "additions": 0, "deletions": 0}
@@ -1595,7 +1610,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise RequestError("Expected application/json")
             parsed = urlparse(self.path)
             observatory_write = parsed.path in ("/api/observatory/learning/decide", "/api/observatory/knowledge/revoke",
-                                                "/api/observatory/guardrails/promote")
+                                                "/api/observatory/guardrails/compile", "/api/observatory/guardrails/replay",
+                                                "/api/observatory/guardrails/promote", "/api/observatory/guardrails/retire")
             if observatory_write:
                 from .observatory import unique_fields, write
                 if parsed.query:
@@ -1617,14 +1633,21 @@ class Handler(BaseHTTPRequestHandler):
                     name = {str: "a string", bool: "a boolean", int: "an integer",
                             dict: "an object", list: "a list"}.get(expected, "a scalar")
                     raise RequestError(field + " must be " + name)
-            if path == "/api/task/revise" and "request_id" in body:
-                request_id = body["request_id"]
-                if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 100:
-                    raise RequestError("request_id must contain 1..100 characters")
+            if path in ("/api/task/revise", "/api/retry"):
+                write_options = {k: body[k] for k in ("expected_run_id", "task_revision", "request_id") if k in body}
+                for key, value in write_options.items():
+                    if value is None or len(value) > 100 or (key != "expected_run_id" and not value.strip()):
+                        raise RequestError(key + " must contain 1..100 characters")
             response_code, response_headers, response_lock = 200, None, None
             if observatory_write:
-                with runtime.operations.guard("observatory"):
-                    result = write(runtime, path.split("/", 3)[-1], body)
+                action = path.split("/", 3)[-1]
+                if action in GUARDRAIL_REQUESTS:
+                    with runtime.dispatch_lock:
+                        runtime.updates.require_ready()
+                        result = write(runtime, action, body)
+                else:
+                    with runtime.operations.guard("observatory"):
+                        result = write(runtime, action, body)
                 self.respond(result)
                 return
             if path == "/api/maintenance-review":
@@ -1809,6 +1832,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(result)
                 return
             path = urlparse(self.path).path
+            if path == "/api/deliver":
+                # Verify external evidence before taking the dispatch and SQLite write locks.
+                task = runtime.deliver(body["run"], reason=body.get("reason"), revision=body.get("revision"), console=True)
+                self.respond({"id": task})
+                return
             if path == "/api/session/rotate":
                 # 先等会话锁再拿 dispatch_lock。轮换响应需持有会话锁直至新 cookie
                 # 发出；若反向等待，会让第二个轮换请求在 dispatch_lock 内排队，
@@ -1870,11 +1898,7 @@ class Handler(BaseHTTPRequestHandler):
                     result = {"id": runtime.goal(body["project"], body["text"], body.get("overrides"),
                                                  body.get("request_id"), **options)}
                 elif path == "/api/task/revise":
-                    revision_args = (body["task"], body["supplement"], body.get("reason"))
-                    if "request_id" in body:
-                        result = runtime.revise_task(*revision_args, request_id=body["request_id"])
-                    else:
-                        result = runtime.revise_task(*revision_args)
+                    result = runtime.revise_task(body["task"], body["supplement"], body.get("reason"), **write_options)
                 elif path == "/api/task/value-feedback":
                     from .task_feedback import save as save_value_feedback
                     result = save_value_feedback(runtime.store, body.get("project"), body.get("task"),
@@ -1899,15 +1923,22 @@ class Handler(BaseHTTPRequestHandler):
                 elif path == "/api/pause":
                     runtime.pause(body["project"], body["paused"])
                     result = {"saved": True}
+                elif path == "/api/task/settlement/resolve":
+                    result = runtime.resolve_settlement(**body)
                 elif path == "/api/retry":
-                    review = {"candidate_review": body["candidate_review"]} if "candidate_review" in body else {}
-                    runtime.retry(body["task"], body.get("reason"), force=body.get("force", False), **review)
+                    review = {}
+                    if "candidate_review" in body:
+                        revisions = parse_qs(parsed.query, keep_blank_values=True).get("revision", [None])
+                        if len(revisions) != 1 or not body["candidate_review"]:
+                            raise candidate_artifacts.CandidateError("candidate_revision_conflict")
+                        review = {"candidate_review": body["candidate_review"], "review_revision": revisions[0]}
+                    if "run_once" in body:
+                        review["run_once"] = body["run_once"]
+                    runtime.retry(body["task"], body.get("reason"), force=body.get("force", False),
+                                  **review, **write_options)
                     result = {"saved": True}
                 elif path == "/api/cancel":
                     result = runtime.cancel_task(body["task"], body.get("cascade", False), body.get("revision"), body.get("reason"))
-                elif path == "/api/deliver":
-                    result = {"id": runtime.deliver(body["run"], reason=body.get("reason"),
-                                                    revision=body.get("revision"), console=True)}
                 elif path == "/api/rollback":
                     runtime.rollback_strategy(body["candidate"])
                     result = {"saved": True}

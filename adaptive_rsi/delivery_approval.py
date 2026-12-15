@@ -22,7 +22,7 @@ def version(run, generation, target):
     patch = result.get("patch_hash")
     if not isinstance(patch, str) or not patch:
         return None  # Historical runs without a version still face the existing publish gates.
-    if generation:
+    if generation is not None:
         return {"generation": generation["generation"], "commit": generation["commit"],
                 "base": generation["parent"], "tree": generation["tree"],
                 "patch": generation["patch_hash"], "verification": generation["evidence_hash"],
@@ -67,22 +67,51 @@ def setting(db, key):
     return value
 
 
-def details(store, run, config):
-    run_id = run["id"]
-    records = {row["key"].split(":", 1)[0]: object_value(row["value"]) for row in store.query(
-        "SELECT key,value FROM settings WHERE key IN (?,?,?,?,?,?)",
+def records_for(query, run_id):
+    """Keep malformed records present. A corrupt journal cannot clear a hold."""
+    return {row["key"].split(":", 1)[0]: object_value(row["value"]) for row in query(
+        "SELECT key,value FROM settings WHERE key IN (?,?,?,?,?,?,?)",
         tuple(prefix + run_id for prefix in (APPROVAL_PREFIX, "delivery-generation:", "run-baseline:",
-                                             "delivery:", "delivery-push:", "delivery-generation-pr:")))}
+                                             "delivery:", "delivery-push:", "delivery-generation-pr:",
+                                             "delivery-candidate:")))}
+
+
+def can_approve(current, records, job, run):
+    """An earlier grant can be replaced only for a newly sealed replay of the same run."""
+    if not current or any(key in records for key in ("delivery", "delivery-push", "delivery-generation-pr")):
+        return False
+    previous = records.get("delivery-approval")
+    if previous is None:
+        return "delivery-generation" not in records and not job
+    old = previous.get("version")
+    replay = records.get("delivery-generation")
+    if not replay or not isinstance(old, dict) or not isinstance(old.get("candidate"), dict):
+        return False
+    if (not job or job["id"] != replay.get("approval") or job["source"] != "system_publish"
+            or job["body"] != run["id"] or job["state"] != "blocked"):
+        return False
+    try:
+        if fingerprint(json.loads(job["evidence"])) != replay["authorization"]:
+            return False
+    except (ValueError, TypeError, KeyError):
+        return False
+    candidate = current["candidate"]
+    return (previous.get("action") == "publish_pr" and previous.get("job") == replay.get("approval")
+            and old["candidate"].get("generation") != candidate["generation"]
+            and old["candidate"].get("target") == candidate["target"]
+            and {**old, "candidate": candidate} == current)
+
+
+def details(store, run, config, task, records, result):
+    run_id = run["id"]
     approval = records.get("delivery-approval")
     receipt = records.get("delivery")
-    result = object_value(run["result"])
     generation = records.get("delivery-generation")
-    task = store.one("SELECT * FROM tasks WHERE id=?", (run["task"],))
     try:
         current = approval_version(run, task, generation, records.get("run-baseline"), config) if task else None
-    except KeyError:
+    except (KeyError, TypeError):
         current = None
-    if not any((current, approval, receipt, generation)):
+    if not current and not (records.keys() - {"delivery-candidate", "run-baseline"}):
         return None
     if receipt and result.get("pr"):
         state = "recorded"
@@ -93,14 +122,21 @@ def details(store, run, config):
                     "human_takeover", "merge_target_verified"):
             if key in result:
                 receipt[key] = result[key]
-    elif records.get("delivery-push") or records.get("delivery-generation-pr"):
+    elif any(key in records for key in ("delivery", "delivery-push", "delivery-generation-pr")):
         state = "reconciliation"
-    elif approval and (run["state"] != "awaiting_approval" or approval.get("version") != current):
+    elif approval is not None and (run["state"] != "awaiting_approval" or approval.get("version") != current):
         state = "invalidated"
     elif approval:
         state = "approved"
     else:
         state = "awaiting_approval" if run["state"] == "awaiting_approval" else None
-    return {"candidate": current["candidate"] if current else None,
+    job = store.one("SELECT id,source,body,state,evidence FROM tasks WHERE project=? AND fingerprint=?",
+                    (run["project"], "publish:" + run_id))
+    eligible = (task and task["state"] == run["state"] == "awaiting_approval" and
+                not result.get("human_takeover") and not result.get("pr") and
+                result.get("evaluation", {}).get("decision") == "pass" and
+                result.get("review", {}).get("decision") == "pass" and
+                can_approve(current, records, job, run))
+    return {"candidate": current["candidate"] if current else None, "can_approve": bool(eligible),
             "revision": fingerprint(current) if current else None, "approval": approval, "state": state,
             "receipt": receipt if state == 'recorded' else None}

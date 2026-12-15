@@ -180,8 +180,14 @@ class StoreObservabilityTest(unittest.TestCase):
             db.execute("INSERT INTO stages VALUES ('missing-run','phase','sig','{}',1)")
         before = self.store.query('SELECT * FROM tasks')
         report = self.store.relationship_audit()
+        # The v15+ journals have no rows in this legacy corruption fixture.
+        from adaptive_rsi.storage_tools import evidence_ownership_checks
+        with self.store.connect() as db:
+            journals = evidence_ownership_checks(db)
         for key, values in report.items():
-            if not key.startswith('_'):
+            if key in journals:
+                self.assertEqual(values, [], key)
+            elif not key.startswith('_'):
                 self.assertTrue(values, key)
         self.assertEqual(len(report['events_without_project']), 1)
         self.assertEqual(len(report['event_project_mismatch']), 1)

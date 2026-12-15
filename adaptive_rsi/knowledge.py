@@ -457,10 +457,16 @@ class Knowledge:
                 continue
             if scope["triggers"] and not Evolution.skill_relevant(scope["triggers"], text):
                 continue
-            ranked.append((len(matches), row))
+            ranked.append({**row, "relevance": len(matches)})
+        # Never project today's outcomes into a sealed historical experiment.
+        optional = [row["id"] for row in ranked if not _mandatory(row)]
+        if frozen_rows is None and len(optional) > 1:
+            effects = memory_utilities(self.store, project, optional)
+            for row in ranked:
+                row.update(effects.get(row["id"], {}))
         result, remaining = [], 5000
         ancestry = {}
-        for _, row in sorted(ranked, key=lambda pair: -pair[0]):
+        for row in rank_memories_by_utility(ranked):
             sha = json.loads(row["provenance_json"]).get("commit_sha")
             if sha and sha != base:
                 if not repository or not full_sha(base):
@@ -633,15 +639,16 @@ def verify_cross_model_retention(store, project, old_config, new_config, *, befo
         return result
 
 
-_MANDATORY_KINDS = frozenset({"guardrail", "safety", "contract_rule"})
+_MANDATORY_KINDS = frozenset({"guardrail", "safety", "contract_rule", "maintenance_rule"})
 
 
 def _mandatory(item):
-    return bool(item.get("mandatory") or item.get("kind") in _MANDATORY_KINDS
+    return bool(item.get("mandatory") or item.get("risk_level") in ("high", "critical")
+                or item.get("kind") in _MANDATORY_KINDS
                 or item.get("item_kind") in _MANDATORY_KINDS)
 
 
-def select_memories_with_attribution(candidates, *, rng=None, drop_prob=0.15):
+def select_memories_with_attribution(candidates, *, rng=None, drop_prob=0.0):
     """Return retained items and the full assignment log. p always means P(keep)."""
     if not 0 <= drop_prob <= 1:
         raise ValueError("Invalid memory dropout probability")
@@ -652,7 +659,7 @@ def select_memories_with_attribution(candidates, *, rng=None, drop_prob=0.15):
         if not mandatory and (item.get("verified") is False or item.get("predicate_verified") is False):
             continue
         prob = 1.0 if mandatory else 1.0 - drop_prob
-        selected = mandatory or rng.random() < prob
+        selected = prob == 1 or rng.random() < prob
         if selected:
             kept.append(item)
         assignments.append({"item_id": item.get("id", item.get("item_id")),
@@ -662,56 +669,151 @@ def select_memories_with_attribution(candidates, *, rng=None, drop_prob=0.15):
     return kept, assignments
 
 
+def memory_policy_id(store, project, run_id, policy, config):
+    """Only the authorized, frozen policy for this ordinary run may assign dropout."""
+    from .config import compatibility
+    from .solver_policy import policy_fingerprint
+    if not policy.memory_drop_prob:
+        return None
+    frozen = store.setting("run-solver:" + run_id)
+    if (isinstance(frozen, dict) and frozen.get("project") == project and frozen.get("id")
+            and frozen.get("policy") == policy.to_dict() and frozen.get("fingerprint") == policy_fingerprint(policy)
+            and frozen.get("compat_digest") == compatibility(config)):
+        return frozen["id"]
+    return None
+
+
 def record_memory_exposure(store, project, run_id, task_id, item_id, *, item_kind="knowledge",
                            exposed, selected, assignment_prob, token_cost=0, mandatory=False):
-    mandatory = mandatory or item_kind in _MANDATORY_KINDS
+    fact = store.one("SELECT kind,risk_level FROM project_knowledge WHERE project=? AND id=?", (project, item_id))
+    mandatory = mandatory or item_kind in _MANDATORY_KINDS or _mandatory(fact or {})
     if (not 0 <= assignment_prob <= 1 or type(token_cost) is not int or token_cost < 0
             or any(type(v) is not bool for v in (selected, exposed, mandatory))
             or mandatory and not (exposed and selected and assignment_prob == 1)
             or selected and assignment_prob == 0 or not selected and assignment_prob == 1):
         raise ValueError("Inconsistent memory assignment")
+    # The caller cannot label an offline or deterministic assignment as authorized.
+    policy_id = None
+    if fact and not mandatory and 0 < assignment_prob < 1:
+        frozen = store.setting("run-solver:" + run_id)
+        if isinstance(frozen, dict) and frozen.get("project") == project and frozen.get("id"):
+            from .solver_policy import SolverPolicy, policy_fingerprint
+            policy = SolverPolicy.from_dict(frozen.get("policy"))
+            if policy_fingerprint(policy) != frozen.get("fingerprint") or assignment_prob != 1 - policy.memory_drop_prob:
+                raise ValueError("Inconsistent memory assignment")
+            policy_id = frozen["id"]
     identifier = uid()
-    store.execute("INSERT INTO memory_exposures VALUES (?,?,?,?,?,?,?,?,?,NULL,?,?,?)",
+    store.execute("INSERT INTO memory_exposures(id,project,run,task,item_id,item_kind,exposed,selected,"
+                  "assignment_prob,token_cost,mandatory,created,policy_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                   (identifier, project, run_id, task_id, item_id, item_kind, exposed, selected,
-                   assignment_prob, token_cost, mandatory, time.time()))
+                   assignment_prob, token_cost, mandatory, time.time(), policy_id))
     return identifier
 
 
 def record_memory_outcome(store, run_id, utility_outcome):
+    """The legacy numeric outcome describes the pipeline only, never a human decision."""
     if not math.isfinite(utility_outcome):
         raise ValueError("Expected finite memory outcome")
     with store.connect() as db:
-        return db.execute("UPDATE memory_exposures SET utility_outcome=? WHERE run=? AND utility_outcome IS NULL",
-                          (utility_outcome, run_id)).rowcount
+        return db.execute("UPDATE memory_exposures SET utility_outcome=?,pipeline_passed=? "
+                          "WHERE run=? AND utility_outcome IS NULL",
+                          (utility_outcome, utility_outcome if utility_outcome in (0, 1) else None, run_id)).rowcount
 
 
-def estimate_memory_utility(store, project, item_id):
-    """Self-normalized IPW by assigned arm. Missing overlap supplies no ranking evidence."""
-    rows = store.query("SELECT selected,assignment_prob,utility_outcome FROM memory_exposures "
-                       "WHERE project=? AND item_id=? AND mandatory=0 AND utility_outcome IS NOT NULL "
-                       "AND assignment_prob>0 AND assignment_prob<1", (project, item_id))
-    weight, total, squares = [0., 0.], [0., 0.], 0.
+def record_memory_feedback(db, project, run_id, outcome):
+    """Stamp each observation once, in the transaction recording its source decision."""
+    column = {"adopted": "adopted_at", "rejected": "rejected_at", "rework": "rework_at",
+              "regressed": "regressed_at", "reverted": "reverted_at"}[outcome]
+    return db.execute(f"UPDATE memory_exposures SET {column}=? WHERE project=? AND run=? AND {column} IS NULL",
+                      (time.time(), project, run_id)).rowcount
+
+
+MEMORY_MIN_EFFECTIVE = 20
+MEMORY_MIN_PER_ARM = 5
+MEMORY_SHRINKAGE = 5.
+
+
+def _memory_effect(item_id, rows, *, diagnostic=False):
+    """Self-normalized IPW and Kish effective sizes for the two assignment arms."""
+    weight, total, squares, counts = [0., 0.], [0., 0.], [0., 0.], [0, 0]
+    pending = 0
     for row in rows:
-        arm, p = row["selected"], row["assignment_prob"]
+        arm, p, y = row["selected"], row["assignment_prob"], row["outcome"]
+        if y is None:
+            pending += 1
+            continue
         w = 1 / (p if arm else 1 - p)
         weight[arm] += w
-        total[arm] += w * row["utility_outcome"]
-        squares += w * w
+        total[arm] += w * y
+        squares[arm] += w * w
+        counts[arm] += 1
     identified = all(weight)
-    utility = total[1] / weight[1] - total[0] / weight[0] if identified else None
-    # Kish effective sample size excludes deterministic rules and unfinished runs.
-    n = sum(weight) ** 2 / squares if identified else 0
-    return {"item_id": item_id, "utility": utility, "n": n, "sample_count": len(rows),
-            "identified": identified}
+    effect = total[1] / weight[1] - total[0] / weight[0] if identified else None
+    n = sum(weight) ** 2 / sum(squares) if identified else 0.
+    arms = [w * w / s if s else 0. for w, s in zip(weight, squares)]
+    eligible = not diagnostic and n >= MEMORY_MIN_EFFECTIVE and min(arms) >= MEMORY_MIN_PER_ARM
+    status = "diagnostic" if diagnostic else "eligible" if eligible else "insufficient_samples"
+    return {"item_id": item_id, "utility": effect if eligible or diagnostic else None,
+            "n": n, "kept_n": arms[1], "dropped_n": arms[0], "sample_count": sum(counts),
+            "kept": counts[1], "dropped": counts[0], "pending": pending, "identified": identified,
+            "eligible": eligible, "status": status}
 
 
-def rank_memories_by_utility(items, *, lambda_u=0.5, kappa=5.0, mu=0.001):
+def memory_utilities(store, project, item_ids=None):
+    """Use one assignment per task. A passing candidate stays pending until reviewed."""
+    from itertools import groupby
+    if item_ids is not None and not item_ids:
+        return {}
+    args = [project]
+    scope = ""
+    if item_ids is not None:
+        scope = " AND e.item_id IN (SELECT value FROM json_each(?))"
+        args.append(encode(item_ids))
+    rows = store.stream(
+        "WITH assigned AS (SELECT e.item_id,e.task,e.selected,e.assignment_prob,e.pipeline_passed,r.ended,"
+        "e.reverted_at,e.regressed_at,e.rejected_at,e.rework_at,e.adopted_at,"
+        "row_number() OVER (PARTITION BY e.item_id,e.task ORDER BY e.created,e.id) AS attempt "
+        "FROM memory_exposures e JOIN runs r ON r.id=e.run AND r.task=e.task AND r.project=e.project "
+        "JOIN tasks t ON t.id=e.task AND t.project=e.project "
+        "JOIN project_knowledge k ON k.id=e.item_id AND k.project=e.project "
+        "WHERE e.project=? AND e.policy_id IS NOT NULL AND e.mandatory=0 AND e.exposed=e.selected "
+        "AND e.assignment_prob>0 AND e.assignment_prob<1 AND t.source IN ('goal','issue','inspection','rollback') "
+        "AND k.status='confirmed' AND k.kind<>'maintenance_rule' AND k.risk_level NOT IN ('high','critical')"
+        + scope + ") SELECT item_id,selected,assignment_prob,CASE "
+        "WHEN ended IS NULL OR pipeline_passed IS NULL THEN NULL "
+        "WHEN pipeline_passed=0 OR reverted_at IS NOT NULL OR regressed_at IS NOT NULL "
+        "OR rejected_at IS NOT NULL OR rework_at IS NOT NULL THEN 0 "
+        "WHEN adopted_at IS NOT NULL THEN 1 END AS outcome "
+        "FROM assigned WHERE attempt=1 ORDER BY item_id,task", args)
+    return {key: _memory_effect(key, values) for key, values in groupby(rows, lambda r: r["item_id"])}
+
+
+def estimate_memory_utility(store, project, item_id, *, diagnostic=False):
+    if diagnostic:
+        # Explicit offline inspection of the original pipeline metric, including legacy rows.
+        rows = store.stream("SELECT selected,assignment_prob,utility_outcome AS outcome FROM memory_exposures "
+                            "WHERE project=? AND item_id=? AND mandatory=0 AND utility_outcome IS NOT NULL "
+                            "AND assignment_prob>0 AND assignment_prob<1", (project, item_id))
+        return _memory_effect(item_id, rows, diagnostic=True)
+    return memory_utilities(store, project, [item_id]).get(item_id) or _memory_effect(item_id, ())
+
+
+def rank_memories_by_utility(items, *, lambda_u=0.5, kappa=MEMORY_SHRINKAGE, mu=0.001):
+    """Preserve mandatory priority and all unqualified slots, including relevance ties."""
     if kappa < 0:
         raise ValueError("Invalid shrinkage")
-    ranked = []
-    for item in items:
+    ranked = sorted(items, key=lambda item: (not _mandatory(item), -item.get("relevance", 0)))
+    slots = []
+    for index, item in enumerate(ranked):
+        score = item.get("relevance", 0)
         n = item.get("n", 0)
-        effect = n / (n + kappa) * (item.get("utility") or 0) if n > 0 else 0
-        score = item.get("relevance", 0) + lambda_u * effect - mu * item.get("token_cost", 0)
-        ranked.append({**item, "score": score})
-    return sorted(ranked, key=lambda item: (not _mandatory(item), -item["score"]))
+        if (not _mandatory(item) and item.get("eligible") and item.get("utility") is not None
+                and n >= MEMORY_MIN_EFFECTIVE
+                and min(item.get("kept_n", 0), item.get("dropped_n", 0)) >= MEMORY_MIN_PER_ARM):
+            score += lambda_u * n / (n + kappa) * item["utility"] - mu * item.get("token_cost", 0)
+            slots.append(index)
+        ranked[index] = {**item, "score": score}
+    ordered = sorted((ranked[i] for i in slots), key=lambda row: -row["score"])
+    for i, row in zip(slots, ordered):
+        ranked[i] = row
+    return ranked

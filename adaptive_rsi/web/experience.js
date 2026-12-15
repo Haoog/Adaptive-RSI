@@ -512,9 +512,14 @@ window.RSIExperience = (() => {
       "insufficient_evidence", "deferred", "rejected", "cancelled", "obsolete",
     ].includes(metadata.state);
     // A metadata read started during a write may still describe the old retryable state.
-    if ((canRecheck || inBackoff) && !retryAtRead?.accepted) {
+    const showRetry = !metadata.settlement && !retryAtRead?.accepted && !body.querySelector?.(".sensitive-review");
+    const version = metadata.task_revision ? {expected_run_id:metadata.expected_run_id, task_revision:metadata.task_revision} : {};
+    if (metadata.settlement) controls.append(settlementControls(metadata, current, refreshTaskDetail));
+    if (showRetry && metadata.project_paused && !task.source.startsWith("system_") && (canRecheck || metadata.state === "queued"))
+      controls.append(taskRetryButton(task, singleTaskRetryButtons, t("仅重试此任务"), {task: task.id, run_once:true, ...version}, current, refreshTaskDetail));
+    if (showRetry && (canRecheck || inBackoff)) {
       const retry = taskRetryButton(task, detailTaskRetryButtons,
-        canRecheck ? t("基于当前输入重新检查") : t("立即重试"), {task: task.id}, current, async () => {
+        canRecheck ? t("基于当前输入重新检查") : t("立即重试"), {task: task.id, ...version}, current, async () => {
           try {
             await refreshTaskDetail();
           } catch {
@@ -544,7 +549,7 @@ window.RSIExperience = (() => {
         "cancelled",
         "obsolete",
       ].includes(metadata.state) &&
-      !task.source.startsWith("system_")
+      !task.source.startsWith("system_") && !metadata.settlement
     ) {
       const supplement = el("details", undefined, "task-supplement-editor"),
         form = el("form"),
@@ -596,6 +601,7 @@ window.RSIExperience = (() => {
             try {
               receipt = await api("task/revise", {
                 task: task.id,
+                ...version,
                 supplement: value,
                 reason: submittedReason,
               });
@@ -948,7 +954,7 @@ window.RSIExperience = (() => {
   }
   function taskOpened(task, queueDraft) {
     const key = queueKey(task);
-    detailTaskRetryButtons.clear();
+    detailTaskRetryButtons.clear();singleTaskRetryButtons.clear();
     if (queueEditor?.key !== key)
       queueEditor = {key, project: task.project, task: task.id, version: 0};
     queueEditor.draft = queueDraft;
@@ -1090,7 +1096,12 @@ window.RSIExperience = (() => {
           data.phases?.some(phase => !phase.ended) ? Math.floor(Date.now() / 5000) : null,
         ]);
         const previous = $("live-task-outcome");
-        if (signature !== lastDetail && previous) {
+        if (previous?.dataset?.review && previous.dataset.review !== candidateIdentity(data)) {
+          await showTask(metadata, detailsSnapshot($("detail-body")), readQueueDraft());
+          return;
+        }
+        // A periodic refresh must not replace the form while the same patch is being reviewed.
+        if (signature !== lastDetail && previous && !previous.querySelector(".sensitive-review")) {
           const scroll = $("detail-dialog").scrollTop;
           const restore = detailsSnapshot(previous);
           const outcome = taskOutcome(data);
@@ -1121,12 +1132,22 @@ window.RSIExperience = (() => {
       }
     }
   }
-  async function showDiff(run) {
-    const [patch, fileRows] = await Promise.all([
-      sendApi("patch?id=" + encodeURIComponent(run), undefined, undefined, {text: true}),
-      api("diff-files?id=" + encodeURIComponent(run)),
+  async function loadDiff(run, review) {
+    if (!review) review = (await api("run?id=" + encodeURIComponent(run))).candidate_review;
+    if (!review?.revision || review.run_id !== run) throw Error(t("候选版本已变化，请重新加载并审阅补丁。"));
+    const query = "?id=" + encodeURIComponent(run) + "&revision=" + encodeURIComponent(review.revision);
+    const [patch, files] = await Promise.all([
+      sendApi("patch" + query, undefined, undefined, {text: true}),
+      api("diff-files" + query),
     ]);
-    const files = Array.isArray(fileRows) ? fileRows : [], box = dialog("阅读代码差异");
+    if (!patch.trim() || !Array.isArray(files) || (review.patch_hash && (!files.length ||
+        await goalContentDigest(patch.endsWith("\n") ? patch.slice(0,-1) : patch) !== review.patch_hash)))
+      throw Error(t("补丁与封存证据不符，请重新加载并核对候选。"));
+    return {patch, files};
+  }
+
+  async function showDiff(run, review) {
+    const {patch, files} = await loadDiff(run, review), box = dialog("阅读代码差异");
     if (files.length) {
       const summary = el("p", t("差异文件") + " · " + files.map(file =>
         file.path + " (+" + file.additions + " / -" + file.deletions + ")").join(" · "), "muted");
@@ -1982,7 +2003,7 @@ window.RSIExperience = (() => {
     if (!window.RSIDesktop && "serviceWorker" in navigator && isSecureContext)
       navigator.serviceWorker.register("/sw.js").catch(() => {});
   });
-  return { queueCopy, queueDraft: readQueueDraft, taskOpened, taskClosed() { detailTaskRetryButtons.clear(); queueEditor = null; liveFailures = 0; liveNotice(); clearTimeout(liveTimer); }, enhanceOutcome, showDiff, refreshed, detailsSnapshot, translate() { if (usageButton) usageButton.textContent = t("流程质量与耗时");if(maintenanceButton)maintenanceButton.textContent=t("主线复盘与已确认规则");const inbox=$("attention-inbox");if(inbox)inbox.textContent=t("所有项目待办")+(inbox.textContent.match(/ · \d+$/)?.[0]||''); } };
+  return { queueCopy, queueDraft: readQueueDraft, taskOpened, taskClosed() { detailTaskRetryButtons.clear();singleTaskRetryButtons.clear(); queueEditor = null; liveFailures = 0; liveNotice(); clearTimeout(liveTimer); }, enhanceOutcome, loadDiff, showDiff, refreshed, detailsSnapshot, translate() { if (usageButton) usageButton.textContent = t("流程质量与耗时");if(maintenanceButton)maintenanceButton.textContent=t("主线复盘与已确认规则");const inbox=$("attention-inbox");if(inbox)inbox.textContent=t("所有项目待办")+(inbox.textContent.match(/ · \d+$/)?.[0]||''); } };
 })();
 
 'use strict';
@@ -2032,13 +2053,13 @@ window.RSIProduct = (() => {
       ['当前项目',live?.name||data.project||t('未知')],
       ['GitHub 仓库',frozen.github?.repository||t('未配置')],
       ['主线分支',frozen.delivery?.base_branch||t('仓库默认分支（交付时复核）')],
-      ['本次检查基线',data.base||t('未知')],
+      ['本次检查基线',data.candidate_review?.base||data.base||t('未知')],
       ['本次交付设置',deliveryMode(frozen)],
       ['当前交付授权',deliveryMode(live?.config)],
       ['项目运行状态',t(live?.paused?'已暂停':'运行中')],
       ['运行检查',t(statusNames[evaluationDecision(result.evaluation)]||'尚未通过')],
-      ['代码评审',t(result.review?.decision==='pass'?'通过':'尚未通过')],
-      ['问题解决证据',t(result.evaluation?.improvement?.decision==='pass'?'通过':'未提供通过证据')],
+      [data.candidate_review?.kind==='replay'?'原始候选代码评审':'代码评审',t((result.review||result.original_review)?.decision==='pass'?'通过':'尚未通过')],
+      ['问题解决证据',t((result.evaluation?.replay_test_first_improvement||result.evaluation?.improvement)?.decision==='pass'?'通过':'未提供通过证据')],
     ])list.append(el('dt',t(label)),el('dd',value));
     const current=live?.config||{},merge=!!(frozen.delivery?.auto_merge&&current.delivery?.auto_merge);
     list.append(el('dt',t('后续自动合并')),el('dd',t(merge?'本次与当前均已授权：门禁通过后可自动合并。':'本次与当前未同时授权：不会自动合并。')));

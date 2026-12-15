@@ -286,6 +286,9 @@ class UsageReportTest(unittest.TestCase):
                 if version <= 6:
                     db.execute("INSERT INTO schema_migrations VALUES (?,?,?)",
                                (version, hashlib.sha256(content).hexdigest(), 0))
+            # 022 迁移旧难度样本时 SQLite 会检查项目外键，即使样本表为空。
+            # 和下面的 runs 一样，真实旧库在 bootstrap 阶段已创建 projects。
+            db.execute("CREATE TABLE projects(id TEXT PRIMARY KEY)")
             db.execute("CREATE TABLE tasks(id TEXT PRIMARY KEY)")
             db.execute("CREATE TABLE calls(id TEXT PRIMARY KEY,project TEXT,run TEXT,role TEXT,model TEXT,"
                        "effort TEXT,state TEXT,tokens INTEGER DEFAULT 0,seconds REAL DEFAULT 0,created REAL,"

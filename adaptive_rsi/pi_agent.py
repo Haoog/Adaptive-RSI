@@ -4,6 +4,7 @@ import os
 import re
 import time
 
+from .settlement import CallSettlement
 from .agent import SCHEMAS, validate_output
 from .claude_code import ALIASES
 from .cli_worker import cli_home, print_binary, run_print
@@ -31,12 +32,13 @@ def invoke(store, role, prompt, workspace, project, run, config, route, cancel=N
     tools = "read,grep,find,ls" + (",edit,write" if write else "")
     argv = [binary, "--print", *FLAGS, "--provider", "anthropic", "--model", route["model"], "--tools", tools]
     call = store.reserve_call(project, run, role, route, config)
+    settlement = CallSettlement(store, call)
     started = time.monotonic()
     try:
         store.event("model", role + ": pi / " + route["model"], project, run,
                     {"event_granularity": adapter.events})
         with cli_home(workspace) as home:
-            store.execute("UPDATE calls SET remote_attempt=1 WHERE id=?", (call,))
+            settlement.start()
             result, cancelled = capture_cancel(
                 run_print, store, run, role, argv, workspace, home, config, cancel=cancel, protected=protected,
                 environment={"PI_CODING_AGENT_DIR": str(home / ".pi/agent"), "ANTHROPIC_API_KEY": token},
@@ -53,10 +55,11 @@ def invoke(store, role, prompt, workspace, project, run, config, route, cancel=N
             validate_output(data, schema)
         except (TypeError, ValueError, RuntimeError):
             raise ModelFailure("pi returned invalid structured output", "tool_format") from None
+        settlement.finish()
         store.record_usage(call, run, None, time.monotonic() - started)
         return data
     except Exception as exc:
         if write:
             exc.fallback_allowed = False
-        store.execute("UPDATE calls SET state='failed',seconds=? WHERE id=?", (time.monotonic() - started, call))
+        settlement.failed(exc, time.monotonic() - started)
         raise

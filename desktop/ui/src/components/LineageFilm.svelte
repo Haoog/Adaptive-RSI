@@ -20,7 +20,9 @@
       .catch(e => { if (!stale) problem = errorText(t,e) })
     return () => { stale = true }
   })
-  let data = $state<{graph:Graph, learning:Learning}>()
+  type WindowGraph = Graph & {learning?:Learning, totals:{pending:number,active:number}, next_offset?:number}
+  let data = $state<{graph:WindowGraph, learning:Learning}>()
+  let offsets = $state([0])
   let selected = $state(''), loadError = $state(''), problem = $state(''), saved = $state(false)
   let editing = $state(false), busy = $state(false), reason = $state(''), retry = $state(0)
   let edits = $state<Edits>({rule:'', reason:'', validation_gap:''})
@@ -35,11 +37,18 @@
   $effect(() => { resetSelection(initial) })
   $effect(() => {
     revision; retry
-    const query = '?project=' + encodeURIComponent(project)
+    const query = new URLSearchParams({project})
+    if (selected && !selected.startsWith('candidate:')) {
+      query.set('focus', selected)
+      query.set('offset', String(offsets.at(-1)))
+    }
     let stale = false
-    Promise.all([api<Graph>('observatory/lineage' + query), api<Learning>('observatory/learning' + query)])
-      .then(([graph,learning]) => { if (!stale) { data = {graph,learning}; loadError = '' } })
-      .catch(e => { if (!stale) loadError = errorText(t,e) })
+    api<WindowGraph>('observatory/lineage?' + query).then(graph => {
+      if (!stale) {
+        data = {graph, learning:graph.learning ?? {learning_candidates:[], project_knowledge:[], guardrail_assets:[]}}
+        loadError = ''
+      }
+    }).catch(e => { if (!stale) loadError = errorText(t,e) })
     return () => { stale = true }
   })
   function select(id: string) {
@@ -47,6 +56,7 @@
   }
   function resetSelection(id: string) {
     selected = id
+    offsets = [0]
     editing = saved = false
     reason = problem = ''
   }
@@ -69,6 +79,9 @@
 <section class="instrument film" class:inspecting={!!vertex}>
   <div class="heading"><h2>{t.filmHint}</h2><small>{t.chain}</small></div>
   {#if loadError}<p role="alert">{loadError} <button onclick={() => retry++}>{t.retry}</button></p>{/if}
+  {#if selected && !vertex && !selected.startsWith('candidate:')}
+    <button disabled={busy} onclick={() => select('')}>{t.close}</button>
+  {/if}
   {#if selected.startsWith('candidate:')}
     <section class="policy-focus" aria-label={t.policy_ready}>
       <div class="heading"><b>{t.policy_ready} · {selected.slice(10)}</b><button disabled={busy} onclick={() => select('')}>{t.close}</button></div>
@@ -124,7 +137,7 @@
             {#each layout.links as link}
               {@const delay = vertex ? trail.delay(link) : null}
               {@const lit = delay !== null}
-              <path class:retired={link.retired} class:dim={!!vertex && !lit} class:lit d={link.path}/>
+              <path class:rollback={link.kind === 'policy_rollback'} class:retired={link.retired} class:dim={!!vertex && !lit} class:lit d={link.path}/>
               {#if lit}
                 {#key selected}<path class="pulse" pathLength="1" d={link.path} style:animation-delay={delay+"ms"}/>{/key}
               {/if}
@@ -138,15 +151,26 @@
               {#if n.state === 'proven'}<strong>{t.proof}</strong>{/if}
               <b>{caption(n)}</b>
               {#if n.frontier_status}
-                <small class="policy-badge" class:verified={n.frontier_status === 'frontier'}>ε-Pareto · {t[n.frontier_status]}</small>
+                {@const production = n.production_status !== 'inactive' && n.production_status}
+                <small class="policy-badge" class:verified={n.production_status === 'stable'}>
+                  {production ? t.productionStatus : 'ε-Pareto'} · {t[production || n.frontier_status]}
+                </small>
               {:else}<small>{n.created ? new Date(n.created*1000).toISOString().slice(0,10) : n.kind}</small>{/if}
             </button>
           {/each}
         </div>
       {:else}<p class="empty-state">{t.filmEmpty}</p>{/if}
     </div>
-    <div class="legend"><span>{t.pending_learning} &nbsp;{data.learning.learning_candidates.filter(n => n.status === 'pending').length}</span>
-      <span>{t.guardrails} &nbsp;{data.learning.guardrail_assets.filter(n => n.status === 'active').length}</span></div>
+    <div class="legend"><span>{t.pending_learning} &nbsp;{data.graph.totals?.pending ?? '—'}</span>
+      <span>{t.guardrails} &nbsp;{data.graph.totals?.active ?? '—'}</span>
+      {#if offsets.length > 1}
+        <button disabled={busy} onclick={() => offsets = offsets.slice(0,-1)}>← {offsets.length - 1}</button>
+      {/if}
+      {#if data.graph.next_offset}
+        {@const next = data.graph.next_offset}
+        <button disabled={busy || next <= offsets[offsets.length - 1]} onclick={() => offsets = [...offsets,next]}>{t.loadMore} →</button>
+      {/if}
+    </div>
   {:else if !loadError}<p>{t.loading}</p>{/if}
 </section>
 {#if vertex}
@@ -154,7 +178,15 @@
     <div class="heading"><h2>{t.evidence}</h2><button class="quiet" aria-label={t.close} disabled={busy} onclick={() => select('')}>×</button></div>
     <small>{t[vertex.state]} · {vertex.kind}</small>
     <h3>{caption(vertex)}</h3>
-    {#if vertex.frontier_status}<p>{t.policyStatus} · {t[vertex.frontier_status]}</p>{/if}
+    {#if vertex.evaluation_status && vertex.production_status}
+      <p>ε-Pareto · {t[vertex.evaluation_status]}</p>
+      <p>{t.productionStatus} · {t[vertex.production_status]}</p>
+      {#if vertex.parent_id}<p>{t.policyParent} · <code>{vertex.parent_id}</code></p>{/if}
+      {#if vertex.restored_parent}<p>{t.restoredParent} · <code>{vertex.restored_parent}</code></p>
+      {:else if vertex.rollback_parent && vertex.production_status === 'stable'}
+        <p>{t.rollbackParent} · <code>{vertex.rollback_parent}</code></p>
+      {/if}
+    {:else if vertex.frontier_status}<p>{t.policyStatus} · {t[vertex.frontier_status]}</p>{/if}
     <code>{selected}</code>
     {#if vertex.commit_sha}<p>{t.source} · {vertex.commit_sha}</p>{/if}
     {#if vertex.run_id}<p>{t.run} · {vertex.run_id}</p>{/if}

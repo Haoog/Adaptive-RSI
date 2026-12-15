@@ -129,7 +129,9 @@ window.RSIVisualizations = (() => {
     if (!compact) box.append(legend, note(t('数量按学习草稿、知识和护栏统计。选择节点查看证据。')));
     // The API groups by table. Walk incoming edges to put each origin before its descendants.
     const parents = new Map(nodes.map(n => [n.id, []]));
-    for (const edge of edges) if (parents.has(edge.source)) parents.get(edge.target)?.push(edge.source);
+    for (const edge of edges) {
+      if (edge.kind !== 'policy_rollback' && parents.has(edge.source)) parents.get(edge.target)?.push(edge.source);
+    }
     const byId = new Map(nodes.map(n => [n.id, n])), visited = new Set(), rows = [];
     // Start from events so sibling paths stay together instead of crossing every unrelated commit.
     const events = nodes.filter(node => node.id.startsWith('event:'));

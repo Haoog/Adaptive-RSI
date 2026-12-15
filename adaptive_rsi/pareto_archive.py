@@ -29,7 +29,7 @@ class PolicyVersion:
 
     @property
     def cohort(self):
-        return self.project, tuple(sorted(set(self.task_families))), self.compat_digest
+        return self.project, self.kind, tuple(sorted(set(self.task_families))), self.compat_digest
 
 
 def _number(value):
@@ -200,8 +200,7 @@ def select_parents(policies, statuses, stable, limit=3, *, epsilon=.01):
     def score(p):
         distances = [sum(abs(p.metrics[k] - q.metrics[k]) / max(1, p.metrics[k], q.metrics[k])
                          for k in DIRECTIONS) for q in chosen]
-        novel = all(p.kind != q.kind for q in chosen)
-        return (len(chosen) > 1 and novel, min(distances), p.id)
+        return (min(distances), p.id)
 
     while pool and len(chosen) < limit:
         chosen.append(max(pool, key=score))
@@ -215,24 +214,103 @@ def _version(row):
                          json.loads(row["metrics_json"]), row["parent_id"])
 
 
+def _classify(db, project, kind, families, digest, epsilon=.01):
+    rows = db.execute("SELECT * FROM pareto_policies WHERE project=? AND kind=? AND task_families_json=? "
+                      "AND compat_digest=? AND frontier_status NOT IN ('retired','rejected')",
+                      (project, kind, families, digest)).fetchall()
+    statuses = evaluate_frontier([_version(r) for r in rows], epsilon)
+    for row in rows:
+        status = statuses[row["id"]]
+        # An evaluation never grants or revokes production authority.
+        live = "stable" if row["frontier_status"] == "stable" else status
+        if (row["evaluation_status"], row["frontier_status"]) != (status, live):
+            db.execute("UPDATE pareto_policies SET evaluation_status=?,frontier_status=?,updated=? WHERE id=?",
+                       (status, live, time.time(), row["id"]))
+    return statuses
+
+
+def _legacy_version(db, identifier):
+    """Represent a real pre-archive production version with no invented evaluation."""
+    row = db.execute("SELECT c.* FROM candidates c JOIN projects p ON p.id=c.project WHERE c.id=? "
+                     "AND c.kind IN ('strategy','meta_strategy','adapter') "
+                     "AND c.status IN ('stable','superseded','rolled_back') "
+                     "AND NOT EXISTS (SELECT 1 FROM pareto_policies WHERE id=c.id)", (identifier,)).fetchone()
+    if row:
+        status = {"stable": "stable", "superseded": "retired", "rolled_back": "rejected"}[row["status"]]
+        db.execute("INSERT INTO pareto_policies(id,project,kind,diff_json,task_families_json,compat_digest,"
+                   "metrics_json,frontier_status,created,updated) VALUES (?,?,?,?,'[]',?,'{}',?,?,?)",
+                   (identifier, row["project"], row["kind"], encode(decode_object(row["content"])),
+                    decode_object(row["evidence"]).get("compatibility") or "", status,
+                    row["created"] or 0, row["promoted"] or row["created"] or 0))
+
+
+def sync_candidate(db, identifier, *, restored=None):
+    """Mirror the actual candidate transition under the same write lock, without minting approval."""
+    _legacy_version(db, identifier)
+    row = db.execute("SELECT c.status,c.parent,p.id AS archived_parent FROM candidates c "
+                     "JOIN pareto_policies v ON v.id=c.id AND v.project=c.project AND v.kind=c.kind "
+                     "LEFT JOIN pareto_policies p ON p.id=c.parent AND p.project=c.project AND p.kind=c.kind "
+                     "WHERE c.id=?", (identifier,)).fetchone()
+    if not row:
+        return
+    if row["status"] == "rolled_back" and restored is None:
+        # Old candidates have an event only if the rollback transaction committed.
+        event = db.execute("SELECT e.data FROM events e JOIN candidates c ON c.project=e.project "
+                           "WHERE c.id=? AND e.kind='rollback' AND json_valid(e.data) "
+                           "AND json_extract(e.data,'$.candidate')=? ORDER BY e.seq DESC LIMIT 1",
+                           (identifier, identifier)).fetchone()
+        receipt = decode_object(event["data"]) if event else {}
+        restored = receipt.get("outcome") == "restored" and receipt.get("parent") == row["parent"]
+    status = {"stable": "stable", "superseded": "retired", "rolled_back": "rejected",
+              "fail": "rejected", "failed": "rejected", "rejected": "rejected"}.get(row["status"])
+    parent = row["archived_parent"]
+    rollback = parent if row["status"] in ("stable", "superseded", "rolled_back") else None
+    db.execute("UPDATE pareto_policies SET parent_id=?,rollback_parent=?,rollback_restored=?,"
+               "frontier_status=coalesce(?,evaluation_status),updated=? WHERE id=?",
+               (parent, rollback, restored, status, time.time(), identifier))
+
+
+def reconcile_archive(db):
+    """Upgrade old mixed-kind verdicts and candidate mirrors once, within the migration."""
+    db.execute("UPDATE pareto_policies SET evaluation_status=frontier_status "
+               "WHERE frontier_status NOT IN ('stable','retired')")
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidates'").fetchone():
+        linked = db.execute("SELECT c.id FROM candidates c WHERE c.status IN ('stable','superseded','rolled_back') "
+                            "OR EXISTS (SELECT 1 FROM pareto_policies p WHERE p.project=c.project AND p.id=c.id "
+                            "AND p.kind=c.kind) ORDER BY c.status='stable'").fetchall()
+        for row in linked:
+            _legacy_version(db, row[0])
+        for row in linked:
+            sync_candidate(db, row[0])
+    for cohort in db.execute("SELECT DISTINCT project,kind,task_families_json,compat_digest FROM pareto_policies").fetchall():
+        _classify(db, *cohort)
+
+
 def archive_policy(store, policy, *, epsilon=0.01):
-    """Add an immutable evaluation and reclassify unpromoted peers under the same lock."""
-    project, families, digest = policy.cohort
-    if not policy.id or policy.parent_id == policy.id or not all(families):
+    """Add an immutable evaluation and reclassify same-kind peers under the same lock."""
+    project, kind, families, digest = policy.cohort
+    if not policy.id or not kind or policy.parent_id == policy.id or not all(families):
         raise ValueError("Invalid policy lineage")
     now = time.time()
     with store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
-        db.execute("INSERT INTO pareto_policies VALUES (?,?,?,?,?,?,?,?,'pending_evidence',NULL,NULL,?,?)",
-                   (policy.id, project, policy.parent_id, policy.kind, encode(policy.diff), encode(families),
+        if policy.parent_id and not db.execute(
+                "SELECT 1 FROM pareto_policies WHERE project=? AND kind=? AND id=?",
+                (project, kind, policy.parent_id)).fetchone():
+            raise ValueError("Expected a same-kind policy parent")
+        db.execute("INSERT INTO pareto_policies(id,project,parent_id,kind,diff_json,task_families_json,"
+                   "compat_digest,metrics_json,frontier_status,created,updated) "
+                   "VALUES (?,?,?,?,?,?,?,?,'pending_evidence',?,?)",
+                   (policy.id, project, policy.parent_id, kind, encode(policy.diff), encode(families),
                     digest, json.dumps(policy.metrics, allow_nan=False), now, now))
-        rows = db.execute("SELECT * FROM pareto_policies WHERE project=? AND task_families_json=? AND compat_digest=? "
-                          "AND frontier_status NOT IN ('retired','rejected')", (project, encode(families), digest))
-        statuses = evaluate_frontier([_version(r) for r in rows], epsilon)
-        for key, status in statuses.items():
-            db.execute("UPDATE pareto_policies SET frontier_status=?,updated=? WHERE id=? "
-                       "AND frontier_status NOT IN ('stable',?)", (status, now, key, status))
+        statuses = _classify(db, project, kind, encode(families), digest, epsilon)
+        sync_candidate(db, policy.id)
         return statuses[policy.id]
+
+
+def _require_archive_authority(db, project, identifier):
+    if db.execute("SELECT 1 FROM candidates WHERE project=? AND id=?", (project, identifier)).fetchone():
+        raise ValueError("Candidate-backed policies require the candidate promotion and rollback gates")
 
 
 def authorize_policy(store, project, identifier, *, human=None, independent=False):
@@ -241,19 +319,26 @@ def authorize_policy(store, project, identifier, *, human=None, independent=Fals
         raise PermissionError("Independent human authorization required")
     with store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
+        _require_archive_authority(db, project, identifier)
         row = db.execute("SELECT * FROM pareto_policies WHERE project=? AND id=? AND frontier_status='frontier'",
                          (project, identifier)).fetchone()
         if not row or evaluate_frontier([_version(row)])[identifier] != "frontier":
             raise ValueError("Only an evidenced frontier policy can be authorized")
-        old = db.execute("SELECT id FROM pareto_policies WHERE project=? AND compat_digest=? AND task_families_json=? "
-                         "AND kind=? AND frontier_status='stable'",
-                         (project, row["compat_digest"], row["task_families_json"], row["kind"])).fetchone()
         now = time.time()
-        if old:
+        auth = {"human": human, "independent": True, "at": now}
+        if row["kind"] == "solver":
+            from .solver_policy import policy_fingerprint, validate_archived_solver
+            auth["policy_fingerprint"] = policy_fingerprint(validate_archived_solver(db, row))
+        # Solver scope is project + compatibility. Families describe its evaluation,
+        # whereas routing authority remains restricted to its exact task family.
+        previous = db.execute("SELECT id FROM pareto_policies WHERE project=? AND compat_digest=? "
+                              "AND (kind='solver' OR task_families_json=?) AND kind=? AND frontier_status='stable'",
+                              (project, row["compat_digest"], row["task_families_json"], row["kind"])).fetchall()
+        parent = previous[0]["id"] if len(previous) == 1 else None
+        for old in previous:
             db.execute("UPDATE pareto_policies SET frontier_status='retired',updated=? WHERE id=?", (now, old["id"]))
         db.execute("UPDATE pareto_policies SET frontier_status='stable',promotion_auth_json=?,rollback_parent=?,"
-                   "updated=? WHERE id=?", (encode({"human": human, "independent": True, "at": now}),
-                                            old["id"] if old else None, now, identifier))
+                   "updated=? WHERE id=?", (encode(auth), parent, now, identifier))
 
 
 def rollback_policy(store, project, identifier, *, hard_regression):
@@ -265,6 +350,7 @@ def rollback_policy(store, project, identifier, *, hard_regression):
 
 
 def _rollback(db, project, identifier, hard_regression):
+    _require_archive_authority(db, project, identifier)
     row = db.execute("SELECT * FROM pareto_policies WHERE id=? AND project=? AND frontier_status='stable'",
                      (identifier, project)).fetchone()
     if not row:
@@ -273,10 +359,19 @@ def _rollback(db, project, identifier, hard_regression):
     metrics = {**decode_object(row["metrics_json"]), "hard_regressions": [hard_regression]}
     db.execute("UPDATE pareto_policies SET frontier_status='rejected',metrics_json=?,updated=? WHERE id=?",
                (encode(metrics), now, identifier))
-    restored = db.execute("UPDATE pareto_policies SET frontier_status='stable',updated=? WHERE id=? AND project=? "
-                          "AND kind=? AND compat_digest=? AND task_families_json=? AND frontier_status='retired' "
-                          "AND promotion_auth_json IS NOT NULL", (now, row["rollback_parent"], project,
-                          row["kind"], row["compat_digest"], row["task_families_json"])).rowcount
+    parent = db.execute("SELECT * FROM pareto_policies WHERE id=? AND project=? AND kind=? AND compat_digest=? "
+                        "AND (kind='solver' OR task_families_json=?) AND frontier_status='retired' "
+                        "AND promotion_auth_json IS NOT NULL", (row["rollback_parent"], project, row["kind"],
+                        row["compat_digest"], row["task_families_json"])).fetchone()
+    if parent and row["kind"] == "solver":
+        from .solver_policy import authorized_solver
+        if authorized_solver(db, parent) is None:
+            parent = None
+    restored = parent is not None
+    if restored:
+        db.execute("UPDATE pareto_policies SET frontier_status='stable',updated=? WHERE id=?", (now, parent["id"]))
+    db.execute("UPDATE pareto_policies SET rollback_restored=? WHERE id=?", (bool(restored), identifier))
+    _classify(db, project, row["kind"], row["task_families_json"], row["compat_digest"])
     return row["rollback_parent"] if restored else None
 
 

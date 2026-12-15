@@ -27,7 +27,7 @@ Autonomous coding tools can treat every suggestion as work and deliver changes w
 - Evaluate behavior, configuration, and UI changes with isolated new regression tests that fail on the baseline and pass on the candidate, frozen regression checks, and code review; unsupported runners, high-risk, and performance tasks use independent acceptance.
 - Create PRs, merge, release, or deploy only after project-level authorization.
 
-Project inspection and Issue sync default to hourly. Both can be customized, paused, or inherited from shared settings. There are no call-count, run-duration, or finding quotas; tokens and available cost estimates are recorded for usage reporting.
+Project inspection and Issue sync default to hourly. Both can be customized, paused, or inherited from shared settings. Ordinary tasks have no global call-count, run-duration or finding quotas. Usage reports record tokens and available cost estimates. [Dual search, cross-model counterexample review and paired solver trials](RELIABILITY.en.md#policy-archive-and-idle-consolidation) allow up to 32 provider requests per run or arm.
 
 ## Workflow
 
@@ -54,6 +54,8 @@ flowchart LR
 
 Models, tasks, memory, usage, and delivery authorization remain separate per project. Pausing a project or revoking authorization blocks subsequent operations that have not yet been issued.
 
+**An unknown model request settlement stops retries.** In task details, match the call ID and provider request ID against the provider’s records. Confirm non-execution or explicitly accept the risk of duplicate charges to allow requeueing. Confirmed execution requires manual takeover. In a paused project, choose **Retry only this task** to grant a single attempt. Restarting clears the grant. See [Reconciliation and single-task authorization](EXPERIENCE.en.md#reconciliation-and-single-task-authorization).
+
 The task list supports selecting a whole page, clearing the selection or Shift-clicking a range before previewing bulk retries, cancellations and delivery approvals; changing the filter or page drops selections that are no longer visible. Compatible queued goals in one project can be grouped for shared verification. The preview flags known file overlaps and unknown scopes. An unstarted group can be split to restore its original tasks. A transient failure while reading a batch receipt never discards a confirmed operation: it resumes with the same request ID and the server reconciles the stored receipt instead of repeating it.
 
 The workspace brings project status and tasks together. Selecting tasks reveals batch actions, while batch history stays accessible. Added goals link directly to their tasks; details show requirements and waiting reasons before optional supplement, dependency and evidence sections. Model services and runtime settings have separate pages, with model subpages and configuration scope retained on reload. Chinese, English, light and dark themes and mobile layouts are supported; mobile prioritizes tasks and groups less frequent navigation in a menu.
@@ -66,9 +68,9 @@ Cancellation previews affected downstream tasks and defaults to cancelling only 
 
 Download the desktop installer for your platform from the [latest official GitHub release](https://github.com/Haoog/Adaptive-RSI/releases/latest) and open the app. See the [desktop guide](DESKTOP.en.md) for supported systems and installation instructions. You can also [run from source](#run-from-source) and follow the same console steps.
 
-The [Adaptive RSI desktop](DESKTOP.en.md#adaptive-rsi-desktop) offers read-only model discovery, independent routing for five roles, paused Git project registration and a live execution tape. Start with a preset, then choose the model, effort and fallback for each role. Build it from source and open `/desktop/` on the same authenticated service.
+The [Adaptive RSI desktop](DESKTOP.en.md#adaptive-rsi-desktop) offers read-only model discovery, independent routing for five roles, paused Git project registration and a live execution tape. Start with a preset, then choose the model, effort and fallback for each role. Build it from source and open `/desktop/` on the same authenticated service. In a browser, enter the absolute repository path on the server. If another window changes the task or starts a new run, refresh the details and check the latest version before revising or retrying.
 
-Check the repository, model routes and acceptance commands in the queue. **Run this task once** lets a paused project process a new goal while keeping other tasks and inspections paused. **Review changes** compares baseline, candidate and review evidence. PR approval binds to the displayed revision. Auto-merge permission and remote merge confirmation are shown separately.
+Check the repository, model routes and acceptance commands in the queue. **Run this task once** lets a paused project process a new goal while keeping other tasks and inspections paused. **Review changes** compares baseline, candidate and review evidence. When the base advances, review the replayed patch and its checks before approving PR creation or update. Sensitive-path review authorizes candidate checks only. Auto-merge permission and remote merge confirmation are shown separately.
 
 ### Run your first candidate
 
@@ -176,7 +178,12 @@ POST under the same prefix with the session cookie, matching Origin, `X-RSI-CSRF
 | --- | --- |
 | `learning/decide` | Set `decision` to `confirm` or `dismiss`. Confirmation accepts optional `edits` to `rule`, `reason`, `validation_gap` and optional `supersedes` naming the knowledge it replaces |
 | `knowledge/revoke` | Provide a revocation `reason` |
-| `guardrails/promote` | Advance `tier` one step to `advise` or `enforce`. Enforcement requires independent review and `replay_digest` from the learning view's `replay.digest` after clean replay of mistakes, correct cases and legitimate exceptions |
+| `guardrails/compile` | Pass confirmed knowledge `id`, a `name` and a host check `kind` (`conclusive_arms`, `activation_parity` or `human_takeover`). Optional `tier` sets the target. Returns the new asset `id`, `requested_tier` and actual starting tier `observe` |
+| `guardrails/replay` | Pass the asset `id` and nonempty `mistakes`, `correct` and `exceptions` arrays. Each mistake requires a full locally verifiable `commit_sha`. Returns `replay.digest`, detection and false positive counts. The host retains the cases and specification digest locally |
+| `guardrails/promote` | Pass the asset `id` and advance `tier` one step to `advise` or `enforce`. Enforcement requires the current `replay_digest`, complete detection, zero false positives and independent human approval. Console proposals also require an independent `approval_receipt` |
+| `guardrails/retire` | Pass the asset `id` and a nonblank `reason`. The next production verification omits the asset. Source knowledge, replay evidence and audit history remain available |
+
+`summary.memory_utility` separates pipeline results, human decisions and delayed regressions. It lists observed and effective counts for each randomized arm. Insufficient samples yield a null `utility`. See the [reliability guide](RELIABILITY.en.md) for ranking and independent approval requirements.
 
 Hosts can opt into text comparisons through `Evolution.shadow_compare`. Assignment and input are frozen before execution and results are kept separate. Only human-adjudicated independent families contribute sequential votes. Hard regressions veto the comparison. Ordinary losses count toward net benefit. Shadow results never trigger production promotion.
 
@@ -194,7 +201,9 @@ D₀/B stays offline in either mode. Supply a host check `kind`, `variants_unsee
 
 ### Desktop policy evidence
 
-Lineage film shows policy parents and ε-Pareto status. Dashed gray lines mark retired, dominated or rejected branches. Text preferences, paired real-task outcomes and production guardrail stops have separate ledgers. Trace diagnoses include the earliest divergence, a simple rule and a verification plan. Idle maintenance processes new events and reports new drafts, diagnoses and disputes.
+Lineage film separates same-kind ε-Pareto evaluations from production status. Select a node to see its parent, rollback target and restored version. Dashed gray lines mark retired, dominated or rejected branches. Text preferences, paired real-task outcomes and production guardrail stops have separate ledgers. Trace diagnoses include the earliest divergence, a simple rule and a verification plan. Idle maintenance processes new events and reports new drafts, diagnoses and disputes.
+
+Ordinary runs freeze the independently approved stable solver compatible with the project configuration. Without a match the baseline is `SolverPolicy()`. In `summary`, inspect the version and parameters in `track.run.solver_policy`. Difficulty forecasts observe the chosen route only. See `difficulty_observations` for predictions and outcomes.
 
 Routing gauge shows recent assignments by role, suggestions, quality lower bounds, expected route costs and route exclusions. A configured, eligible backup can handle missing primary credentials. Cost-based automatic selection requires independent human authorization. Missing prices remain unknown. Authenticated clients can read `pareto_policies`, `trace_diagnoses` and `ledgers` from `lineage`, and `routing_decisions` and `sleep_consolidation` from `summary`. See [Reliability](RELIABILITY.en.md#policy-archive-and-idle-consolidation).
 

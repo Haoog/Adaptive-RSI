@@ -37,12 +37,25 @@ test('a generic structured reason preserves existing specific safe guidance',asy
   page.context.fetch=async()=>response({error:"Automation requires the trusted workflow tag's full commit SHA",error_code:'validation_error',reason_code:'config_invalid',field_path:null},400);
   await assert.rejects(page.context.api('config',{values:{}}),error=>error.message.includes('小写'));
 });
+test('candidate review conflicts and missing revisions prompt a reload in both languages',async()=>{
+  const page=browser();
+  const i18n=fs.readFileSync(path.join(__dirname,'../adaptive_rsi/web/i18n.js'),'utf8');
+  vm.runInContext(i18n.slice(0,i18n.indexOf('const staticText =')),page.context);
+  for(const [code,status] of [['candidate_revision_required',428],['candidate_revision_conflict',409],['candidate_evidence_mismatch',409]]){
+    page.context.fetch=async()=>response({error_code:code},status);
+    for(const [locale,pattern] of [['zh-CN',/重新加载/],['en',/Reload/]]){
+      vm.runInContext(`language=${JSON.stringify(locale)}`,page.context);
+      await assert.rejects(page.context.api('diff-files?id=run&revision=seen'),err=>
+        err.status===status && err.code===code && pattern.test(err.message));
+    }
+  }
+});
 test('oversized patch errors are found by error code and localized in both console languages', async()=>{
   const message='Candidate patch exceeds the 2 MiB UI size limit; download it from the run directory instead';
   const page=browser();
   const i18n=fs.readFileSync(path.join(__dirname,'../adaptive_rsi/web/i18n.js'),'utf8');
   const english=vm.runInNewContext(i18n.slice(0,i18n.indexOf('let language'))+';english');
-  page.context.fetch=async()=>response({error:message,error_code:'patch_too_large'},400);
+  page.context.fetch=async()=>response({error:message,error_code:'patch_too_large'},413);
   await assert.rejects(page.context.api('patch?id=run'),error=>{
     assert.equal(error.code,'patch_too_large');
     assert.match(error.message,/2 MiB/);
@@ -3815,6 +3828,28 @@ for (const direction of ['list → detail', 'detail → list', 'list redraw']) {
     assert.equal(secondButton.isConnected, false);
   });
 }
+
+test('list retry checks the displayed attempt and sends the matching task revision', async () => {
+  const task = {...fixtureTask(), updated: 4}, f = taskRetryPage(task), {page} = f;
+  page.context.listTask = task;
+  page.node('task-filter').value = 'all';
+  vm.runInContext(`state={...state,tasks:[listTask],runs:[{task:listTask.id,id:'attempt',project:'a'}]};renderTasks()`, page.context);
+  const button = buttonWith(page.node('tasks-list'), '重试');
+  const version = {expected_run_id:'attempt',task_revision:'revision'};
+  for (const drift of [{updated:5}, {expected_run_id:'another'}]) {
+    f.metadata.set(task.id, {...task,...version,...drift});
+    await f.click(button);
+    assert.equal(f.posts.length,0);
+    assert.match(page.node('toast').textContent,/任务已在其他窗口更新/);
+  }
+  f.metadata.set(task.id,{...task,...version});
+  const pending = f.click(button);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.posts.length,1);
+  assert.deepEqual(f.posts[0].body,{task:task.id,force:false,...version});
+  f.posts[0].finish();
+  await pending;
+});
 
 test('task retry POST rejection re-enables both list and detail controls', async () => {
   const task = fixtureTask(), f = taskRetryPage(task), {page} = f;

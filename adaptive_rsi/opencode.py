@@ -10,6 +10,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from .settlement import CallSettlement
 from .agent import SCHEMAS, validate_output
 from .cli_worker import clean_environment, cli_home, run_cli
 from .process import capture_cancel, run_process
@@ -647,6 +648,7 @@ class OpenCodeAgent:
         host_binary = shutil.which("opencode")
         container = platform.system() != "Darwin" or config["sandbox"]["backend"] == "docker"
         call = self.store.reserve_call(project, run, role, route, config)
+        settlement = CallSettlement(self.store, call)
         started = time.monotonic()
         try:
             with cli_home(workspace) as home:
@@ -718,6 +720,7 @@ class OpenCodeAgent:
                 argv += ["Read the task in " + str(task) + ". Follow its instructions. Return the requested JSON."]
                 self.store.event("model", role + ": OpenCode / " + route["model"] + " / " + route["effort"], project, run)
                 try:
+                    settlement.start()
                     result, cancelled = capture_cancel(run_cli, argv, workspace, home, config, cancel, protected,
                                                        role != "implementation", environment, self.store.root, timeout=3600)
                 finally:
@@ -787,14 +790,13 @@ class OpenCodeAgent:
                     safe_result[field] = value
                 from .provider_health import cli_failure
                 problem = cli_failure("OpenCode", safe_result)
-                if steps or getattr(problem, "remote_response", False):
-                    self.store.execute("UPDATE calls SET remote_attempt=1 WHERE id=?", (call,))
                 if problem is not None:
                     raise problem
                 if data is None:
                     raise RuntimeError("OpenCode did not return valid structured output; see the redacted execution record")
+                settlement.finish()
                 validate_output(data, SCHEMAS[role])
                 return data
-        except Exception:
-            self.store.execute("UPDATE calls SET state='failed',seconds=? WHERE id=?", (time.monotonic() - started, call))
+        except Exception as exc:
+            settlement.failed(exc, time.monotonic() - started)
             raise

@@ -7,6 +7,7 @@ import shutil
 import time
 from pathlib import Path
 
+from .settlement import CallSettlement, uncertain
 from .engine_adapters import EngineError, engine_for
 from .process import Cancelled, Sandbox, capture_cancel, run_process
 
@@ -402,7 +403,7 @@ class CodexAgent:
         if role in ("implementation", "implementer") and hasattr(self.store, "connect"):
             from .graph_engine import ExecutionGraph
             ExecutionGraph(self.store, run, project).ensure_writable()
-        from .adaptive_routing import assigned_calls, before_invoke, fallback_assignment
+        from .adaptive_routing import assigned_calls, before_invoke, fallback_assignment, observe_difficulty
         decision = None
         if hasattr(self.store, "catalog_entry"):
             routes, decision = before_invoke(self.store, health, project, run, role, prompt, config, providers,
@@ -416,6 +417,7 @@ class CodexAgent:
             try:
                 attempt = health.require(config, provider_id, project, route["model"])
                 effective = {**config, "models": {**config["models"], role: {**route, "fallback": None}}}
+                observe_difficulty(self.store, decision)
                 with assigned_calls(decision):
                     result = self._invoke(role, prompt, workspace, project, run, effective, cancel, protected)
             except Exception as exc:
@@ -440,14 +442,13 @@ class CodexAgent:
                     unavailable = True
                 can_fallback = (index + 1 < len(routes) and unavailable and
                                 getattr(exc, "fallback_allowed", True))
-                unknown_request = (can_fallback and code in ("timeout", "connection") and not getattr(exc, "local_admission", False)
-                                   and getattr(exc, "request_outcome", None) is None and hasattr(self.store, "one")
-                                   and self.store.one("SELECT 1 FROM calls WHERE project=? AND run=? AND role=? "
-                                                      "AND provider=? AND remote_attempt=1 AND state='failed' "
-                                                      "AND usage_known=0", (project, run, role, provider_id)))
-                if can_fallback and (unknown_request or getattr(exc, "request_outcome", None) == "unknown" or
+                unknown_request = (can_fallback and hasattr(self.store, "one") and
+                                   self.store.one("SELECT 1 FROM call_settlements WHERE project=? AND run=? AND role=? "
+                                                  "AND request_outcome='unknown' AND retry_may_duplicate=1 "
+                                                  "AND resolution='pending' LIMIT 1", (project, run, role)))
+                if can_fallback and (unknown_request or uncertain(exc) or
                                      getattr(exc, "possibly_billed", False) or getattr(exc, "retry_may_duplicate", False)
-                                     or getattr(exc, "settlement_unknown", False) or getattr(exc, "workspace_written", False)):
+                                     or getattr(exc, "workspace_written", False)):
                     # Preserve local cooldown diagnostics without reserving or sending a second call.
                     backup = routes[index + 1].get("provider", "openai")
                     state = health.status(config, backup, project)
@@ -510,6 +511,7 @@ class CodexAgent:
             config = {**config, "providers": [{**p, "base_url": container_endpoint(p["base_url"])} for p in config["providers"]]}
         provider_args = provider_arguments(route, config, environment)
         call = self.store.reserve_call(project, run, role, route, billing_config)
+        settlement = CallSettlement(self.store, call)
         started = time.time()
         try:
             sandbox = Sandbox(self.store.root, config)
@@ -563,6 +565,7 @@ class CodexAgent:
                     if secret:
                         forwarded["RSI_PROVIDER_API_KEY"] = secret
                     try:
+                        settlement.start()
                         result, cancelled = capture_cancel(run_cli, argv, workspace, home, config, cancel, protected,
                                                            role != "implementation", forwarded, self.store.root, timeout=3600)
                     finally:
@@ -578,6 +581,7 @@ class CodexAgent:
                                 sync_codex_oauth(home, original_auth)
             else:
                 # 模型挂起不能永久占用并发槽位；上限 1 小时，仅靠取消无法覆盖所有情况。
+                settlement.start()
                 result, cancelled = capture_cancel(run_process, argv, workspace, 3600, cancel,
                                                    config["limits"]["max_output_mb"], environment)
             for secret_value in [secret, *auth_secrets]:
@@ -610,14 +614,12 @@ class CodexAgent:
                 raise cancelled
             from .provider_health import cli_failure
             problem = cli_failure("Codex", result)
-            if usage is not None or getattr(problem, "remote_response", False):
-                self.store.execute("UPDATE calls SET remote_attempt=1 WHERE id=?", (call,))
             if problem is not None:
                 raise problem
             data = json.loads(output_path.read_text(encoding="utf-8"))
+            settlement.finish()
             validate_output(data, SCHEMAS[role])
             return data
-        except Exception:
-            self.store.execute("UPDATE calls SET state='failed',seconds=? WHERE id=?",
-                               (time.time() - started, call))
+        except Exception as exc:
+            settlement.failed(exc, time.time() - started)
             raise

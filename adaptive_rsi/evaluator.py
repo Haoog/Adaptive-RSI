@@ -10,7 +10,7 @@ import threading
 import contextlib
 from pathlib import Path
 
-from . import code_graph, diagnostics
+from . import diagnostics
 from .adapters import add_detected_checks, detect, test_path
 from .build import BUILD_ID
 from .config import check_detection_enabled, fingerprint
@@ -1598,15 +1598,11 @@ class Evaluator:
             # stage did not run; the configured checks are reused from there.
             effective_checks = [check for check in effective_checks if check in run_checks]
         candidate_stage = label in {"candidate", "candidate_full"}
-        execution_order = effective_checks
-        if candidate_stage and changed_files and len(effective_checks) > 1:
-            graph = code_graph.build_graph(target, priority=changed_files)
-            execution_order, _ = diagnostics.prioritize_checks(
-                effective_checks, changed_files=changed_files, graph=graph)
-        positions = {id(check): index for index, check in enumerate(effective_checks)}
+        # Checks can consume earlier outputs, even within a dependency-selected batch.
+        execution_order = list(effective_checks)
         rows = []
         failures = []
-        for check in execution_order:
+        for index, check in enumerate(execution_order):
             result = check_with_fresh_artifacts(sandbox, check, target, cancel, protected, hidden)
             text = result["stdout"] + result["stderr"]
             empty = empty_test_run(text)
@@ -1616,11 +1612,9 @@ class Evaluator:
                                       clarity_test_summary(text))
             result["test_identities"] = test_identities(text)
             if candidate_stage and not result["passed"]:
-                failures.extend((positions[id(check)], f.to_dict()) for f in diagnostics.extract_failures(
+                failures.extend((index, f.to_dict()) for f in diagnostics.extract_failures(
                     result, changed_files=changed_files or (), protected=sealed_samples, evidence_ref=label))
             rows.append(result)
-        # Keep the existing report's spec order even when execution was reprioritized.
-        rows = [row for _, row in sorted(zip(execution_order, rows), key=lambda pair: positions[id(pair[0])])]
         outcome = {"rows": rows}
         if candidate_stage:
             clean = feedback_redactor(sealed_samples)

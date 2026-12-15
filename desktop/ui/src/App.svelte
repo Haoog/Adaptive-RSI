@@ -6,16 +6,19 @@
   import LineageFilm from './components/LineageFilm.svelte'
   import RepoSection from './components/RepoSection.svelte'
   import RoutingGauge from './components/RoutingGauge.svelte'
+  import DiagnosticsDialog from './components/DiagnosticsDialog.svelte'
+  import UpdateDialog from './components/UpdateDialog.svelte'
+  import { inboxNotifications, notificationPriority } from './lib/notifications'
   import CommandPalette from './components/CommandPalette.svelte'
   import QuickSwitch from './components/QuickSwitch.svelte'
   import InboxPanel from './components/InboxPanel.svelte'
   import TaskQueueBar from './components/TaskQueueBar.svelte'
   import TaskDetail from './components/TaskDetail.svelte'
   import DiffReview from './components/DiffReview.svelte'
-  import { coalesce, inboxTarget, runPath, type Task } from './lib/workflows'
-  import { native, localPathsAllowed, runtimeInfo, switchRuntime, checkUpdate, openLogs, downloadUpdate, type RuntimeInfo, type DesktopUpdate } from './lib/api'
+  import { capabilities, coalesce, discoverModels, inboxTarget, needsRefresh, runPath, type Task } from './lib/workflows'
+  import { native, localPathsAllowed, runtimeInfo, switchRuntime, type RuntimeInfo } from './lib/api'
   import Icon from './components/Icon.svelte'
-  import { api, consolePath, follow, nativeLanguage, syncTray, RequestError, type FeedStatus } from './lib/api'
+  import { api, consolePath, follow, nativeLanguage, syncTray, RequestError, type EventCursor, type FeedStatus } from './lib/api'
   import { languages, errorText, type Language } from './lib/i18n'
   import { presets, type Discovery, type Gateway, type Workspace } from './lib/models'
   import { stages, type Command, type Stage, type Summary, type Priority } from './lib/stages'
@@ -24,7 +27,10 @@
   let language = $state<Language>(localStorage.getItem('vernier.language') === 'en' ? 'en' : 'zh')
   let light = $state(localStorage.getItem('vernier.theme') === 'light')
   let t = $derived(languages[language])
-  let workspace = $state<Workspace>(), discovery = $state<Discovery>(), summary = $state<Summary>()
+  let workspace = $state<Workspace>(), summary = $state<Summary>()
+  let loaded = $derived(!!workspace)
+  let discovery = $state<Discovery>({configured:true, items:[]}), discovering = $state(true)
+  let features = $state(capabilities()), discoveryReady = $derived(!discovering && !discovery.unavailable)
   let initialGateway = $state<Gateway>()
   let onboarding = $state(true), drawer = $state(false), problem = $state(''), online = $state(false)
   let project = $state(''), stage = $state<Stage>('tape'), node = $state('')
@@ -45,17 +51,17 @@
     : summary?.priorities.length)
   let menu: CommandPalette, quick = $state<QuickSwitch>()!, inbox = $state<InboxPanel>()!
   let requestRefresh = $state<() => void>(() => {})
-  let version = 0, navigation = 0
+  let version = 0, navigation = 0, discoveryVersion = 0
   let instance: HTMLDialogElement
   let target = $state('local'), address = $state(''), switching = $state(false), connectionError = $state('')
-  let notice = $state(''), update = $state<DesktopUpdate|null>(null), checking = $state(false)
-  let closingApp = $state(false)
-  let updateTimer: ReturnType<typeof setTimeout> | undefined
+  let notice = $state(''), closingApp = $state(false)
+  let diagnostics:DiagnosticsDialog, updates = $state<UpdateDialog>()
+  const notifyInbox = inboxNotifications()
   let connection = $derived(info.mode === 'browser' ? t.browser : !info.connected ? t.offline :
     localPathsAllowed(info) ? t.local : info.scope?.startsWith('ssh:') ? t.ssh : t.remote)
   const macDesktop = native() && /Mac/.test(navigator.platform)
   const title = (row: Workspace['runs'][number]) => row.task_title || workspace?.tasks.find(task => task.id === row.task)?.title || row.id
-  const readState = (id: string) => api<Workspace>('state?sections=core&limit=100&project=' + encodeURIComponent(id))
+  const readState = (id: string) => api<Workspace>('state?sections=core&desktop=1&limit=100&project=' + encodeURIComponent(id))
   function show(next: Stage, focus = '') {
     onboarding = drawer = false
     stage = next
@@ -98,10 +104,11 @@
     } catch (e) { if (ticket === navigation) notice = errorText(t,e) }
   }
   function selectTask(task:Task) {
-    if (task.state === 'queued' || !task.run) {navigation++; taskId = task.id; return}
+    if (['queued','failed','interrupted','insufficient_evidence'].includes(task.state) || !task.run) {navigation++; taskId = task.id; return}
     void inspectTask(task.id,['awaiting_approval','pr_open','blocked'].includes(task.state),task.title)
   }
   function pick(item: Priority) {
+    if (item.settlement_code) {navigation++; taskId = item.id; return}
     const target = inboxTarget(item)
     if (target.stage === 'lineage') {
       navigation++
@@ -119,51 +126,38 @@
     catch {connectionError = t.instanceError; switching = false}
     finally {address = ''}
   }
-  async function check(force=true) {
-    if (checking) return
-    clearTimeout(updateTimer)
-    checking = true
-    if (force) notice = t.checkingUpdate
-    try {
-      const response = await checkUpdate(force)
-      if (closingApp) return
-      update = response
-      notice = !update ? t.noUpdate : update.check_error || update.error ? t.updateError :
-        update.opened ? t.updateOpened : t.updateReady+' · '+update.version
-      if (update?.downloading) updateTimer = setTimeout(() => void check(false),1000)
-    } catch {notice = t.updateError; update = null}
-    finally { checking = false }
-  }
-  async function download() {
-    if (checking) return
-    checking = true
-    try {await downloadUpdate()}
-    catch {notice = t.updateError; return}
-    finally {checking = false}
-    await check(false)
-  }
   function command(event:Event) {
+    if (closingApp) return
     const name = (event as CustomEvent).detail?.command
-    if (name === 'check-update') void check()
-    if (name === 'export-diagnostics') void openLogs().then(() => notice = t.logsOpened).catch(e => notice = errorText(t,e))
+    if (name === 'check-update') updates?.open()
+    if (name === 'export-diagnostics') diagnostics.open()
   }
   async function notification(event:Event) {
     const data = (event as CustomEvent).detail
-    if (!data?.project) return
+    if (!data?.project || closingApp) return
+    const ticket = ++navigation
     if (!workspace?.projects.some(p => p.id === data.project)) await load()
-    if (!workspace?.projects.some(p => p.id === data.project)) return
+    if (ticket !== navigation || !workspace?.projects.some(p => p.id === data.project)) return
     reviewId = taskId = ''
     openProject(data.project)
+    const target = navigation
     await tick()
+    if (target !== navigation || project !== data.project) return
     if (data.kind && data.id) pick(data)
     else if (data.run) {
       const value = await api<Run>(runPath(data.run))
-      if (value.project !== project || project !== data.project) return
+      if (target !== navigation || value.project !== project || project !== data.project) return
       outside = value
       selectRun(value.id)
       if (value.state === 'awaiting_approval') reviewId = value.id
-    } else if (data.task) await inspectTask(data.task)
-    else inbox?.open()
+    } else if (data.task) {
+      const items = summary?.project === project ? summary :
+        await api<Pick<Summary,'project'|'priorities'>>('observatory/inbox?project='+encodeURIComponent(project)).catch(() => undefined)
+      if (target !== navigation || project !== data.project) return
+      const item = notificationPriority(items,project,data.task)
+      if (item) pick(item)
+      else await inspectTask(data.task)
+    } else inbox?.open()
   }
   const actions = $derived.by(() => {
     const list: Command[] = []
@@ -178,11 +172,13 @@
       }
     }
     for (const p of workspace?.projects || []) list.push({label:p.name,group:t.projects,keywords:p.path,run:() => openProject(p.id)})
-    if (discovery && !discovery.legacy) {
-      list.push({label:t.newProject,group:t.projects,run:() => openProject('')})
+    if (features.preview) list.push({label:t.newProject,group:t.projects,run:() => openProject('')})
+    if (discoveryReady) {
       for (const p of presets) list.push({label:t[p],group:t.presets,keywords:p,run:() => quick.open(p)})
       list.push({label:t.models,group:t.engine,run:() => quick.open()})
     }
+    list.push({label:t.exportDiagnostics,group:t.commands,keywords:'export-diagnostics',run:() => diagnostics.open()})
+    if (native()) list.push({label:t.checkUpdate,group:t.commands,keywords:'check-update',run:() => updates?.open()})
     list.push({label:light ? t.dark : t.light,group:t.commands,run:() => light = !light},
       {label:t.language,group:t.commands,run:() => language = language === 'en' ? 'zh' : 'en'},
       {label:t.console,group:t.commands,keywords:t.consoleHint,run:() => location.assign(consolePath())})
@@ -202,35 +198,47 @@
     localStorage.setItem('vernier.theme', light ? 'light' : 'dark')
     nativeLanguage(language)
   })
+  async function readFeatures() {
+    const contract = await api<{descriptor?:{capabilities?:string[]}}>('contract').catch(() => undefined)
+    features = capabilities(contract?.descriptor?.capabilities)
+  }
+  async function discover(force=false) {
+    const ticket = ++discoveryVersion
+    discovering = true
+    const result = await discoverModels(force)
+    if (ticket !== discoveryVersion) return
+    discovery = result
+    discovering = false
+  }
   async function load(initial = false) {
     const ticket = ++version
+    const engines = discover(!initial)
     try {
-      const enginesRequest = api<Discovery>('models/discover' + (initial ? '' : '?force=1')).catch(error => {
-        if (error instanceof RequestError && error.status === 404) return { configured: true, items: [], legacy: true }
-        throw error
-      })
-      const [data, engines] = await Promise.all([readState(project), enginesRequest])
+      const data = await readState(project)
       if (ticket !== version) return
       workspace = data
-      discovery = engines
       online = true
       problem = ''
       if (initial) {
         project = data.selected_project || ''
-        onboarding = !engines.configured && !data.projects.some(p => p.overrides?.models)
+        onboarding = false
       } else requestRefresh()
+      await engines
+      if (initial && ticket === version && !navigation && !discovery.configured &&
+          !data.projects.some(p => p.overrides?.models)) onboarding = true
     } catch (e) {
+      if (ticket !== version) return
       online = false
       problem = errorText(t, e)
       if (!initial) throw e
     }
   }
   onMount(() => {
-    const start = runtimeInfo().then(value => {info = value; return load(true)})
+    const start = runtimeInfo().then(value => {info = value; void readFeatures(); return load(true)})
       .catch(e => { problem = errorText(t,e) })
     if (!native()) return
     const notify = (event:Event) => void start.then(() => notification(event)).catch(e => notice = errorText(t,e))
-    const closing = () => {closingApp = true; clearTimeout(updateTimer); update = null; notice = t.shutdown}
+    const closing = () => {closingApp = true; notice = t.shutdown}
     window.addEventListener('rsi-native-command', command)
     window.addEventListener('rsi-notification-open', notify)
     window.addEventListener('rsi-app-shutdown', closing)
@@ -238,31 +246,51 @@
       window.removeEventListener('rsi-native-command', command)
       window.removeEventListener('rsi-notification-open', notify)
       window.removeEventListener('rsi-app-shutdown', closing)
-      clearTimeout(updateTimer)
     }
   })
   $effect(() => {
-    const id = project, legacy = discovery?.legacy
-    if (onboarding || !id) return
+    const id = project, setup = onboarding || !id
+    if (!loaded) return
     let stopped = false, pending = 0, fetching = false
+    let confirmed:EventCursor|undefined, checkingCursor = false, modelsChanged = false
     let timer: ReturnType<typeof setTimeout> | undefined
     async function refresh(level=3) {
       if (stopped) return
       if (level === 1) { tapeRevision++; return }
       if (fetching) { pending = Math.max(level,pending); return }
       fetching = true
+      const acknowledge = close.beginSnapshot()
       try {
-        const [data, observed] = await Promise.all([readState(id), legacy || level < 3 ? undefined :
+        const [data, observed] = await Promise.all([readState(id), setup || level < 3 ? undefined :
           api<Summary>('observatory/summary?project=' + encodeURIComponent(id)).catch(e => {
-            if (!stopped) summaryError = errorText(t,e)
+            if (!stopped) summaryError = e instanceof RequestError && e.status === 404 ? '' : errorText(t,e)
             return undefined
           })])
         if (stopped) return
+        const previousCursor = confirmed ?? workspace?.event_cursor
         workspace = data
-        if (data.selected_project !== id) { openProject(data.selected_project || ''); return }
+        if (id && data.selected_project !== id) { openProject(data.selected_project || ''); return }
         if (level === 3) {
           summary = observed
-          if (observed) summaryError = ''
+          if (native() && !closingApp && observed && observed.project === id) {
+            const name = data.projects.find(p => p.id === id)?.name || ''
+            const focused = document.visibilityState === 'visible' && document.hasFocus()
+            void notifyInbox(data.instance || info.scope || '',observed,name,focused,t).then(ok => {
+              if (!ok && !stopped && !closingApp) notice = t.notificationError
+            })
+          }
+          if (observed || setup) summaryError = ''
+          const cursor = data.event_cursor
+          if (previousCursor && cursor && cursor.runtime_epoch !== previousCursor.runtime_epoch) void readFeatures()
+          if (modelsChanged || (previousCursor && cursor && (cursor.global_config_revision !== previousCursor.global_config_revision ||
+              cursor.config_revision !== previousCursor.config_revision))) {
+            modelsChanged = false
+            void discover()
+          }
+          if (!summaryError && (cursor || !features.cursor)) {
+            confirmed = cursor
+            acknowledge(cursor)
+          }
           stageRevision++
         }
         revision++
@@ -273,7 +301,7 @@
         if (!stopped) {
           online = false
           problem = errorText(t,e)
-          gap = true
+          clearTimeout(timer)
           timer = setTimeout(() => {timer = undefined; void refresh()},3000)
         }
       } finally {
@@ -283,9 +311,24 @@
     }
     const batch = coalesce(level => { if (!stopped) void refresh(level) })
     requestRefresh = () => { clearTimeout(timer); timer = undefined; void refresh() }
-    const close = follow(id,batch.push,(next,missing) => {status = next; gap = missing})
+    const close = follow(id,(frame,repair) => {
+      if (frame?.data.kind === 'models' || frame?.data.kind === 'config' || frame?.event === 'resync') modelsChanged = true
+      batch.push(frame,repair)
+    },(next,missing) => {status = next; gap = missing})
+    const calibration = setInterval(async () => {
+      if (checkingCursor || status === 'polling') return
+      if (!features.cursor) {void readFeatures(); batch.push(); return}
+      if (status !== 'live' || gap || summaryError || detailError) {batch.push(); return}
+      checkingCursor = true
+      try {
+        const scope = id || workspace?.selected_project || ''
+        const cursor = await api<EventCursor>('events?cursor=1&project='+encodeURIComponent(scope))
+        if (!stopped && needsRefresh(confirmed,cursor)) batch.push()
+      } catch {if (!stopped) batch.push()}
+      finally {checkingCursor = false}
+    },60000)
     void refresh()
-    return () => { stopped = true; batch.stop(); clearTimeout(timer); close() }
+    return () => { stopped = true; batch.stop(); clearTimeout(timer); clearInterval(calibration); close() }
   })
   $effect(() => {
     const id = currentId, owner = project
@@ -330,7 +373,7 @@
     onclick={() => {connectionError = ''; target = localPathsAllowed(info) ? 'local' : info.scope?.startsWith('ssh:') ? 'ssh' : 'remote'; instance.showModal()}}><i class:online={live && !selected?.paused} class:paused={live && selected?.paused}></i>{connection}{native() ? ' ⌄' : ''}
     {#if project && !onboarding}<span class:verified={live}>⌁ {online ? t[status] : t.offline}</span>{/if}</button>
   {#if workspace && !onboarding}
-    <button class="switch" disabled={discovery?.legacy} aria-label={t.models} title={t.models} onclick={() => quick.open()}>
+    <button class="switch" disabled={!discoveryReady} aria-label={t.models} title={t.models} onclick={() => quick.open()}>
       <Icon name="model" size={16}/><b>{active?.model || t.models}</b>⌄
     </button>
   {:else if workspace && (discovery?.configured || workspace.projects.length)}
@@ -360,17 +403,15 @@
 </dialog>
 {#if notice}
   <div class="runtime-notice" role="status">{notice}
-    {#if update?.version && !update.opened && !update.check_error && (notice.startsWith(t.updateReady) || notice === t.updateError)}
-      <button disabled={checking || update.downloading} onclick={download}>{t.download} {update.downloading ? update.percent+'%' : ''}</button>
-    {/if}
     <button class="quiet" aria-label={t.close} onclick={() => notice = ''}>×</button>
   </div>
 {/if}
-{#if discovery?.legacy || problem}
-  <div class="notice" role="alert">{problem || t.legacy} <a href={consolePath()}>{t.console} ↗</a>
-    {#if problem}<button onclick={() => location.reload()}>{t.reload}</button>{/if}</div>
+{#if discovery.unavailable || problem}
+  <div class="notice" role="alert">{problem || (discovery.unavailable === 'missing' ? t.legacy : t.discoveryFailed)} <a href={consolePath()}>{t.console} ↗</a>
+    {#if problem}<button onclick={() => location.reload()}>{t.reload}</button>
+    {:else}<button disabled={discovering} onclick={() => discover(true)}>{t.retry}</button>{/if}</div>
 {/if}
-{#if !workspace || !discovery}
+{#if !workspace}
   {#if !problem}<p class="loading">{t.loading}</p>{/if}
 {:else}
   <QuickSwitch bind:this={quick} {t} {discovery} {workspace} {project} onChange={() => load()} setup={item => { initialGateway = item; onboarding = true }}/>
@@ -403,13 +444,14 @@
             </button>
           {/each}
         </div>
-        <button class="new" title={t.newProject} aria-label={t.newProject} disabled={discovery.legacy} onclick={() => openProject('')}><Icon name="plus"/><span>{t.newProject}</span></button>
+        <button class="new" title={t.newProject} aria-label={t.newProject} disabled={!features.preview} onclick={() => openProject('')}><Icon name="plus"/><span>{t.newProject}</span></button>
         <a class="console" href={consolePath()} title={t.consoleHint} aria-label={t.console}><Icon name="console"/><span>{t.console} ↗</span></a>
       </nav>
       <main>
       {#key project}
         {#if !project}
-          {#if !discovery.legacy}<ProjectDropzone {t} local={localPathsAllowed(info)} onAdded={openProject}/>{/if}
+          {#if features.preview}<ProjectDropzone {t} local={localPathsAllowed(info)} onAdded={openProject}/>
+          {:else}<a href={consolePath()}>{t.console} ↗</a>{/if}
         {:else}
           <div class="project-title">
             <h1>{t[stage]}</h1><span class="slash">/</span><b title={selected?.path}>{selected?.name || t.loading}</b>
@@ -420,23 +462,23 @@
           </div>
           {#if summaryError}<p role="alert">{summaryError} <button onclick={requestRefresh}>{t.retry}</button></p>{/if}
           {#if selected}
-            <InboxPanel bind:this={inbox} {t} project={selected} items={summary?.priorities} {count} onChange={requestRefresh} onPick={pick} onGoal={submitted}/>
-            {#if !discovery.legacy}
-              <TaskQueueBar {t} {project} {revision} configRevision={workspace.config_revision+'-'+workspace.global_config_revision}
+            <InboxPanel bind:this={inbox} {t} {features} project={selected} items={summary?.priorities} {count} onChange={requestRefresh} onPick={pick} onGoal={submitted}/>
+            {#if features.queue}
+              <TaskQueueBar {t} {features} {discoveryReady} {project} {revision} configRevision={workspace.config_revision+'-'+workspace.global_config_revision}
                 active={!!current} paused={!!selected.paused} {live} focus={focusTask} onModel={() => quick.open()} onGoal={() => inbox.open('goal')} onTask={selectTask}/>
             {/if}
             {#if taskId}
-              {#key taskId}<TaskDetail {t} id={taskId} {project} onClose={() => taskId = ''} onChange={requestRefresh}/>{/key}
+              {#key taskId}<TaskDetail {t} {features} id={taskId} {project} onClose={() => taskId = ''} onChange={requestRefresh}/>{/key}
             {/if}
             {#if reviewId}
-              {#key reviewId}<DiffReview {t} id={reviewId} {project} paused={selected.paused} onClose={() => reviewId = ''} onChange={requestRefresh}/>{/key}
+              {#key reviewId}<DiffReview {t} {features} id={reviewId} {project} paused={selected.paused} onClose={() => reviewId = ''} onChange={requestRefresh}/>{/key}
             {/if}
             {#key stage}
             <div class="stage-surface">
             {#if stage === 'tape'}
               {#if detailError}<p role="alert">{detailError} <button onclick={requestRefresh}>{t.retry}</button></p>{/if}
               {#key current?.id}
-                <ExecutionTape {t} run={run?.id === current?.id ? run : undefined} status={online ? status : 'polling'} signal={live && (!selected.paused || current?.ended === null)} title={current ? title(current) : ''} {gap} onNext={() => inbox.open()}
+                <ExecutionTape {t} run={run?.id === current?.id ? run : undefined} status={online ? status : 'polling'} signal={live && (!selected.paused || current?.ended === null)} title={current ? title(current) : ''} gap={gap || !online} onNext={() => inbox.open()}
                   onReview={id => reviewId = id} onDraft={id => show('lineage','draft:'+id)}/>
               {/key}
               <div class="heading"><h3>{t.recent}</h3>{#if pinned || focusTask}<button class="quiet" onclick={() => selectRun('')}>{t.liveRun} ↗</button>{/if}</div>
@@ -467,4 +509,6 @@
     </div>
   {/if}
 {/if}
+<DiagnosticsDialog bind:this={diagnostics} {t}/>
+{#if native() && !closingApp}<UpdateDialog bind:this={updates} {t} {info} macOS={macDesktop}/>{/if}
 <CommandPalette bind:this={menu} {t} commands={actions}/>

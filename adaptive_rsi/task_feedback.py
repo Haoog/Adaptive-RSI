@@ -66,22 +66,22 @@ def save(store, project, task, run, rating, note=""):
     return value
 
 
-def summary(store, run):
-    with store.connect() as db:
-        db.execute("BEGIN")
-        row = db.execute("SELECT * FROM runs WHERE id=?", (run,)).fetchone()
+def summary(store, run, *, result=None):
+    with store.snapshot():
+        row = store.one("SELECT * FROM runs WHERE id=?", (run,))
         if not row:
             raise ValueError("Run not found")
-        result = decode_evidence(row["result"])
-        counts = db.execute("SELECT count(*) AS attempts FROM runs WHERE task=?", (row["task"],)).fetchone()
-        usage = db.execute("SELECT count(*) AS calls,coalesce(sum(tokens),0) AS tokens,"
+        if result is None:
+            result = decode_evidence(row["result"])
+        counts = store.one("SELECT count(*) AS attempts FROM runs WHERE task=?", (row["task"],))
+        usage = store.one("SELECT count(*) AS calls,coalesce(sum(tokens),0) AS tokens,"
                            "coalesce(sum(seconds),0) AS seconds,coalesce(sum(usage_known=0),0) AS unknown_calls "
-                           "FROM calls WHERE run=?", (run,)).fetchone()
-        reused = db.execute("SELECT data FROM events WHERE run=? AND kind='stage_reused' ORDER BY seq", (run,)).fetchall()
-        interventions = db.execute("SELECT count(*) AS n FROM events WHERE (run=? OR "
+                           "FROM calls WHERE run=?", (run,))
+        reused = store.query("SELECT data FROM events WHERE run=? AND kind='stage_reused' ORDER BY seq", (run,))
+        interventions = store.one("SELECT count(*) AS n FROM events WHERE (run=? OR "
                                    "json_extract(CASE WHEN json_valid(data) THEN data ELSE '{}' END,'$.task')=?) AND kind IN "
-                                   "('manual_retry','requirements_revised','queue_settings','cancelled','delivery_approved')", (run, row["task"])).fetchone()
-        saved_feedback = db.execute("SELECT value FROM settings WHERE key=?", ("value-feedback:" + run,)).fetchone()
+                                   "('manual_retry','requirements_revised','queue_settings','cancelled','delivery_approved')", (run, row["task"]))
+        saved_feedback = store.one("SELECT value FROM settings WHERE key=?", ("value-feedback:" + run,))
     checks = result.get("evaluation", {}).get("checks", {})
     check_totals = {key: {"passed": sum(item.get("passed") is True for item in rows if isinstance(item, dict)),
                           "total": len(rows)} for key, rows in checks.items() if isinstance(rows, list)}

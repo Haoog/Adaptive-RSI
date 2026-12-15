@@ -57,6 +57,13 @@ def failure(exc):
                             "refusal": "review_provider_policy", "paused": "inspect_details",
                             "stop_sequence": "check_model_settings", "text_only": "check_tool_support",
                             "unknown": "inspect_details"}[stop]
+    from .settlement import uncertain
+    for key in ("request_outcome", "retry_may_duplicate", "settlement_unknown", "call_id"):
+        if hasattr(exc, key):
+            result[key] = getattr(exc, key)
+    if uncertain(exc) or structured == "settlement_unknown":
+        result.update(code="settlement_unknown", action="resolve_settlement", settlement_unknown=True,
+                      request_outcome="unknown", retry_may_duplicate=True)
     return result
 
 
@@ -72,8 +79,7 @@ def stage_event(runtime, run, kind, stage, **data):
 
 
 def task_recovery(store, task):
-    with store.connect() as db:
-        db.execute("BEGIN")
+    with store.snapshot() as db:
         state = db.execute("SELECT state FROM tasks WHERE id=? AND project=?", (task["id"], task["project"])).fetchone()
         runs = db.execute("SELECT id,state,started,origin FROM runs WHERE task=? AND project=? "
                           "ORDER BY started DESC,rowid DESC LIMIT 2", (task["id"], task["project"])).fetchall()

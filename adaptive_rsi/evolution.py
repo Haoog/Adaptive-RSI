@@ -18,7 +18,8 @@ from .process import Cancelled, scrub_tree
 from .store import decode_object, encode, uid
 from .usage_report import HISTORY_CALL_COLUMNS, _history_cost, one_snapshot
 from .shadow import _freeze, _plain
-from .solver_policy import SolverPolicy, mutate_policy
+from .solver_policy import SolverPolicy, policy_fingerprint, validate_solver_candidate
+from .pareto_archive import sync_candidate
 
 
 FEEDBACK_LABELS = ("false_positive", "confirmed_regression", "rejected")
@@ -82,7 +83,7 @@ class FrozenCase:
                 or fingerprint([config.get("limits"), config.get("deadlines")]) != self.budget_hash):
             raise ValueError("Frozen case inputs changed")
 
-    def judge(self, evaluator, spec, trial_dir, config, cancel):
+    def judge(self, evaluator, spec, trial_dir, config, cancel, *, candidate_dir=None):
         """The host supplies the only check list and protected overlay, outside the model workspace."""
         self.verify(spec, config)
         baseline = trial_dir / "baseline"
@@ -91,13 +92,32 @@ class FrozenCase:
         if (git(baseline, "rev-parse", "HEAD", local_only=True) != self.base_sha or
                 git(baseline, "status", "--porcelain", local_only=True)):
             raise ValueError("Shared judge baseline changed")
-        result = evaluator.evaluate_frozen(baseline, trial_dir / "candidate", spec["checks"],
+        result = evaluator.evaluate_frozen(baseline, (candidate_dir or trial_dir) / "candidate", spec["checks"],
                                            trial_dir / "protected-evaluation", config, cancel,
                                            overlay=spec.get("overlay"))
         self.verify(spec, config)
         return {"decision": result["decision"], "judge_hash": self.hidden_judge_hash,
                 "reason": result.get("reason", "Shared host checks"),
                 "report": str(trial_dir / "protected-evaluation" / "report.json")}
+
+
+@dataclass(frozen=True)
+class FrozenSolverArm:
+    """A host assignment is local to one case, run, policy and isolated workspace."""
+    seal: str
+    ceiling: int
+    before: int
+    history_json: str
+
+    @property
+    def history(self):
+        return json.loads(self.history_json)
+
+    @staticmethod
+    def binding(frozen, run, directory, source, policy, config, guide, ceiling, before, history_json):
+        return fingerprint([frozen.digest, run["id"], run["project"], run["task"], run["_case_exposure"],
+                            str(directory), str(source), policy_fingerprint(policy), config, guide,
+                            ceiling, before, history_json])
 
 
 def paired_bootstrap(trials, weights=None, *, iterations=2000, seed=0, confidence=.95):
@@ -538,16 +558,7 @@ class Evolution:
         self.store = runtime.store
         self._plan_keys = {}
 
-    @staticmethod
-    def validate_solver_candidate(parent, candidate, *, verified_guidance_ids=()):
-        """Check the complete resulting policy, not just the advertised mutation."""
-        if not isinstance(candidate, SolverPolicy):
-            candidate = SolverPolicy.from_dict(candidate)
-        changes = [k for k in parent.to_dict() if getattr(parent, k) != getattr(candidate, k)]
-        if len(changes) != 1:
-            raise ValueError("A solver candidate must change exactly one field")
-        key = changes[0]
-        return mutate_policy(parent, key, getattr(candidate, key), verified_guidance_ids=verified_guidance_ids)
+    validate_solver_candidate = staticmethod(validate_solver_candidate)
 
     def load_solver_policy(self, project, identifier):
         row = self.store.one("SELECT diff_json FROM pareto_policies WHERE project=? AND id=? AND kind='solver'",
@@ -563,13 +574,7 @@ class Evolution:
         from .trace_reflection import prefer_simpler_candidate
         if kind == "solver":
             base = self.load_solver_policy(project, parent) if parent else SolverPolicy()
-            candidate = diff if isinstance(diff, SolverPolicy) else SolverPolicy.from_dict(diff)
-            verified = {key for key in candidate.guidance_ids if self.store.one(
-                "SELECT 1 FROM skills WHERE project=? AND id=? AND status='verified' AND expires>?",
-                (project, key, time.time()))}
-            if verified != set(candidate.guidance_ids):
-                raise ValueError("Unverified or expired solver guidance")
-            diff = self.validate_solver_candidate(base, candidate, verified_guidance_ids=verified).to_dict()
+            diff = self.validate_solver_candidate(base, diff).to_dict()
         metrics = policy_metrics(assignments)
         if kind == "reflection" and simple_baseline:
             simple = policy_metrics(simple_baseline["assignments"])
@@ -588,7 +593,7 @@ class Evolution:
         groups = {}
         for row in rows:
             version = _version(row)
-            groups.setdefault((version.kind, version.cohort, version.metrics.get("assignment_digest")), []).append(version)
+            groups.setdefault((version.cohort, version.metrics.get("assignment_digest")), []).append(version)
         selected = []
         statuses = {row["id"]: row["frontier_status"] for row in rows}
         for policies in groups.values():
@@ -604,7 +609,7 @@ class Evolution:
                                  "status": statuses[key]})
         return sorted(selected, key=lambda row: row["status"] != "stable")[:8]
 
-    def _archive_trials(self, project, candidate, proposal, evidence, parents):
+    def _archive_trials(self, project, candidate, proposal, evidence, parent):
         trials = evidence["trials"]
         evidence["paired_bootstrap"] = paired_bootstrap(trials)
         manifest = {item["case"]: item for item in evidence["dataset"]["manifest"]}
@@ -625,10 +630,13 @@ class Evolution:
                              hard_regressions=evidence["decision"] == "fail"))
         if not rows:
             return
-        parent = next((p["id"] for p in parents if p["kind"] == proposal["kind"]), None)
+        # A proposer seed is not necessarily the stable version this trial inherited.
+        archived_parent = parent if parent and self.store.one(
+            "SELECT 1 FROM pareto_policies WHERE project=? AND kind=? AND id=?",
+            (project, proposal["kind"], parent)) else None
         status = self.archive_policy(project, candidate, proposal["kind"], proposal,
                                      sorted({row["family"] for row in rows}), rows,
-                                     parent=parent, compat_digest=evidence["compatibility"])
+                                     parent=archived_parent, compat_digest=evidence["compatibility"])
         evidence["pareto_policy"] = {"id": candidate, "parent": parent, "status_at_evaluation": status}
 
     def shadow_compare(self, project, task_id, role, transport, **options):
@@ -1983,8 +1991,34 @@ class Evolution:
             "signature": signature, "status": status, "candidate": candidate,
             "reason": str(reason or "")[:1000], "at": time.time()})
 
+    def run_solver_pair(self, run, project, case, spec, repetition, guide, directory, candidate, config,
+                        *, solver_policy, stable=SolverPolicy()):
+        """Measure one adjacent policy change. Never promote or deliver from a trial."""
+        from .hypothesis_search import SEARCH_CALLS, search_history
+        solver = validate_solver_candidate(stable, solver_policy)
+        frozen = case.get("_frozen") or FrozenCase.capture(
+            self.store, project["id"], case, spec, config, self.overlay_digest(spec.get("overlay")))
+        frozen.verify(spec, config)
+        maxima = (config["limits"].get("run_calls"), config["evolution"].get("max_calls"))
+        allowance = SEARCH_CALLS
+        if any(maxima):
+            used = self.store.one("SELECT calls FROM runs WHERE id=?", (run["id"],))["calls"]
+            allowance = min(allowance, max(0, min(filter(None, maxima)) - used) // 2)
+        case = {**case, "_frozen": frozen, "_arm_calls": allowance,
+                "_search_history": search_history(self.store, project["id"], run["id"])}
+        order = ["stable", "candidate"] if repetition % 2 == 0 else ["candidate", "stable"]
+        trial = {"case": case["id"], "split": case["split"], "family": frozen.family_id,
+                 "source": spec.get("source", "unknown"), "repetition": repetition, "order": order}
+        for variant in order:
+            if self.runtime.is_cancelled(run):
+                raise Cancelled("Solver experiment cancelled")
+            trial[variant] = self.run_configuration(
+                run, project, case, spec, variant, repetition, guide, directory, candidate, config,
+                solver_policy=stable if variant == "stable" else solver)
+        return trial
+
     def run_configuration(self, run, project, case, spec, variant, repetition, guide, directory, candidate, config,
-                          branch="experiments", experiment_skills=None, baseline_ids=None):
+                          branch="experiments", experiment_skills=None, baseline_ids=None, *, solver_policy=None):
         """Run one controlled configuration through the normal experimental pipeline.
 
         配对试验与消融试验共用这条路径：同样的案例曝光上限、取消检查、预算记录和
@@ -2003,9 +2037,26 @@ class Evolution:
         trial_run.update({"config": encode(trial_config), "_frozen_case": frozen,
                           "_case_exposure": {"case": case["id"], "experiment": candidate,
                                              "limit": config["evolution"]["max_holdout_uses"]}})
+        solver_args, solver_evidence = {}, {}
+        if solver_policy is not None:
+            from .hypothesis_search import SEARCH_CALLS, search_history
+            if not isinstance(solver_policy, SolverPolicy) or variant not in ("stable", "candidate"):
+                raise ValueError("Invalid solver arm")
+            used = self.store.one("SELECT calls FROM runs WHERE id=?", (run["id"],))["calls"]
+            ceiling = used + min(SEARCH_CALLS, case.get("_arm_calls", SEARCH_CALLS))
+            for limit in (config["limits"].get("run_calls"), config["evolution"].get("max_calls")):
+                if limit:
+                    ceiling = min(ceiling, limit)
+            history = encode(case.get("_search_history") or search_history(self.store, project["id"], run["id"]))
+            seal = FrozenSolverArm.binding(frozen, trial_run, trial_dir, spec["repository"], solver_policy,
+                                           trial_config, guide, ceiling, before, history)
+            trial_run["_solver_arm"] = FrozenSolverArm(seal, ceiling, before, history)
+            solver_args = {"solver_policy": solver_policy}
+            solver_evidence = {"solver_policy": solver_policy.to_dict(), "policy_fingerprint": policy_fingerprint(solver_policy),
+                               "assignment": seal, "call_budget": max(0, ceiling - used)}
         trial_task = {"id": run["task"], "title": spec["task"].splitlines()[0], "body": spec["task"],
                       "source": "evaluation", "evidence": "[]", "acceptance": "[]"}
-        outcome, judge = {}, None
+        outcome, judge, candidate_dir = {}, None, trial_dir
         try:
             try:
                 frozen.verify(spec, trial_config)
@@ -2014,11 +2065,22 @@ class Evolution:
             else:
                 outcome = self.runtime.execute_candidate(trial_run, {**project, "path": spec["repository"]},
                     trial_task, spec["repository"], spec["base"], trial_dir, worker, guide,
-                    experiment=True, experiment_skills=experiment_skills, baseline_ids=baseline_ids) or {}
-                if (trial_dir / "candidate").is_dir() and not outcome.get("no_change"):
+                    experiment=True, experiment_skills=experiment_skills, baseline_ids=baseline_ids, **solver_args) or {}
+                if solver_args:
+                    solver_evidence.update({key: outcome[key] for key in ("hypothesis_search", "counterexample")
+                                            if key in outcome})
+                    # A failed staged candidate never replaces A. Judge the actual
+                    # attempt and retain the shared baseline and dependency seeds.
+                    search = outcome.get("hypothesis_search", {})
+                    if outcome.get("decision") != "pass":
+                        if search.get("branch") == "B":
+                            candidate_dir = trial_dir / "workspace-B" / "second"
+                        elif search.get("repair"):
+                            candidate_dir = trial_dir / "workspace-B" / "repair"
+                if (candidate_dir / "candidate").is_dir() and not outcome.get("no_change"):
                     judge = frozen.judge(self.runtime.evaluator, spec, trial_dir, trial_config,
-                                         lambda: self.runtime.is_cancelled(trial_run))
-                elif spec.get("overlay") and outcome.get("decision") == "pass":
+                                         lambda: self.runtime.is_cancelled(trial_run), candidate_dir=candidate_dir)
+                elif (spec.get("overlay") or solver_args) and outcome.get("decision") == "pass":
                     outcome = {"decision": "error", "reason": "Missing candidate tree for the shared judge"}
         finally:
             # 普通执行和保护性补评估的取消/超时都必须传播给父 run。
@@ -2035,7 +2097,7 @@ class Evolution:
                                        (run["id"], "experiment/" + fingerprint(str(trial_dir))))["n"]
         # 只保留布尔 pass 会把「用例确实失败」和「这一臂没跑成」压成同一结论；
         # 原样记录 decision，配对判定才能把 insufficient_evidence/error 视为无结论。
-        return {"pass": decision == "pass" if decision in CONCLUSIVE_DECISIONS else None,
+        return {**solver_evidence, "pass": decision == "pass" if decision in CONCLUSIVE_DECISIONS else None,
                 "decision": decision if isinstance(decision, str) and decision else "error",
                 "no_change": bool(outcome.get("no_change")), "review": outcome.get("review", {}),
                 "reason": reason,
@@ -2045,7 +2107,7 @@ class Evolution:
                            "cost_usd": _history_cost(c)[1]} for c in calls],
                 "invalid_interruptions": 0 if judge and not interruptions else None, "frozen_case": frozen.digest,
                 "judge": judge or {}, "pipeline_decision": outcome.get("decision"),
-                "report": str(trial_dir / "evaluation" / "report.json")}
+                "report": str(candidate_dir / "evaluation" / "report.json")}
 
     def propose_and_evaluate(self, project, workspace, directory, run, force=False):
         try:
@@ -2329,7 +2391,7 @@ class Evolution:
                                 state="insufficient_evidence",
                                 reason="Controlled ablation was scheduled but not executed because validation did not pass")
                             evidence["promotion_review"]["attribution"] = evidence["ablation"]["attribution"]
-                        self._archive_trials(project["id"], candidate, proposal, evidence, parents)
+                        self._archive_trials(project["id"], candidate, proposal, evidence, parent)
                         self.save(candidate, validation["decision"], evidence)
                         self.record_attempt(project["id"], signature, validation["decision"],
                                             candidate, evidence["reason"])
@@ -2376,7 +2438,7 @@ class Evolution:
                         reason="Controlled ablation was scheduled but not executed because no joint gain passed")
                 evidence["promotion_review"]["attribution"] = evidence["ablation"]["attribution"]
                 self.save(candidate, "evaluating", evidence)
-            self._archive_trials(project["id"], candidate, proposal, evidence, parents)
+            self._archive_trials(project["id"], candidate, proposal, evidence, parent)
             state = evidence["decision"]
             if state == "pass" and config["evolution"]["auto_promote"]:
                 with self.runtime.dispatch_lock:
@@ -2417,12 +2479,18 @@ class Evolution:
     @staticmethod
     def activate(db, candidate, now, evidence=None):
         """在调用方事务内启用候选，并把 parent 重绑到刚被替换的稳定版。"""
-        row = db.execute("SELECT project,kind FROM candidates WHERE id=?", (candidate,)).fetchone()
+        row = db.execute("SELECT project,kind,evidence FROM candidates WHERE id=?", (candidate,)).fetchone()
         previous = db.execute(
             "SELECT id FROM candidates WHERE project=? AND kind=? AND status='stable' "
             "ORDER BY coalesce(promoted,created) DESC, created DESC LIMIT 1",
             (row["project"], row["kind"])).fetchone()
         parent = previous["id"] if previous else None
+        sealed = evidence if evidence is not None else decode_object(row["evidence"])
+        reference = sealed.get("pareto_policy")
+        if isinstance(reference, dict) and reference.get("parent") != parent:
+            reference.setdefault("parent_at_evaluation", reference.get("parent"))
+            reference["parent"] = parent
+            evidence = sealed
         db.execute("UPDATE candidates SET status='superseded' WHERE project=? AND kind=? AND status='stable'",
                    (row["project"], row["kind"]))
         if evidence is None:
@@ -2431,6 +2499,9 @@ class Evolution:
         else:
             db.execute("UPDATE candidates SET status='stable',promoted=?,parent=?,evidence=? WHERE id=?",
                        (now, parent, encode(evidence), candidate))
+        if parent:
+            sync_candidate(db, parent)
+        sync_candidate(db, candidate)
         return parent
 
     @staticmethod
@@ -2684,7 +2755,10 @@ class Evolution:
             self._plan_keys[candidate] = cache_key
         if is_terminal:
             self._plan_keys.pop(candidate, None)
-        self.store.execute("UPDATE candidates SET status=?,evidence=? WHERE id=?", (status, encode(evidence), candidate))
+        with self.store.connect() as db:
+            db.execute("UPDATE candidates SET status=?,evidence=? WHERE id=?", (status, encode(evidence), candidate))
+            if is_terminal:
+                sync_candidate(db, candidate)
 
     @staticmethod
     def overlay_digest(directory):
@@ -2917,7 +2991,10 @@ class Evolution:
         if row["status"] != "stable":
             raise ValueError("Only an active strategy can be rolled back")
         db.execute("UPDATE candidates SET status='rolled_back' WHERE id=?", (candidate,))
-        restored = self.restore_parent(db, row["parent"], current)
+        restored = self.restore_parent(db, row["parent"], current, row["project"], row["kind"])
+        sync_candidate(db, candidate, restored=restored["outcome"] == "restored")
+        if restored["outcome"] in ("restored", "rollback_incompatible_parent"):
+            sync_candidate(db, row["parent"])
         for skill in db.execute("SELECT id,evidence FROM skills WHERE project=? AND status='verified'", (row["project"],)).fetchall():
             try:
                 skill_evidence = json.loads(skill["evidence"] or "{}")
@@ -2929,7 +3006,7 @@ class Evolution:
                    (row["project"], None, "rollback", self.ROLLBACK_MESSAGES[restored["outcome"]],
                     encode({"candidate": candidate, **restored}), time.time()))
 
-    def restore_parent(self, db, parent, current):
+    def restore_parent(self, db, parent, current, project, kind):
         """把被替换的父候选恢复为 stable；只有它能在 active_strategies 中生效时才恢复。
 
         可见性规则与 Runtime.active_strategies 一致：封存指纹存在时必须匹配当前配置，
@@ -2938,7 +3015,8 @@ class Evolution:
         """
         if not parent:
             return {"outcome": "rollback_without_parent"}
-        row = db.execute("SELECT content,evidence FROM candidates WHERE id=?", (parent,)).fetchone()
+        row = db.execute("SELECT content,evidence FROM candidates WHERE id=? AND project=? AND kind=? "
+                         "AND status='superseded'", (parent, project, kind)).fetchone()
         if not row:
             return {"parent": parent, "outcome": "rollback_missing_parent"}
         evidence, content = decode_object(row["evidence"]), decode_object(row["content"])

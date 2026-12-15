@@ -42,7 +42,7 @@ class DeliveryBindingTest(unittest.TestCase):
         self.assertEqual(job['task'], self.approval)
         return job
 
-    def reapprove_failed_policy_publication(self, lost_receipt, legacy=False, restart=False):
+    def recover_failed_policy_publication(self, lost_receipt, legacy=False, restart=False):
         job = self.publication_job()
         def command(argv, **kwargs):
             if argv[1:3] == ['pr', 'list']:
@@ -67,7 +67,7 @@ class DeliveryBindingTest(unittest.TestCase):
             self.store = Store(self.root / 'state')
             self.runtime = Runtime(self.store, FakeAgent())
             self.addCleanup(self.runtime.close)
-        # Revoke automatic policy, then approve through the public human path.
+        # Revoke automatic policy, then try to approve through the public human path.
         self.runtime.configure({'delivery': {'mode': 'local'}}, self.project)
         server = Server(self.runtime)
         thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
@@ -96,16 +96,20 @@ class DeliveryBindingTest(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as stale:
             approve(version)
         with stale.exception as response:
-            self.assertEqual(response.code, 400)
+            self.assertEqual(response.code, 409)
             self.assertIn('Candidate version changed', json.load(response)['error'])
         self.assertIsNone(self.store.setting('delivery-approval:' + self.run['id']))
-        self.assertEqual(approve(current), {'id': self.approval})
-        grant = record()['approval']
-        self.assertEqual((grant['role'], grant['action'], grant['job']), ('console_operator', 'publish_pr', self.approval))
-        self.assertEqual(grant['version']['candidate']['patch'], json.loads(self.run['result'])['patch_hash'])
-        self.assertEqual(json.loads(self.store.one('SELECT evidence FROM tasks WHERE id=?',
-                                                  (self.approval,))['evidence']),
-                         [{'authorization': 'per_candidate', 'version_bound': True}])
+        self.assertEqual(record()['state'], 'reconciliation')
+        with self.assertRaises(urllib.error.HTTPError) as pending:
+            approve(current)
+        with pending.exception as response:
+            self.assertEqual(response.code, 409)
+            self.assertEqual(json.load(response)['error_code'], 'candidate_revision_conflict')
+        self.assertIsNone(record()['approval'])
+        self.assertEqual(self.store.one("SELECT state FROM tasks WHERE id=?", (self.approval,))['state'], 'blocked')
+        # Reconcile the existing intent under its original policy, without issuing another grant.
+        self.runtime.configure({'delivery': {'mode': 'pr'}}, self.project)
+        self.runtime.retry(self.approval)
         job = self.store.claim(self.project, self.runtime.config(self.project))
         self.assertEqual(job['task'], self.approval)
         def retry_command(argv, **kwargs):
@@ -131,26 +135,26 @@ class DeliveryBindingTest(unittest.TestCase):
         self.assertEqual(self.store.setting('delivery:' + self.run['id'])['head'], self.head)
         receipt = record()
         self.assertEqual(receipt['state'], 'recorded')
-        self.assertEqual(receipt['approval'], grant)
+        self.assertIsNone(receipt['approval'])
         self.assertEqual((receipt['receipt']['head'], receipt['receipt']['pr']), (self.head, self.url))
-        self.assertGreaterEqual(receipt['receipt']['time'], grant['time'])
+        self.assertGreaterEqual(receipt['receipt']['time'], self.run['started'])
         if not legacy:
             self.assertEqual(self.store.setting('delivery-candidate:' + self.run['id']), saved)
 
     def test_push_failure_recovers_through_runtime_after_process_restart(self):
-        self.reapprove_failed_policy_publication(lost_receipt=False, restart=True)
+        self.recover_failed_policy_publication(lost_receipt=False, restart=True)
 
     def test_pr_creation_failure_recovers_through_runtime_after_process_restart(self):
-        self.reapprove_failed_policy_publication(lost_receipt=True, restart=True)
+        self.recover_failed_policy_publication(lost_receipt=True, restart=True)
 
-    def test_failed_automatic_push_can_be_manually_reapproved_through_runtime(self):
-        self.reapprove_failed_policy_publication(lost_receipt=False)
+    def test_failed_automatic_push_requires_reconciliation_before_manual_approval(self):
+        self.recover_failed_policy_publication(lost_receipt=False)
 
-    def test_lost_automatic_pr_receipt_is_recovered_after_manual_reapproval(self):
-        self.reapprove_failed_policy_publication(lost_receipt=True)
+    def test_lost_automatic_pr_receipt_is_recovered_without_manual_reapproval(self):
+        self.recover_failed_policy_publication(lost_receipt=True)
 
-    def test_legacy_push_receipt_is_recovered_after_manual_reapproval(self):
-        self.reapprove_failed_policy_publication(lost_receipt=True, legacy=True)
+    def test_legacy_push_receipt_is_recovered_without_manual_reapproval(self):
+        self.recover_failed_policy_publication(lost_receipt=True, legacy=True)
 
     def test_legacy_journal_recovers_existing_pr(self):
         with patch.object(delivery, 'checked', return_value=encode([{'url': self.url}])), \
