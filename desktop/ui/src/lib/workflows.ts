@@ -1,4 +1,5 @@
-import { api, RequestError, type Frame } from './api.js'
+import { api, RequestError, type EventCursor, type Frame } from './api.js'
+import type { Discovery } from './models.js'
 import type { Priority } from './stages.js'
 import type { Run } from './tape.js'
 
@@ -11,8 +12,57 @@ export type Task = { id:string, title:string, source:string, state:string, reaso
   dependency?:string, run?:string, available:number }
 export type Queue = { project:string, tasks:Task[], has_more:boolean }
 
-export const goalBody = (project:string, text:string, request_id:string, once:boolean) =>
-  ({project, text, request_id, run_once:once})
+export function capabilities(names?:unknown) {
+  const flags = new Set(Array.isArray(names) ? names : [])
+  const queue = flags.has('desktop-queue')
+  return {queue, single:queue && flags.has('single-goal'), preview:flags.has('project-preview'),
+    reviews:flags.has('candidate-review-version'), settlement:flags.has('settlement-reconcile'),
+    revisions:flags.has('task-revisions'), cursor:flags.has('event-cursor')}
+}
+export type Features = ReturnType<typeof capabilities>
+
+export async function discoverModels(force=false, timeout=8000):Promise<Discovery> {
+  const controller = new AbortController()
+  let timer:ReturnType<typeof setTimeout> | undefined
+  try {
+    const result = await Promise.race([
+      api<Discovery>('models/discover'+(force ? '?force=1' : ''), undefined, controller.signal),
+      new Promise<never>((_,reject) => {
+        timer = setTimeout(() => {controller.abort(); reject(Error('timeout'))}, timeout)
+      })
+    ])
+    if (!Array.isArray(result.items) || typeof result.configured !== 'boolean') throw Error('invalid_discovery')
+    return result
+  } catch (error) {
+    return {configured:true, items:[], unavailable:error instanceof RequestError && error.status === 404 ? 'missing' : 'failed'}
+  } finally {clearTimeout(timer)}
+}
+
+export const goalBody = (project:string, text:string, request_id:string, once?:boolean) =>
+  ({project, text, request_id, ...(once === undefined ? {} : {run_once:once})})
+
+export type TaskVersion = {expected_run_id?:string, task_revision?:string}
+export function versioned(row:TaskVersion) {
+  return typeof row.expected_run_id === 'string' && !!row.task_revision
+}
+
+// Keep the receipt across transport retries without rebasing the user's input.
+export function taskWrites() {
+  let previous = '', request_id = ''
+  return (task:string, row:TaskVersion, fields:object) => {
+    if (!versioned(row)) throw Error('task_revision_conflict')
+    const body = {task,...fields,expected_run_id:row.expected_run_id,task_revision:row.task_revision}
+    const signature = JSON.stringify(body)
+    if (signature !== previous) {request_id = crypto.randomUUID(); previous = signature}
+    return {...body,request_id}
+  }
+}
+
+export function needsRefresh(snapshot:EventCursor|undefined, cursor:EventCursor) {
+  return !snapshot || snapshot.runtime_epoch !== cursor.runtime_epoch || snapshot.latest_seq > cursor.latest_seq ||
+    snapshot.project_seq !== cursor.project_seq || snapshot.config_revision !== cursor.config_revision ||
+    snapshot.global_config_revision !== cursor.global_config_revision
+}
 
 export function waitReasons(task: Task, readiness?: Readiness) {
   const reasons = task.reasons.slice()
@@ -49,8 +99,8 @@ export function refreshLevel(frame?: Frame) {
 export function coalesce(refresh: (level:number) => void, delay = 400) {
   let level = 0, timer: ReturnType<typeof setTimeout> | undefined
   return {
-    push(frame?:Frame) {
-      level = Math.max(level, refreshLevel(frame))
+    push(frame?:Frame, repair=false) {
+      level = Math.max(level, repair ? 3 : refreshLevel(frame))
       timer ??= setTimeout(() => {
         const next = level
         timer = undefined

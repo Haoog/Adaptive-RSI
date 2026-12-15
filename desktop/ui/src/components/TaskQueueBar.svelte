@@ -1,8 +1,9 @@
 <script lang="ts">
   import { api } from '../lib/api'
   import { errorText, type Words } from '../lib/i18n'
-  import { waitReasons, type Readiness, type Queue, type Task } from '../lib/workflows'
-  let {t, project, revision, configRevision, active, paused, live, focus, onModel, onGoal, onTask}: {
+  import { waitReasons, type Features, type Readiness, type Queue, type Task } from '../lib/workflows'
+  let {t, features, discoveryReady, project, revision, configRevision, active, paused, live, focus, onModel, onGoal, onTask}: {
+    features:Features, discoveryReady:boolean,
     t:Words, project:string, revision:number, configRevision:string, active:boolean, paused:boolean, live:boolean, focus:string,
     onModel:()=>void, onGoal:()=>void, onTask:(task:Task)=>void
   } = $props()
@@ -12,7 +13,7 @@
   let models = $derived(report?.items.filter(r => r.code === 'model') || [])
   let modelsReady = $derived(models.length > 0 && models.every(r => r.ready))
   let hasGoal = $derived(active || tasks.some(row => !row.source.startsWith('system_')))
-  let modeChosen = $derived(!paused || !!focus || tasks.some(row => row.run_once) || active)
+  let modeChosen = $derived(!paused || (features.single && (!!focus || tasks.some(row => row.run_once))) || active)
   let steps = $derived([!!report?.repository, modelsReady, !!report?.checks.length, hasGoal, modeChosen, active && live])
   let labels = $derived([t.repository,t.modelReady,t.checkCommands,t.enterGoal,t.mode,t.tracking])
   let open = $derived(expanded ?? (!report?.ready || !report.repository || !tasks.length))
@@ -50,8 +51,14 @@
         }
       }
     }
-    void read().catch(e => {if (!stale) queueError = errorText(t,e)})
-    return () => {stale = true}
+    let retry:ReturnType<typeof setTimeout>
+    void read().catch(e => {
+      if (!stale) {
+        queueError = errorText(t,e)
+        retry = setTimeout(() => refresh++, 15000)
+      }
+    })
+    return () => {stale = true; clearTimeout(retry)}
   })
   const label = (key:string) => t[key as keyof Words] || key
 </script>
@@ -66,8 +73,8 @@
   {#if open}
     <ol class="steps">
       {#each labels as name,i}
-        <li class:done={steps[i]} title={i === 4 ? paused ? t.once : t.continuous : name}><span>{steps[i] ? '✓' : '0'+(i+1)}</span>
-          {#if i === 1}<button class="quiet" onclick={onModel}>{name} ↗</button>
+        <li class:done={steps[i]} title={i === 4 ? paused ? features.single ? t.once : t.queueOnly : t.continuous : name}><span>{steps[i] ? '✓' : '0'+(i+1)}</span>
+          {#if i === 1}<button class="quiet" disabled={!discoveryReady} onclick={onModel}>{name} ↗</button>
           {:else if i === 3 || i === 4}<button class="quiet" onclick={onGoal}>{name} ↗</button>
           {:else}{name}{/if}
         </li>
@@ -76,7 +83,7 @@
     {#if error || queueError}<p role="alert">{error || queueError}</p>{/if}
     {#if report}
       {#if !report.repository}<p role="alert">{t.projectError}</p>{/if}
-      {#if !modelsReady}<p class="warning">{t.model_unavailable}　<button onclick={onModel}>{t.models}</button></p>{/if}
+      {#if !modelsReady}<p class="warning">{t.model_unavailable}　<button disabled={!discoveryReady} onclick={onModel}>{t.models}</button></p>{/if}
       {#if !report.checks.length}<p class="warning">{t.checkHint}</p>{/if}
       <details>
         <summary>{t.checkCommands} · {report.checks.length}　{report.checks.length ? report.execution_verified ? t.verifiedChecks : t.detectedChecks : t.missing_checks}
@@ -91,7 +98,7 @@
     <div class="task-list">
       {#each tasks as task (task.id)}
         <button class="task" aria-pressed={focus === task.id} onclick={() => onTask(task)}>
-          <span>{task.title}</span><small>{label(task.state)}{task.run_once ? ' · '+t.once : ''}</small>
+          <span>{task.title}</span><small>{label(task.state)}{features.single && task.run_once ? ' · '+t.once : ''}</small>
           <small>{waitReasons(task,report).map(r => r === 'running' ? t.runningWait : label(r)).join(' · ')}
             {task.dependency || ''} {task.reasons.includes('backoff') ? new Date(task.available*1000).toLocaleString() : ''}</small>
         </button>

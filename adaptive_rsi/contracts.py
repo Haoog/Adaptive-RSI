@@ -3,6 +3,13 @@
 API_VERSION = 2
 
 CAPABILITIES = {
+    "desktop-queue": "paged desktop task queue and readiness",
+    "single-goal": "explicit single-task execution on paused projects",
+    "candidate-review-version": "version-bound patch review and approval",
+    "settlement-reconcile": "reconcile uncertain model requests before retry",
+    "task-revisions": "conditional task revision and retry with replayable receipts",
+    "project-preview": "preview a repository path on the runtime",
+    "event-cursor": "compare the state snapshot with the project event stream",
     "operation-history": "list recent backup and restore-check receipts",
     "operations": "background operation receipts, progress and safe cancellation",
     "desktop-update-drain": "serialized application replacement after runtime work drains",
@@ -17,6 +24,7 @@ CAPABILITIES = {
 }
 
 ERRORS = {
+    "task_revision_conflict": "Task or latest run changed. Refresh before submitting again.",
     "invalid_configuration": "A configuration field name, type or value is invalid",
     "invalid_request": "The request body or parameters are invalid",
     "config_revision_conflict": "Settings changed in another window",

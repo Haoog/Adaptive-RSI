@@ -38,14 +38,8 @@
   function drop(event: DragEvent) {
     event.preventDefault()
     dragging = false
-    if (!local) { problem = t.remoteHint; return }
-    const transfer = event.dataTransfer
-    const file = transfer?.files[0] as (File & {path?: string}) | undefined
-    const value = file?.path || transfer?.getData('text/uri-list') || transfer?.getData('text/plain')
-    if (!value) { edit(''); problem = t.browserDrop; return }
-    try {
-      void inspect(value.startsWith('file://') ? decodeURIComponent(new URL(value).pathname) : value)
-    } catch { edit(''); problem = t.browserDrop }
+    // Only the native window callback below can supply a filesystem path.
+    if (!local) { edit(''); problem = t.remoteHint }
   }
   $effect(() => {
     if (!local) return
@@ -62,7 +56,7 @@
   <h2>{local ? t.drop : t.remotePath}</h2><p>{local ? t.paste : t.remoteHint}</p>
   <form onsubmit={event => { event.preventDefault(); void inspect(path) }}>
     <input aria-label={t.path} disabled={busy} placeholder="/…" value={path} oninput={e => edit(e.currentTarget.value)} />
-    {#if native()}<button type="button" disabled={busy || !local} onclick={async () => {
+    {#if native() && local}<button type="button" disabled={busy} onclick={async () => {
       if (!local) return
       try { const value = await folder(); if (value && local) await inspect(value) }
       catch (e) { problem = errorText(t, e) }

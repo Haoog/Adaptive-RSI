@@ -6,6 +6,7 @@ from .dashboard import TASKS
 from .knowledge import PRODUCTION_STOP
 from .store import decode_object
 from .settlement import CODE_SQL, summary as settlement_summary
+from .task_revisions import task_version
 
 
 def task_queue(runtime, project, offset):
@@ -59,7 +60,14 @@ def task_queue(runtime, project, offset):
     return {"project": project, "tasks": rows[:200], "has_more": len(rows) > 200}
 
 
-def run_evidence(store, run, config, task):
+def run_task_context(store, run, task):
+    """Bind writes to the displayed attempt, even when viewing historical evidence."""
+    return {"expected_run_id": run["id"], "task_revision": task_version(task) if task else None,
+            "task_status": {key: task[key] for key in ("source", "state")} if task else None,
+            "settlement": settlement_summary(store, run["task"])}
+
+
+def run_evidence(store, run, config):
     """Count direct provenance only. A simulated guard hit is never a production stop."""
     args = (run["project"], run["id"])
     counts = {row["kind"]: row["n"] for row in store.query(
@@ -84,8 +92,7 @@ def run_evidence(store, run, config, task):
         fallback = route.get("fallback") if isinstance(route, dict) else None
         if isinstance(fallback, dict):
             call["fallback"] = all(call[k] == fallback.get(k) for k in ("provider", "model", "effort"))
-    task = {key: task[key] for key in ("source", "state")} if task else None
-    return {"calls": calls, "task_status": task, "settlement": settlement_summary(store, run["task"]),
+    return {"calls": calls,
             "delivery_policy": {key: config["delivery"].get(key) for key in ("mode", "auto_merge")},
             "learning_trace": {"events": counts, "drafts": drafts, "discovered": len(independent) + len(drafts)}}
 

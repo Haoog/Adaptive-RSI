@@ -21,6 +21,7 @@ from .evaluator import Evaluator, check_identity
 from .gitops import changes, git, origin_repository, repository, snapshot
 from .process import Cancelled, checked
 from .store import decode_object, encode, issue_snapshot_pending, record_issue_sync_corrupt, uid
+from .task_revisions import check_version
 from .knowledge import Knowledge
 from .maintenance import Maintenance
 from .pipeline import AcceptanceBaselineUnavailable
@@ -804,19 +805,41 @@ class Runtime(Maintenance):
         self.wake.set()
         return task
 
-    def retry(self, task, reason=None, force=False, *, candidate_review=None, review_revision=None, run_once=False):
+    def retry(self, task, reason=None, force=False, *, candidate_review=None, review_revision=None, run_once=False,
+              expected_run_id=None, task_revision=None, request_id=None):
         from .task_lifecycle import intervention_reason
         intervention_reason(reason)
         if type(run_once) is not bool:
             raise ValueError("run_once must be a boolean")
         if type(force) is not bool:
             raise ValueError("force must be a boolean")
+        if request_id is not None:
+            if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 100:
+                raise ValueError("request_id must contain 1..100 characters")
+            signature = fingerprint({"retry": task, "reason": reason, "force": force, "run_once": run_once,
+                                     "candidate_review": candidate_review, "review_revision": review_revision})
+        review_error = None
         if candidate_review is not None:
             from .candidate_artifacts import CandidateError, read_patch
-            reviewed, _ = read_patch(self, candidate_review, review_revision, reviewing=True)
+            # File/Git verification stays outside the write transaction. A
+            # committed retry can itself make the old candidate unreadable.
+            try:
+                reviewed, _ = read_patch(self, candidate_review, review_revision, reviewing=True)
+            except CandidateError as exc:
+                review_error = exc
         with self.dispatch_lock, self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM tasks WHERE id=?", (task,)).fetchone()
+            if request_id is not None and row:
+                prior = db.execute("SELECT task,signature FROM submissions WHERE project=? AND request=?",
+                                   (row["project"], request_id)).fetchone()
+                if prior:
+                    if prior["task"] != task or prior["signature"] != signature:
+                        raise ValueError("Submission ID was already used with different content")
+                    return
+            check_version(db, row, expected_run_id, task_revision)
+            if review_error:
+                raise review_error
             if not row:
                 raise ValueError("This task cannot be retried")
             # An in-flight intent can still receive a definitive response.
@@ -861,6 +884,9 @@ class Runtime(Maintenance):
                         "after": {"state": "queued", "attempts": 0, "available": 0}, "force": force,
                         **({"run_once": True} if run_once else {}),
                         **({"candidate_review": candidate_review} if candidate_review else {})}), now))
+            if request_id is not None:
+                db.execute("INSERT INTO submissions(project,request,signature,task) VALUES (?,?,?,?)",
+                           (row["project"], request_id, signature, task))
             db.commit()
             if run_once:
                 self._single_goals.setdefault(row["project"], {})[task] = now
@@ -892,7 +918,7 @@ class Runtime(Maintenance):
         self.wake.set()
         return receipt
 
-    def revise_task(self, task, supplement, reason=None, request_id=None):
+    def revise_task(self, task, supplement, reason=None, request_id=None, *, expected_run_id=None, task_revision=None):
         from .task_lifecycle import intervention_reason
         intervention_reason(reason)
         if not isinstance(supplement, str) or not supplement.strip() or len(supplement) > 10000:
@@ -909,6 +935,7 @@ class Runtime(Maintenance):
                         raise ValueError("Revision request ID was already used with different content")
                     return json.loads(prior["response"])
             row = db.execute("SELECT * FROM tasks WHERE id=?", (task,)).fetchone()
+            check_version(db, row, expected_run_id, task_revision)
             if not row:
                 raise ValueError("Pause or finish active work before supplementing this task")
             # 归档项目不接受需求写入，恢复后才允许明确操作。

@@ -10,6 +10,7 @@ export type Settlement = {
   provider:string, model:string, role:string, call_id:string, run:string, provider_request_id?:string
 }
 export type Run = {
+  expected_run_id?:string, task_revision?:string,
   settlement?:Settlement,
   id: string, task:string, project:string, state: string, started: number, ended: number | null, observed_at: number,
   task_status?: {state:string, source:string},

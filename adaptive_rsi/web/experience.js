@@ -513,12 +513,13 @@ window.RSIExperience = (() => {
     ].includes(metadata.state);
     // A metadata read started during a write may still describe the old retryable state.
     const showRetry = !metadata.settlement && !retryAtRead?.accepted && !body.querySelector?.(".sensitive-review");
+    const version = metadata.task_revision ? {expected_run_id:metadata.expected_run_id, task_revision:metadata.task_revision} : {};
     if (metadata.settlement) controls.append(settlementControls(metadata, current, refreshTaskDetail));
     if (showRetry && metadata.project_paused && !task.source.startsWith("system_") && (canRecheck || metadata.state === "queued"))
-      controls.append(taskRetryButton(task, singleTaskRetryButtons, t("仅重试此任务"), {task: task.id, run_once:true}, current, refreshTaskDetail));
+      controls.append(taskRetryButton(task, singleTaskRetryButtons, t("仅重试此任务"), {task: task.id, run_once:true, ...version}, current, refreshTaskDetail));
     if (showRetry && (canRecheck || inBackoff)) {
       const retry = taskRetryButton(task, detailTaskRetryButtons,
-        canRecheck ? t("基于当前输入重新检查") : t("立即重试"), {task: task.id}, current, async () => {
+        canRecheck ? t("基于当前输入重新检查") : t("立即重试"), {task: task.id, ...version}, current, async () => {
           try {
             await refreshTaskDetail();
           } catch {
@@ -600,6 +601,7 @@ window.RSIExperience = (() => {
             try {
               receipt = await api("task/revise", {
                 task: task.id,
+                ...version,
                 supplement: value,
                 reason: submittedReason,
               });

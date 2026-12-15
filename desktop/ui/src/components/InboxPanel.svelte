@@ -1,10 +1,10 @@
 <script lang="ts">
-  import { goalBody } from '../lib/workflows'
+  import { goalBody, type Features } from '../lib/workflows'
   import { api, consolePath } from '../lib/api'
   import { errorText, type Words } from '../lib/i18n'
   import type { Project } from '../lib/models'
   import type { Priority } from '../lib/stages'
-  let {t, project, items, count, onChange, onPick, onGoal}: {t: Words, project: Project, items?: Priority[], count?: number,
+  let {t, features, project, items, count, onChange, onPick, onGoal}: {t: Words, features:Features, project: Project, items?: Priority[], count?: number,
     onChange: () => void, onGoal:(task:string)=>void, onPick: (item: Priority) => void} = $props()
   let dialog: HTMLDialogElement, field: HTMLTextAreaElement
   let busy = $state(false), message = $state(''), error = $state(''), text = $state('')
@@ -53,9 +53,10 @@
         message = pause ? t.paused : t.active
       } else {
         if (!text.trim()) return
-        const signature = JSON.stringify([text,once])
+        const mode = features.single ? once : undefined
+        const signature = JSON.stringify([text,mode])
         if (submitted !== signature) { submitted = signature; receipt = crypto.randomUUID() }
-        const result = await api<{id:string}>('goal',goalBody(project.id,text,receipt,once))
+        const result = await api<{id:string}>('goal',goalBody(project.id,text,receipt,mode))
         dialog.close()
         onGoal(result.id)
         submitted = text = ''
@@ -73,12 +74,14 @@
   <form onsubmit={e => {e.preventDefault(); void write()}}>
     <textarea bind:this={field} required maxlength="30000" rows="3" disabled={busy} bind:value={text}
       aria-label={t.newGoal} placeholder={t.goalText}></textarea>
+    {#if features.single}
     <fieldset disabled={busy} class="mode">
       <legend>{t.mode}</legend>
       <label><input type="radio" name="mode" bind:group={once} value={true}/>{t.once}</label>
       <label><input type="radio" name="mode" bind:group={once} value={false}/>{t.continuous}</label>
       <small>{once ? t.onceHint : t.continuousHint}</small>
     </fieldset>
+    {:else}<p>{t.queueOnly}</p>{/if}
     <div class="actions">
       <button type="button" disabled={busy} onclick={() => pending = !project.paused}>{project.paused ? t.resume : t.pause}</button>
       <button class="primary" disabled={busy || !text.trim()}>{t.newGoal}</button>

@@ -1,10 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { setTimeout as delay } from 'node:timers/promises'
-import { RequestError, localPathsAllowed, runtimeInfo } from '../build/tests/api.js'
-import { languages } from '../build/tests/i18n.js'
+import { api, follow, RequestError, localPathsAllowed, runtimeInfo } from '../build/tests/api.js'
+import { errorText, languages } from '../build/tests/i18n.js'
 import { fillMatrix, gateways } from '../build/tests/models.js'
 import { approval, artifactPath, patchParts, sensitiveReview, verifyPatch, coalesce, deliveryLayers, diffFailure, goalBody, inboxTarget, parseDiff, refreshLevel, waitReasons } from '../build/tests/workflows.js'
+import { capabilities, discoverModels, needsRefresh, taskWrites } from '../build/tests/workflows.js'
 
 test('preview failures distinguish missing artifacts, limits and authentication', () => {
   assert.equal(diffFailure(new RequestError(400,'patch_too_large')), 'oversized')
@@ -101,10 +102,114 @@ test('all inbox destinations are scoped and candidate ids never enter task looku
 })
 test('native path controls fail closed until runtime identity is local, including SSH loopback', async () => {
   for(const info of [{},{kind:'remote'},{mode:'remote'},{kind:'local',scope:'ssh:instance:x'},
+    {mode:'browser'}, {mode:'browser',kind:'local',connected:true}, {kind:'local'},
+    {kind:'local',connected:true,scope:'https://remote.invalid'}, {kind:'local',connected:true,scope:'ssh:instance:x'},
+    {mode:'browser',name:'http://localhost',connected:true}, {mode:'ssh',kind:'local',connected:true},
     {kind:'remote',name:'http://127.0.0.1:123'}, {connected:false,kind:'local'}, {mode:'other'}])
     assert.equal(localPathsAllowed(info),false)
   assert.equal(localPathsAllowed({kind:'local',connected:true}),true)
+  assert.equal(localPathsAllowed({kind:'local',connected:true,scope:'http://127.0.0.1:9090'}),true)
   assert.deepEqual(await runtimeInfo(),{mode:'browser'})
+})
+
+test('server capabilities gate queue, authorization, review and reconciliation independently', async t => {
+  const all = ['desktop-queue','single-goal','candidate-review-version','settlement-reconcile',
+    'task-revisions','event-cursor','project-preview']
+  assert.ok(Object.values(capabilities(all)).every(Boolean))
+  for (const flags of [undefined, 'desktop-queue', ['single-goal'], ['desktop-queue'], ['models/discover']]) {
+    const enabled = capabilities(flags)
+    assert.equal(enabled.single,false)
+    assert.equal(enabled.queue,Array.isArray(flags) && flags.includes('desktop-queue'))
+    assert.deepEqual(goalBody('p','goal','id',enabled.single ? true : undefined), {project:'p',text:'goal',request_id:'id'})
+  }
+  const partial = capabilities(['candidate-review-version','project-preview'])
+  assert.equal(partial.reviews,true)
+  assert.equal(partial.preview,true)
+  assert.equal(partial.settlement,false)
+  assert.equal(partial.revisions,false)
+  let status = 200
+  t.mock.method(globalThis,'fetch',async url => {
+    assert.match(url,/^\/api\/models\/discover/)
+    if (!status) return new Promise(()=>{})
+    return new Response(JSON.stringify({configured:true,items:[]}),{status})
+  })
+  assert.equal((await discoverModels()).unavailable,undefined)
+  assert.equal(capabilities([]).single,false)
+  const available = capabilities(all)
+  for (status of [404,500,0]) {
+    const discovery = await discoverModels(true,10)
+    assert.equal(discovery.unavailable,status === 404 ? 'missing' : 'failed')
+    assert.ok(discovery.configured && available.queue && available.single && available.preview)
+  }
+})
+
+test('a gap clears only after a full read from the reconnected epoch catches up', async () => {
+  const statuses=[], levels=[]
+  let receive, fail
+  const batch=coalesce(level=>levels.push(level),5)
+  const close=follow('p',batch.push,(status,gap)=>statuses.push([status,gap]),(_p,_cursor,frame,error)=>{
+    receive=frame; fail=error
+    return ()=>{}
+  })
+  const snapshot=(runtime_epoch,latest_seq,event='snapshot')=>receive({event,data:{project:'p',runtime_epoch,latest_seq}})
+  try {
+    snapshot('a',1)
+    const delayed=close.beginSnapshot()
+    fail(false)
+    close.beginSnapshot()({runtime_epoch:'a',latest_seq:1})
+    assert.deepEqual(statuses.at(-1),['polling',true])
+    snapshot('a',10)
+    delayed({runtime_epoch:'a',latest_seq:10})
+    const repaired=close.beginSnapshot()
+    repaired({runtime_epoch:'a',latest_seq:9})
+    assert.deepEqual(statuses.at(-1),['live',true])
+    receive({event:'update',data:{project:'p',runtime_epoch:'a',seq:11,kind:'call'}})
+    repaired({runtime_epoch:'a',latest_seq:10})
+    assert.deepEqual(statuses.at(-1),['live',true])
+    await delay(20)
+    assert.deepEqual(levels,[3])
+    close.beginSnapshot()({runtime_epoch:'a',latest_seq:14})
+    assert.deepEqual(statuses.at(-1),['live',false])
+    receive({event:'update',data:{project:'p',runtime_epoch:'a',seq:12,kind:'task'}})
+    await delay(20)
+    assert.deepEqual(levels,[3,3])
+    snapshot('b',0,'resync')
+    repaired({runtime_epoch:'a',latest_seq:100})
+    close.beginSnapshot()({runtime_epoch:'a',latest_seq:100})
+    assert.deepEqual(statuses.at(-1),['live',true])
+    close.beginSnapshot()({runtime_epoch:'b',latest_seq:0})
+    assert.deepEqual(statuses.at(-1),['live',false])
+  } finally {close(); batch.stop()}
+})
+
+test('calibration detects missed updates, replacement and config drift without refreshing for another project',()=>{
+  const saved={runtime_epoch:'epoch',latest_seq:22,project_seq:19,config_revision:3,global_config_revision:1}
+  assert.equal(needsRefresh(saved,{...saved,latest_seq:99}),false)
+  for(const change of [{runtime_epoch:'new'},{latest_seq:20},{project_seq:21},{config_revision:4},{global_config_revision:2}])
+    assert.equal(needsRefresh(saved,{...saved,...change}),true)
+})
+
+test('revise, retry and sensitive review post the displayed task and run versions with stable receipts',async t=>{
+  const bodies=[], write = taskWrites()
+  t.mock.method(globalThis,'fetch',async (url,options)=>{
+    if(url === '/api/contract') return new Response('{"csrf":"fixture"}')
+    bodies.push(JSON.parse(options.body))
+    return new Response('{"error_code":"task_revision_conflict"}',{status:409})
+  })
+  assert.throws(()=>write('t',{},{}),/task_revision_conflict/)
+  for(const [path,fields] of [['task/revise',{supplement:'edit'}],['retry',{run_once:true}],
+      ['retry?revision=verified',{candidate_review:'r',reason:'checked'}]]) {
+    const row={expected_run_id:path==='task/revise'?'':'r',task_revision:'v1'}
+    const payload=write('t',row,fields)
+    await assert.rejects(api(path,payload),error=>{
+      for (const t of Object.values(languages)) assert.equal(errorText(t,error),t.task_revision_conflict)
+      return error.status===409
+    })
+    assert.deepEqual(bodies.at(-1),{task:'t',...row,...fields,request_id:payload.request_id})
+    assert.ok(payload.request_id)
+    assert.deepEqual(write('t',row,fields),payload)
+    assert.notEqual(write('t',{...row,task_revision:'v2'},fields).request_id,payload.request_id)
+  }
 })
 test('stream bursts coalesce; strongest level wins and shutdown cancels queued work',async () => {
   const levels=[], batch=coalesce(level=>levels.push(level),8)
@@ -147,6 +252,7 @@ test('gateway presets fill only supported models across the five independent slo
 test('all new workflow strings have Chinese and English copy and the same product identity', () => {
   const {zh,en}=languages
   for (const key of ['firstRun','once','continuous','oversized','networkError','missingArtifact','remoteHint',
+    'queueOnly','writeUnavailable','task_revision_conflict','discoveryFailed',
     'sensitivePaths','reviewReason','reviewChecks','sensitiveHint','reviewAgain','evidenceMismatch','replayPending','policy_ready','approvalPR','autoMerge','remoteMerged','noKnowledge','noGuard','sessionHint','writeRisk'])
     assert.ok(zh[key].trim() && en[key].trim() && zh[key]!==en[key])
   for(const words of [zh,en]) {

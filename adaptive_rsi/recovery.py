@@ -79,8 +79,7 @@ def stage_event(runtime, run, kind, stage, **data):
 
 
 def task_recovery(store, task):
-    with store.connect() as db:
-        db.execute("BEGIN")
+    with store.snapshot() as db:
         state = db.execute("SELECT state FROM tasks WHERE id=? AND project=?", (task["id"], task["project"])).fetchone()
         runs = db.execute("SELECT id,state,started,origin FROM runs WHERE task=? AND project=? "
                           "ORDER BY started DESC,rowid DESC LIMIT 2", (task["id"], task["project"])).fetchall()

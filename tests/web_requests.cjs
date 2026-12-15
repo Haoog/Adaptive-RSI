@@ -3829,6 +3829,28 @@ for (const direction of ['list → detail', 'detail → list', 'list redraw']) {
   });
 }
 
+test('list retry checks the displayed attempt and sends the matching task revision', async () => {
+  const task = {...fixtureTask(), updated: 4}, f = taskRetryPage(task), {page} = f;
+  page.context.listTask = task;
+  page.node('task-filter').value = 'all';
+  vm.runInContext(`state={...state,tasks:[listTask],runs:[{task:listTask.id,id:'attempt',project:'a'}]};renderTasks()`, page.context);
+  const button = buttonWith(page.node('tasks-list'), '重试');
+  const version = {expected_run_id:'attempt',task_revision:'revision'};
+  for (const drift of [{updated:5}, {expected_run_id:'another'}]) {
+    f.metadata.set(task.id, {...task,...version,...drift});
+    await f.click(button);
+    assert.equal(f.posts.length,0);
+    assert.match(page.node('toast').textContent,/任务已在其他窗口更新/);
+  }
+  f.metadata.set(task.id,{...task,...version});
+  const pending = f.click(button);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.posts.length,1);
+  assert.deepEqual(f.posts[0].body,{task:task.id,force:false,...version});
+  f.posts[0].finish();
+  await pending;
+});
+
 test('task retry POST rejection re-enables both list and detail controls', async () => {
   const task = fixtureTask(), f = taskRetryPage(task), {page} = f;
   page.context.listTask = task;

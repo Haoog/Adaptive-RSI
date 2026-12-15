@@ -61,6 +61,7 @@ const configReasonLabels={
  "config_invalid": "设置格式或字段无效，请检查配置后重试。"
 };
 const apiErrors={
+ "task_revision_conflict":"任务已在其他窗口更新，请刷新并核对最新运行后再提交。",
  "settlement_unknown":"模型请求结算未知",
  "settlement_executed":"已确认执行，请人工接管此任务。",
  "settlement_conflict":"任务或核对记录已变化，请刷新后重新核对。",
@@ -861,6 +862,8 @@ const taskRetries=new Map(),listTaskRetryButtons=new Map(),detailTaskRetryButton
 function taskRetryKey(task){return JSON.stringify([window.__RSI_MACHINE_KEY__||'',task.project,task.id]);}
 function taskRetryButton(task,buttons,label,body,current,onAccepted,cls){
  const key=taskRetryKey(task),machine=window.__RSI_MACHINE_KEY__,sameRuntime=()=>window.__RSI_MACHINE_KEY__===machine;
+ const fromList=buttons===listTaskRetryButtons&&task.updated!=null;
+ const expected=fromList?scoped(state.runs).find(run=>run.task===task.id)?.id||'':'';
  const updateButtons=update=>{
   for(const registered of [listTaskRetryButtons,detailTaskRetryButtons,singleTaskRetryButtons]){
    const visible=registered.get(key);
@@ -873,7 +876,19 @@ function taskRetryButton(task,buttons,label,body,current,onAccepted,cls){
   taskRetries.set(key,pending);
   updateButtons(visible=>{visible.disabled=true;});
   try{
-   await api('retry',body);
+   let payload=body;
+   if(fromList){
+    // List rows omit the requirement text. Acquire a full revision only
+    // for the selected retry and reject a changed list item before posting.
+    const row=await api('task?id='+encodeURIComponent(task.id)+'&project='+encodeURIComponent(task.project));
+    if(!sameRuntime()||!current())return;
+    if(row.task_revision){
+     if(row.updated!==task.updated||row.state!==task.state||row.expected_run_id!==expected)
+      throw Error(t(apiErrors.task_revision_conflict));
+     payload={...body,expected_run_id:expected,task_revision:row.task_revision};
+    }
+   }
+   await api('retry',payload);
    pending.accepted=true;
   }catch(error){
    if(sameRuntime()&&current())throw error;
@@ -1061,7 +1076,8 @@ function taskOutcome(data){
    if(busy||!verified||!reason.value.trim()||!panel.isConnected)return;
    busy=true;refreshButton();
    try{
-    await api('retry?revision='+encodeURIComponent(review.revision),{task:data.task,candidate_review:data.id,reason:reason.value.trim()});
+    await api('retry?revision='+encodeURIComponent(review.revision),{task:data.task,candidate_review:data.id,reason:reason.value.trim(),
+     expected_run_id:data.expected_run_id,task_revision:data.task_revision});
     await refresh();
    }catch(failure){error.textContent=failure.message;}
    finally{verified=false;busy=false;refreshButton();}

@@ -2,6 +2,10 @@ const zh = {
   settlement_unknown: '模型请求结算未知，已阻止换路和重试',
   settlement_executed: '已确认执行，请人工接管此任务。',
   settlement_conflict: '任务或核对记录已变化，请刷新后重新核对。',
+  task_revision_conflict: '任务已在其他窗口更新，请刷新并核对最新运行后再提交。',
+  writeUnavailable: '当前运行端缺少此操作所需的版本校验或核对能力，请使用原控制台。',
+  queueOnly: '目标将按项目当前的维护设置排队。项目暂停时，任务会等待恢复。',
+  discoveryFailed: '暂时无法发现模型。仍可查看项目和处理任务。',
   settlementHint: '请求可能已计费，自动重试已停止。请先核对供应商的请求记录和账单。',
   retryOnce: '仅重试此任务',
   settlementReason: '核对依据（必填）',
@@ -110,8 +114,8 @@ const zh = {
   noGuard: '未命中护栏',
   guardHits: '护栏命中',
   noStop: '未发生实际拦截',
-  remoteHint: '当前连接的是远端实例，请输入远端服务器上的仓库绝对路径。',
-  remotePath: '远端仓库路径',
+  remoteHint: '请输入运行服务所在机器上的仓库绝对路径。',
+  remotePath: '服务端仓库路径',
   local: '本地桌面实例',
   remote: '远端 HTTPS',
   ssh: 'SSH 隧道',
@@ -316,7 +320,7 @@ const zh = {
   merged: '已合并',
   brand: 'Adaptive RSI', models: '切换模型', light: '浅色主题', dark: '深色主题', back: '返回工作区',
   refresh: '重新发现', retry: '重试', close: '关闭', loading: '正在连接运行端…', cancel: '取消',
-  legacy: '当前运行端不支持模型发现和路径预览，请用原控制台更改配置。',
+  legacy: '当前运行端不支持模型发现，请用原控制台更改模型配置。',
   connect: '接通模型', intro: '从预设开始，分别选择五个角色的引擎、模型与推理深度。',
   found: '已发现', engine: '模型引擎', manual: '填写模型 ID', model: '模型', saved: '已保存的服务',
   cli: '登录状态未知', loopback: '已读取本机目录', env: '检测到环境变量', disabled: '已发现，暂不可执行',
@@ -353,6 +357,10 @@ const en: Words = {
   settlement_unknown: 'Settlement unknown. Switching and retries blocked.',
   settlement_executed: 'Execution confirmed. Take over this task manually.',
   settlement_conflict: 'The task or receipt changed. Refresh before reconciling.',
+  task_revision_conflict: 'Another window updated the task. Refresh and check the latest run before submitting again.',
+  writeUnavailable: 'This runtime lacks a required version or reconciliation check. Use the original console.',
+  queueOnly: 'The goal follows the current maintenance settings. Paused projects wait for resumption.',
+  discoveryFailed: 'Model discovery is temporarily unavailable. Projects and tasks are still accessible.',
   settlementHint: 'This request may have been billed. Automatic retries are blocked. Check the provider’s request log and billing history.',
   retryOnce: 'Retry only this task',
   settlementReason: 'Evidence for this decision (required)',
@@ -461,8 +469,8 @@ const en: Words = {
   noGuard: 'No guardrail hits',
   guardHits: 'Guardrail hits',
   noStop: 'No production stops',
-  remoteHint: 'Connected to a remote instance. Enter the absolute repository path on the remote server.',
-  remotePath: 'Remote repository path',
+  remoteHint: 'Enter the absolute repository path on the machine running the service.',
+  remotePath: 'Server repository path',
   local: 'Local desktop',
   remote: 'Remote HTTPS',
   ssh: 'SSH tunnel',
@@ -667,7 +675,7 @@ const en: Words = {
   merged: 'Merged',
   brand: 'Adaptive RSI', models: 'Switch model', light: 'Light theme', dark: 'Dark theme', back: 'Back to workspace',
   refresh: 'Rediscover', retry: 'Retry', close: 'Close', loading: 'Connecting to runtime…', cancel: 'Cancel',
-  legacy: 'Discovery and path preview require a newer runtime. Use the original console for setup.',
+  legacy: 'Model discovery requires a newer runtime. Use the original console for model setup.',
   connect: 'Connect a model', intro: 'Start with a preset, then choose an engine, model and effort for each role.',
   found: 'Detected', engine: 'Model engine', manual: 'Enter model ID', model: 'Model', saved: 'Saved provider',
   cli: 'Login unknown', loopback: 'Local catalog read', env: 'Environment variable detected', disabled: 'Detected, execution unavailable',
@@ -703,7 +711,7 @@ export const languages = { zh, en }
 export type Language = keyof typeof languages
 export function errorText(t: Words, err: unknown) {
   const message = err instanceof Error ? err.message : String(err)
-  if (message === 'settlement_unknown' || message === 'settlement_executed' || message === 'settlement_conflict') return t[message]
+  if (message === 'task_revision_conflict') return t.task_revision_conflict
   if (message === 'settlement_unknown' || message === 'settlement_executed' || message === 'settlement_conflict') return t[message]
   if (message.includes('runtime_changed')) return t.runtimeChanged
   if (message.includes('config_revision_conflict')) return t.conflict

@@ -30,7 +30,7 @@ export class RequestError extends Error {
   }
 }
 
-export async function api<T>(path: string, body?: object): Promise<T> {
+export async function api<T>(path: string, body?: object, signal?:AbortSignal): Promise<T> {
   let status: number, text: string
   if (native()) {
     const response = await invoke<{ status: number, body: string }>('request', {
@@ -41,6 +41,7 @@ export async function api<T>(path: string, body?: object): Promise<T> {
   } else {
     if (body && !csrf) csrf = (await api<{ csrf: string }>('contract')).csrf
     const response = await fetch('/api/' + path, {
+      signal,
       method: body ? 'POST' : 'GET', credentials: 'same-origin', redirect: 'error',
       headers: body ? { 'Content-Type': 'application/json', 'X-RSI-CSRF': csrf } : {},
       body: body ? JSON.stringify(body) : undefined
@@ -61,6 +62,8 @@ export type Frame = {
   data: { runtime_epoch: string, project: string, kind?: string, run?: string, stage?: string, status?: string, latest_seq?: number, seq?: number, created?: number }
 }
 export type FeedStatus = 'connecting' | 'live' | 'polling'
+export type EventCursor = {runtime_epoch:string, latest_seq:number, project_seq:number,
+  config_revision:number, global_config_revision:number}
 type Cursor = { epoch?: string, seq?: number }
 type Connect = (project: string, cursor: Cursor, receive: (frame: Frame) => void,
   failed: (closed: boolean) => void) => () => void
@@ -101,19 +104,21 @@ const connect: Connect = (project, cursor, receive, failed) => {
   return () => source.close()
 }
 
-export function follow(project: string, refresh: (frame?: Frame) => void,
+export function follow(project: string, refresh: (frame?: Frame, repair?:boolean) => void,
     status: (state: FeedStatus, gap: boolean) => void, open: Connect = connect, interval = 3000) {
   let seq: number | undefined, epoch: string | undefined, attempt = 0
   let poll: ReturnType<typeof setInterval> | undefined
   let retry: ReturnType<typeof setTimeout> | undefined
   let close = () => {}
-  let gap = false
+  let gap = false, connected = false, recovery = 0, target = 0
   status('connecting', false)
   function start() {
     const ticket = ++attempt
     retry = undefined
     function failed(closed: boolean) {
       if (ticket !== attempt) return
+      connected = false
+      recovery++
       gap = true
       if (!poll) {
         status('polling', true)
@@ -135,26 +140,47 @@ export function follow(project: string, refresh: (frame?: Frame) => void,
           seq = data.seq
         } else {
           const reset = event === 'resync' || !!epoch && epoch !== data.runtime_epoch
-          gap ||= reset
+          recovery++
+          if (reset) gap = true
+          target = data.latest_seq ?? 0
           if (reset || seq === undefined) seq = data.latest_seq
           epoch = data.runtime_epoch
         }
         clearInterval(poll)
         poll = undefined
+        connected = true
         status('live', gap)
-        refresh(frame)
+        refresh(frame, gap)
       }, failed)
     } catch {
       failed(true)
     }
   }
   start()
-  return () => {
+  function stop() {
     ++attempt
+    connected = false
     close()
     clearInterval(poll)
     clearTimeout(retry)
   }
+  // Capture this before starting the full read. A delayed response from a
+  // previous connection must not acknowledge a subsequent disconnect/reset.
+  function beginSnapshot() {
+    const ticket = recovery
+    return (cursor?:EventCursor) => {
+      if (ticket !== recovery || !connected || !gap) return
+      const required = Math.max(target, seq ?? 0)
+      if (cursor && (cursor.runtime_epoch !== epoch || !Number.isSafeInteger(cursor.latest_seq) ||
+          cursor.latest_seq < required)) return
+      // Advance through the announced gap, including skipped project IDs.
+      // Keep accepting later frames that raced the other snapshot reads.
+      seq = required
+      gap = false
+      status('live', false)
+    }
+  }
+  return Object.assign(stop, {beginSnapshot})
 }
 
 export const consolePath = () => native() ? '/console.html' : '/'
@@ -170,8 +196,8 @@ export function nativeLanguage(language: string) {
 export type RuntimeInfo = {kind?:string, mode?:string, connected?:boolean, scope?:string,
   name?:string, connection_generation?:number}
 export function localPathsAllowed(info:RuntimeInfo) {
-  if (info.connected === false || info.scope?.startsWith('ssh:') || info.mode === 'remote' || info.mode === 'ssh') return false
-  return (info.kind ?? info.mode) === 'local' || (!info.kind && info.mode === 'browser')
+  return info.connected === true && info.kind === 'local' && (!info.mode || info.mode === 'local') &&
+    (!info.scope || /^http:\/\/127\.0\.0\.1:\d+$/.test(info.scope))
 }
 export async function runtimeInfo():Promise<RuntimeInfo> {
   if (!native()) return {mode:'browser'}

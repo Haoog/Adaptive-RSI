@@ -427,6 +427,7 @@ class ModelCenter:
             db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (key, encode(directory)))
             db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",
                        ("model-preferences:" + (project or "global") + ":" + provider["id"], encode(preferences)))
+            self.store.event("models", "Model directory updated", project or None, db=db)
 
     def directory(self, provider, project=None, cache_key=None):
         cache_key = cache_key or self.key(provider, project)

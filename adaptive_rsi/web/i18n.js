@@ -358,6 +358,7 @@ const english = {
   "主线或复盘进度已变化，请重新预览。": "Main or the review cursor changed; preview the range again",
   "请复核最新被阻塞的候选并填写原因。": "Review the latest blocked candidate and enter a review reason",
   "候选版本已变化，请重新加载并审阅补丁。": "The candidate version changed. Reload and review the patch again.",
+  "任务已在其他窗口更新，请刷新并核对最新运行后再提交。": "Another window updated the task. Refresh and check the latest run before submitting again.",
   "补丁与封存证据不符，请重新加载并核对候选。": "The patch does not match the sealed evidence. Reload and check the candidate.",
   "本次复核仅允许执行检查。创建或更新 PR 需要另行批准。": "This review allows checks only. Creating or updating a PR requires separate approval.",
   "原始候选代码评审": "Original candidate code review",

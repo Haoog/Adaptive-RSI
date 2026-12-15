@@ -292,6 +292,8 @@ def _install_notifications(db):
     db.create_function("rsi_notice", 4, lambda *args: encode(_notice(*args)))
     project = "(SELECT project FROM runs WHERE id=NEW.run)"
     specs = (
+        ("tasks", "task", "NEW.project", "NULL", "NULL,NEW.state,NULL,NULL",
+         "state,available,priority,urgency,created,updated,title,body"),
         ("runs", "run", "NEW.project", "NEW.id", "NEW.state,NEW.state,NULL,NULL", "state,ended"),
         ("stages", "stage", project, "NEW.run", "NEW.stage,'completed',NULL,NULL", "stage"),
         ("phase_times", "phase", project, "NEW.run",
@@ -304,10 +306,15 @@ def _install_notifications(db):
     for table, kind, scope, run, fields, columns in specs:
         if table not in tables:
             continue
+        if table == "tasks":
+            present = {row[1] for row in db.execute("PRAGMA main.table_info(tasks)")}
+            if "projects" not in tables or not {"project", "state"} <= present:
+                continue
+            columns = ",".join(key for key in columns.split(",") if key in present)
         operations = ["INSERT"]
         if columns:
             operations.append("UPDATE" if columns == "*" else "UPDATE OF " + columns)
-        if columns == "*":
+        if columns == "*" or table == "tasks":
             operations.append("DELETE")
         for operation in operations:
             name = "rsi_" + table + "_" + operation.split()[0]
@@ -315,6 +322,9 @@ def _install_notifications(db):
             args = "NULL,'removed',NULL,NULL" if operation == "DELETE" else fields
             # Never turn a damaged evidence link into a second orphan event.
             valid = f"EXISTS(SELECT 1 FROM projects WHERE id={target})"
+            if table == "tasks" and operation.startswith("UPDATE"):
+                changed = " OR ".join(f"NEW.{key} IS NOT OLD.{key}" for key in columns.split(","))
+                valid = f"({changed}) AND {valid}"
             if run != "NULL":
                 valid += f" AND ({run} IS NULL OR EXISTS(SELECT 1 FROM runs WHERE id={run} AND project={target}))"
             if table == "project_knowledge" and operation == "UPDATE":
@@ -322,7 +332,7 @@ def _install_notifications(db):
                 valid += " AND NEW.consolidated IS OLD.consolidated"
             if table == "calls":
                 valid = f"({valid}) OR (NEW.project='model-center' AND NEW.run LIKE 'model-test-%')"
-            db.execute(f"""CREATE TEMP TRIGGER {name} AFTER {operation} ON main.{table} WHEN {valid}
+            db.execute(f"""CREATE TEMP TRIGGER IF NOT EXISTS {name} AFTER {operation} ON main.{table} WHEN {valid}
                          BEGIN
                            INSERT INTO events(project,run,kind,message,data,created)
                            VALUES ({target},{run},'{kind}','{kind}',rsi_notice({args}),
@@ -337,7 +347,8 @@ def stream_event(row):
     except RecursionError:
         raw = {}
     kind = row["kind"]
-    if kind not in ("stage", "phase", "run", "call", "knowledge", "learning", "native_tool", "config", "project"):
+    if kind not in ("stage", "phase", "run", "task", "call", "knowledge", "learning", "native_tool",
+                    "config", "models", "project"):
         kind = "change"
     data = _notice(raw.get("stage", raw.get("role")), raw.get("status", raw.get("state")),
                    raw.get("seconds"), raw.get("counts"))
@@ -682,8 +693,9 @@ class Store:
     @contextlib.contextmanager
     def snapshot(self):
         """Serve related reads from one SQLite transaction on this thread."""
-        if getattr(self._read_snapshot, "connection", None) is not None:
-            yield
+        active = getattr(self._read_snapshot, "connection", None)
+        if active is not None:
+            yield active
             return
         with self.connect() as db:
             db.execute("BEGIN")
@@ -692,7 +704,7 @@ class Store:
             with self._metrics_lock:
                 self._active_snapshots[token] = time.monotonic()
             try:
-                yield
+                yield db
             finally:
                 with self._metrics_lock:
                     self._active_snapshots.pop(token, None)
@@ -1155,9 +1167,22 @@ class Store:
         return self.one("SELECT (SELECT min(seq) FROM events) AS oldest, "
                         "coalesce((SELECT seq FROM sqlite_sequence WHERE name='events'),0) AS latest")
 
+    def event_cursor(self, project):
+        """Read alongside /state or alone for a cheap periodic consistency check."""
+        with self.snapshot():
+            latest = self.event_bounds()["latest"]
+            # Separate indexed seeks avoid scanning a busy unrelated project.
+            relevant = max(self.one("SELECT coalesce(max(seq),0) AS seq FROM events WHERE project IS ?",
+                                    (scope,))["seq"] for scope in (project, None, "", "global"))
+            return {"runtime_epoch": self.runtime_epoch, "latest_seq": latest, "project_seq": relevant,
+                    "config_revision": self.config_revision(project),
+                    "global_config_revision": self.config_revision()}
+
     def events_since(self, since, project=None, limit=128):
         sql = ("SELECT seq,run,kind,created,substr(data,1,8192) AS data FROM events WHERE seq>? "
-               + ("AND project=? " if project else "") + "ORDER BY seq ASC LIMIT ?")
+               + ("AND (project=? OR project IS NULL OR project='' OR "
+                  "(project='global' AND kind IN ('config','models'))) " if project else "")
+               + "ORDER BY seq ASC LIMIT ?")
         args = (since, project, limit) if project else (since, limit)
         return [stream_event(row) for row in self.query(sql, args)]
 

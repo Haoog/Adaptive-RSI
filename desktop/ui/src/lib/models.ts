@@ -1,4 +1,5 @@
 import { locked, roleKeys, type Center, type Engine, type Role } from './stages.js'
+import type { EventCursor } from './api.js'
 
 export const presets = ['fast_saver', 'balanced', 'deep_flagship'] as const
 export type Preset = typeof presets[number]
@@ -11,7 +12,7 @@ export type Source = {
   catalog?: Engine['catalog'], capabilities?: { allowed_roles?: string[] }, protocol?: string, write_status?: string,
   credential_source?:string, credential_status?:string, status: string, present: boolean, execution_ready: boolean, models: string[], path?: string, port?: number
 }
-export type Discovery = { items: Source[], configured: boolean, legacy?: boolean }
+export type Discovery = { items: Source[], configured: boolean, unavailable?: 'missing'|'failed' }
 export type Preview = {
   revision: number, preset: Preset, values: Pick<Config, 'models'> & Partial<Config>,
   diff: Record<typeof roles[number], { before: Route, after: Route, supported_efforts: string[],
@@ -19,6 +20,7 @@ export type Preview = {
 }
 export type Project = { name: string, path: string, paused: boolean, id: string, config: Config, overrides?: Partial<Config> }
 export type Workspace = {
+  event_cursor?:EventCursor,
   config: Config, config_revision: number, global_config_revision: number, projects: Project[], selected_project: string | null,
   runs: {id: string, state: string, started: number, task: string, task_title?: string, project: string, ended: number | null}[],
   tasks: {id: string, title: string}[]

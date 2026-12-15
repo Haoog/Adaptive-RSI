@@ -427,13 +427,13 @@ class ExecutionGraph:
 
 
 def summary(store, run):
-    rows = store.query("SELECT * FROM graph_checkpoints WHERE run=? ORDER BY seq DESC LIMIT 257", (run,))
-    for row in rows:
-        row["parent_ids"] = json.loads(row.pop("parent_ids_json"))
     active = []
-    with store.connect() as db:
+    with store.snapshot() as db:
+        rows = store.query("SELECT * FROM graph_checkpoints WHERE run=? ORDER BY seq DESC LIMIT 257", (run,))
         for row in db.execute("SELECT * FROM graph_interrupts WHERE run=? AND status='pending' LIMIT 32", (run,)):
             if ExecutionGraph(store, run, row["project"], branch=row["branch"])._valid(db, row):
                 active.append(vars(Interrupt.load(row)))
+    for row in rows:
+        row["parent_ids"] = json.loads(row.pop("parent_ids_json"))
     return {"graph_checkpoints": list(reversed(rows[:256])), "graph_truncated": len(rows) > 256,
             "graph_interrupts": active}
